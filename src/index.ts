@@ -1,0 +1,61 @@
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { PiRunner } from "./runner.js";
+import { createPiPilotServer } from "./server.js";
+import { TaskStore } from "./store.js";
+
+function ensurePathEntries(): void {
+  const extra = ["/opt/homebrew/bin", "/usr/local/bin"];
+  const current = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const dir of extra.reverse()) {
+    if (!current.includes(dir)) {
+      current.unshift(dir);
+    }
+  }
+  process.env.PATH = current.join(path.delimiter);
+}
+
+function parseCliArgs(argv: string[]): { dataDir: string; uiHtmlPath: string } {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  let dataDir = path.join(os.homedir(), ".gemini", "config", "plugins", "pi-pilot", "data");
+  let uiHtmlPath = path.resolve(__dirname, "..", "dist", "console.html");
+  // When bundled into <plugin>/dist/server.mjs, console.html sits right beside server.mjs.
+  const siblingHtml = path.resolve(__dirname, "console.html");
+  if (!uiHtmlPath.endsWith("dist/console.html") || __dirname.endsWith("dist")) {
+    uiHtmlPath = siblingHtml;
+  }
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg.startsWith("--data_dir=")) {
+      dataDir = arg.slice("--data_dir=".length);
+    } else if (arg === "--data_dir" && argv[i + 1]) {
+      dataDir = argv[++i];
+    } else if (arg.startsWith("--ui_html=")) {
+      uiHtmlPath = arg.slice("--ui_html=".length);
+    } else if (arg === "--ui_html" && argv[i + 1]) {
+      uiHtmlPath = argv[++i];
+    }
+  }
+
+  return { dataDir, uiHtmlPath };
+}
+
+async function main(): Promise<void> {
+  ensurePathEntries();
+  const { dataDir, uiHtmlPath } = parseCliArgs(process.argv.slice(2));
+  const store = new TaskStore(dataDir);
+  store.reconcileOnBoot();
+
+  const runner = new PiRunner(store);
+  const server = createPiPilotServer(runner, { uiHtmlPath });
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error("pi-pilot MCP server fatal error:", err);
+  process.exit(1);
+});

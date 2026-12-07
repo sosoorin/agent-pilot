@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "pilot": {
+      "command": "/bin/sh",
+      "args": [
+        "${PLUGIN_ROOT}/bin/pi-pilot-mcp",
+        "--data_dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}
