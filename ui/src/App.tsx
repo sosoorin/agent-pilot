@@ -13,9 +13,21 @@ import {
   sanitizePromptPath,
   shouldRefreshTaskDetail,
 } from "./polling";
+import {
+  canDeleteTask,
+  doneTaskTrailingLabel,
+  filterTasksByView,
+  formatRelativeTime,
+  formatTasksTabLabel,
+  isTaskArchived,
+  isTaskSettled,
+  shouldExpandDoneSection,
+  splitTasksByLifecycle,
+  type TaskFilterKind,
+} from "./task-list";
 
 type TaskStatus = "running" | "blocked" | "completed" | "failed" | "stopped";
-type FilterKind = "all" | TaskStatus;
+type FilterKind = TaskFilterKind;
 type BlockedReasonKind =
   | "forbidden_file"
   | "ambiguous_requirement"
@@ -40,6 +52,7 @@ interface ProjectSummary {
   taskCount: number;
   runningCount: number;
   blockedCount: number;
+  archivedCount?: number;
   lastUpdatedAt?: string;
 }
 
@@ -165,6 +178,7 @@ interface TaskSummary {
   blocked?: BlockedInfo;
   overlapWarnings?: string[];
   cleanedUpAt?: string;
+  archivedAt?: string;
   reviewCount: number;
   pmqaReviewCount?: number;
   securityReviewCount?: number;
@@ -1131,7 +1145,13 @@ export function AppView() {
   const [selectedProjectId, setSelectedProjectId] = useState<string>("all");
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined);
   const [detail, setDetail] = useState<TaskDetailPayload | null>(null);
-  const [filter, setFilter] = useState<FilterKind>("all");
+  const [filter, setFilter] = useState<FilterKind>("active");
+  // Set to a task ID while its two-step permanent-delete confirmation is open.
+  const [deleteConfirmTaskId, setDeleteConfirmTaskId] = useState<string | null>(null);
+  // null = auto (expanded only when no active tasks); true/false = manual toggle.
+  const [doneExpandedOverride, setDoneExpandedOverride] = useState<boolean | null>(
+    null,
+  );
   const [tab, setTab] = useState<TabKind>("timeline");
   // Persists across task switches so the chosen review role stays selected.
   const [reviewRoleTab, setReviewRoleTab] = useState<ReviewRole>("PMQA");
@@ -1265,6 +1285,7 @@ export function AppView() {
               payload.activeProjectId ?? "all",
             );
             if (reconciled !== selectedProjectIdRef.current) {
+              setDoneExpandedOverride(null);
               selectedProjectIdRef.current = reconciled;
               setSelectedProjectId(reconciled);
             }
@@ -1275,7 +1296,15 @@ export function AppView() {
           setTasks(next);
 
           const cur = selectedIdRef.current;
-          const nextSelectedId = resolveSelectedTaskId(cur, next);
+          // The auto-selection fallback must prefer the highest-priority active
+          // task over a settled task that merely happens to be newest, and never
+          // jump to an archived task unless only archived tasks remain.
+          const { active, done, archived } = splitTasksByLifecycle(next);
+          const nextSelectedId = resolveSelectedTaskId(cur, [
+            ...active,
+            ...done,
+            ...archived,
+          ]);
           if (nextSelectedId !== cur) {
             setSelectedId(nextSelectedId);
             // The selected task left the filtered project view (or the list is
@@ -1345,11 +1374,22 @@ export function AppView() {
         tasksRef.current = sc.tasks;
         setTasks(sc.tasks);
         if (sc.selectedProjectId) {
+          if (sc.selectedProjectId !== selectedProjectIdRef.current) {
+            setDoneExpandedOverride(null);
+          }
           selectedProjectIdRef.current = sc.selectedProjectId;
           setSelectedProjectId(sc.selectedProjectId);
         }
+        // Host-provided selection wins; the auto fallback prefers active tasks
+        // over done, and archived tasks only as a last resort.
+        const { active, done, archived } = splitTasksByLifecycle(sc.tasks);
         const targetId =
-          sc.selectedTaskId ?? resolveSelectedTaskId(selectedIdRef.current, sc.tasks);
+          sc.selectedTaskId ??
+          resolveSelectedTaskId(selectedIdRef.current, [
+            ...active,
+            ...done,
+            ...archived,
+          ]);
         if (targetId !== selectedIdRef.current) {
           setSelectedId(targetId);
           if (!targetId || targetId !== detailRef.current?.task.taskId) setDetail(null);
@@ -1393,8 +1433,24 @@ export function AppView() {
     void loadDetail(selectedId);
   }, [connected, selectedId, loadDetail]);
 
+  // Inspecting a different task always closes any open permanent-delete
+  // confirmation so the warning card can never target the wrong task.
+  useEffect(() => {
+    setDeleteConfirmTaskId(null);
+  }, [selectedId]);
+
   const anyRunning = useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
-  const blockedCount = useMemo(() => tasks.filter((t) => t.status === "blocked").length, [tasks]);
+  // Status-pill counts (and the topbar badge) never include archived tasks:
+  // they are hidden from every non-Archived view.
+  const statusCounts = useMemo(() => {
+    const counts = { running: 0, blocked: 0, failed: 0, stopped: 0 };
+    for (const t of tasks) {
+      if (isTaskArchived(t) || !(t.status in counts)) continue;
+      counts[t.status as keyof typeof counts] += 1;
+    }
+    return counts;
+  }, [tasks]);
+  const blockedCount = statusCounts.blocked;
 
   useEffect(() => {
     if (!connected) return;
@@ -1433,10 +1489,25 @@ export function AppView() {
     };
   }, [connected, anyRunning, refreshList]);
 
-  const filteredTasks = useMemo(() => {
-    if (filter === "all") return tasks;
-    return tasks.filter((t) => t.status === filter);
-  }, [tasks, filter]);
+  const filteredTasks = useMemo(
+    () => filterTasksByView(tasks, filter),
+    [tasks, filter],
+  );
+
+  const lifecycle = useMemo(() => splitTasksByLifecycle(tasks), [tasks]);
+  // Never let the auto-collapsed drawer hide the task the user is inspecting;
+  // an explicit manual collapse is still respected.
+  const selectedInDone = useMemo(
+    () =>
+      selectedId !== undefined &&
+      lifecycle.done.some((t) => t.taskId === selectedId),
+    [lifecycle, selectedId],
+  );
+  const doneExpanded = shouldExpandDoneSection(
+    lifecycle.active.length,
+    lifecycle.done.length,
+    doneExpandedOverride ?? (selectedInDone ? true : null),
+  );
 
   const selectedSummary = useMemo(
     () => tasks.find((t) => t.taskId === selectedId),
@@ -1460,6 +1531,8 @@ export function AppView() {
     async (nextProjectId: string) => {
       selectedProjectIdRef.current = nextProjectId;
       setSelectedProjectId(nextProjectId);
+      setDoneExpandedOverride(null);
+      setDeleteConfirmTaskId(null);
       const app = appRef.current;
       if (!app) return;
       // Invalidate any in-flight list fetch, then claim the newest sequence so
@@ -1490,7 +1563,12 @@ export function AppView() {
         const next = Array.isArray(sc?.tasks) ? sc.tasks : [];
         tasksRef.current = next;
         setTasks(next);
-        const nextSelectedId = resolveSelectedTaskId(selectedIdRef.current, next);
+        const { active, done, archived } = splitTasksByLifecycle(next);
+        const nextSelectedId = resolveSelectedTaskId(selectedIdRef.current, [
+          ...active,
+          ...done,
+          ...archived,
+        ]);
         setSelectedId(nextSelectedId);
         if (!nextSelectedId || nextSelectedId !== detailRef.current?.task.taskId) {
           setDetail(null);
@@ -1530,6 +1608,115 @@ export function AppView() {
       setBusyAction(false);
     }
   };
+
+  const handleArchiveTask = useCallback(
+    async (taskId: string, archived: boolean, projectId?: string) => {
+      const app = appRef.current;
+      if (!app) return;
+      setBusyAction(true);
+      showBanner(null);
+      try {
+        const res = await app.callServerTool({
+          name: "app_archive_task",
+          arguments: {
+            taskId,
+            archived,
+            ...(projectId ? { projectId } : {}),
+          },
+        });
+        if (res.isError) {
+          showBanner({
+            kind: "error",
+            text:
+              res.content.find((c) => c.type === "text")?.text ??
+              (archived ? "Archive failed" : "Unarchive failed"),
+          });
+        } else {
+          showBanner({
+            kind: "info",
+            text: archived
+              ? "Task archived. It stays hidden but keeps its audit history."
+              : "Task unarchived.",
+          });
+        }
+        setDeleteConfirmTaskId(null);
+        await refreshList();
+      } finally {
+        setBusyAction(false);
+      }
+    },
+    [refreshList, showBanner],
+  );
+
+  const handleArchiveCompleted = useCallback(async () => {
+    const app = appRef.current;
+    if (!app) return;
+    setBusyAction(true);
+    showBanner(null);
+    try {
+      const res = await app.callServerTool({
+        name: "app_archive_completed",
+        arguments: { projectId: selectedProjectId },
+      });
+      if (res.isError) {
+        showBanner({
+          kind: "error",
+          text:
+            res.content.find((c) => c.type === "text")?.text ??
+            "Archive all done failed",
+        });
+      } else {
+        const sc = res.structuredContent as
+          | { archivedCount?: number; archivedTaskIds?: string[] }
+          | undefined;
+        showBanner({
+          kind: "info",
+          text: `Archived ${sc?.archivedCount ?? 0} settled done task(s).`,
+        });
+      }
+      await refreshList();
+    } finally {
+      setBusyAction(false);
+    }
+  }, [refreshList, selectedProjectId, showBanner]);
+
+  const handleConfirmDeleteTask = useCallback(
+    async (taskId: string, projectId?: string) => {
+      const app = appRef.current;
+      if (!app) return;
+      setBusyAction(true);
+      showBanner(null);
+      try {
+        const res = await app.callServerTool({
+          name: "app_delete_task",
+          arguments: {
+            taskId,
+            confirmDelete: true,
+            ...(projectId ? { projectId } : {}),
+          },
+        });
+        if (res.isError) {
+          showBanner({
+            kind: "error",
+            text:
+              res.content.find((c) => c.type === "text")?.text ??
+              "Permanent delete failed",
+          });
+        } else {
+          const sc = res.structuredContent as { deleted?: boolean } | undefined;
+          setDeleteConfirmTaskId(null);
+          if (sc?.deleted) {
+            setDetail(null);
+          }
+          showBanner({ kind: "info", text: "Task permanently deleted." });
+        }
+        await refreshList();
+      } finally {
+        setBusyAction(false);
+      }
+    },
+    [refreshList, showBanner],
+  );
 
   const loadConfig = useCallback(async () => {
     const app = appRef.current;
@@ -1914,6 +2101,115 @@ export function AppView() {
     [reviewGate, reviewRoleTab],
   );
 
+  const renderTaskCard = (t: TaskSummary) => {
+    const gateBadge = taskGateBadge(t);
+    return (
+      <button
+        key={t.taskId}
+        type="button"
+        className={`task-card ${t.taskId === selectedId ? "selected" : ""}`}
+        onClick={() => setSelectedId(t.taskId)}
+      >
+        <div className="task-card-head">
+          <span className="task-title">{t.title}</span>
+          <span className={statusBadgeClass(t.status)}>
+            <span className={`dot ${t.status === "running" ? "pulse" : ""}`} />
+            {t.status}
+          </span>
+        </div>
+        <div className="task-meta">
+          <span className="badge badge-engine">{t.engine}</span>
+          {selectedProjectId === "all" && t.projectName && (
+            <span className="badge badge-project" title={t.projectRoot}>
+              {t.projectName}
+            </span>
+          )}
+          {t.modelTier && <span className="badge badge-neutral">{t.modelTier}</span>}
+          <span className="mono">{t.model.split("/").pop()}</span>
+          {t.worktree && <span className="badge badge-neutral">worktree</span>}
+          {t.mergedAt && <span className="badge badge-completed">merged</span>}
+          {t.prUrl && <span className="badge badge-neutral">PR</span>}
+          <span>R{t.runCount}</span>
+          <span>{t.toolCallCount} tools</span>
+          {t.reviewGate && (t.reviewCount > 0 || t.reviewGate.securityTriggered) ? (
+            <>
+              <span
+                className={reviewStatusBadgeClass(t.reviewGate.pmqaStatus)}
+                title={`PMQA: ${t.reviewGate.pmqaRounds ?? t.pmqaReviewCount ?? 0} round(s), ${t.reviewGate.pmqaFailCount ?? 0}/${t.reviewGate.pmqaMaxRounds ?? t.maxPmqaRounds ?? t.maxReviewRounds ?? 3} failed`}
+              >
+                PMQA {t.reviewGate.pmqaStatus}{" "}
+                {t.reviewGate.pmqaFailCount ?? 0}/
+                {t.reviewGate.pmqaMaxRounds ??
+                  t.maxPmqaRounds ??
+                  t.maxReviewRounds ??
+                  3}
+              </span>
+              <span
+                className={reviewStatusBadgeClass(t.reviewGate.securityStatus)}
+                title={`Security: ${t.reviewGate.securityRounds ?? t.securityReviewCount ?? 0} round(s), ${t.reviewGate.securityFailCount ?? 0}/${t.reviewGate.securityMaxRounds ?? t.maxSecurityRounds ?? t.maxReviewRounds ?? 3} failed`}
+              >
+                Sec {t.reviewGate.securityStatus}{" "}
+                {t.reviewGate.securityFailCount ?? 0}/
+                {t.reviewGate.securityMaxRounds ??
+                  t.maxSecurityRounds ??
+                  t.maxReviewRounds ??
+                  3}
+              </span>
+            </>
+          ) : (
+            t.lastReview && (
+              <span className={reviewVerdictBadgeClass(t.lastReview.verdict)}>
+                {t.lastReview.role} {t.lastReview.verdict}
+              </span>
+            )
+          )}
+          {gateBadge && (
+            <span className={gateBadge.className}>{gateBadge.label}</span>
+          )}
+        </div>
+      </button>
+    );
+  };
+
+  // Settled done tasks collapse to a muted single-row card: outcome label and
+  // relative time only; the full badge cluster stays in the detail pane.
+  const renderCompactDoneCard = (t: TaskSummary) => {
+    const relTime = formatRelativeTime(t.updatedAt ?? t.createdAt);
+    return (
+      <button
+        key={t.taskId}
+        type="button"
+        className={`task-card task-card-compact ${t.taskId === selectedId ? "selected" : ""}`}
+        onClick={() => setSelectedId(t.taskId)}
+        title={t.title}
+      >
+        <div className="task-card-compact-row">
+          <span className="task-done-icon" aria-hidden="true">✓</span>
+          <span className="task-title task-title-compact">{t.title}</span>
+          <span className="task-done-meta">
+            {selectedProjectId === "all" && t.projectName && (
+              <span className="task-done-project" title={t.projectRoot}>
+                {t.projectName}
+              </span>
+            )}
+            <span className="task-done-tag">{doneTaskTrailingLabel(t)}</span>
+            {t.archivedAt && (
+              <span className="task-done-tag task-done-archived" title={t.archivedAt}>
+                archived
+              </span>
+            )}
+            {relTime && (
+              <span className="task-done-time" title={t.updatedAt ?? t.createdAt}>
+                {relTime}
+              </span>
+            )}
+          </span>
+        </div>
+      </button>
+    );
+  };
+
+
   return (
     <div className="shell">
       <header className="topbar">
@@ -1935,13 +2231,17 @@ export function AppView() {
             <button
               type="button"
               className={`primary-tab ${viewMode === "tasks" ? "active" : ""}`}
+              title={`${lifecycle.active.length} active · ${lifecycle.done.length} done · ${lifecycle.archived.length} archived`}
               onClick={() => {
                 if (viewMode !== "tasks") {
                   handleReturnToTasks();
                 }
               }}
             >
-              Tasks ({tasks.length})
+              {formatTasksTabLabel(
+                lifecycle.active.length,
+                lifecycle.active.length + lifecycle.done.length,
+              )}
             </button>
             <button
               type="button"
@@ -2221,15 +2521,55 @@ export function AppView() {
             <div className="filters">
               {(
                 [
-                  { kind: "all", label: `All (${tasks.length})` },
-                  { kind: "running", label: "Running" },
+                  {
+                    kind: "active",
+                    label:
+                      lifecycle.active.length > 0
+                        ? `Active (${lifecycle.active.length})`
+                        : "Active",
+                  },
+                  {
+                    kind: "done",
+                    label:
+                      lifecycle.done.length > 0
+                        ? `Done (${lifecycle.done.length})`
+                        : "Done",
+                  },
+                  {
+                    kind: "running",
+                    label:
+                      statusCounts.running > 0
+                        ? `Running (${statusCounts.running})`
+                        : "Running",
+                  },
                   {
                     kind: "blocked",
-                    label: blockedCount > 0 ? `Blocked (${blockedCount})` : "Blocked",
+                    label:
+                      statusCounts.blocked > 0
+                        ? `Blocked (${statusCounts.blocked})`
+                        : "Blocked",
                   },
-                  { kind: "completed", label: "Completed" },
-                  { kind: "failed", label: "Failed" },
-                  { kind: "stopped", label: "Stopped" },
+                  {
+                    kind: "failed",
+                    label:
+                      statusCounts.failed > 0
+                        ? `Failed (${statusCounts.failed})`
+                        : "Failed",
+                  },
+                  {
+                    kind: "stopped",
+                    label:
+                      statusCounts.stopped > 0
+                        ? `Stopped (${statusCounts.stopped})`
+                        : "Stopped",
+                  },
+                  {
+                    kind: "archived",
+                    label:
+                      lifecycle.archived.length > 0
+                        ? `Archived (${lifecycle.archived.length})`
+                        : "Archived",
+                  },
                 ] as const
               ).map(({ kind, label }) => (
                 <button
@@ -2245,81 +2585,101 @@ export function AppView() {
           </div>
           <div className="workspace">
             <aside className="task-list">
-              {filteredTasks.length === 0 ? (
-                <div className="empty-state">
-                  No Agent Pilot tasks yet. Ask Antigravity to dispatch a task via
-                  pilot_dispatch.
-                </div>
+              {filter === "active" ? (
+                lifecycle.active.length === 0 && lifecycle.done.length === 0 ? (
+                  <div className="empty-state">
+                    {lifecycle.archived.length > 0 ? (
+                      <>
+                        <p style={{ marginTop: 0 }}>
+                          No active or done tasks. {lifecycle.archived.length}{" "}
+                          archived task(s) are kept with their audit history.
+                        </p>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() => setFilter("archived")}
+                        >
+                          Archived ({lifecycle.archived.length})
+                        </button>
+                      </>
+                    ) : (
+                      "No Agent Pilot tasks yet. Ask Antigravity to dispatch a task via pilot_dispatch."
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    {lifecycle.active.length > 0 && (
+                      <div className="task-group-items">
+                        {lifecycle.active.map(renderTaskCard)}
+                      </div>
+                    )}
+                    {lifecycle.done.length > 0 && (
+                      <section className="task-group task-group-done">
+                        <div className="task-group-header">
+                          <button
+                            type="button"
+                            className="task-group-toggle"
+                            aria-expanded={doneExpanded}
+                            onClick={() => setDoneExpandedOverride(!doneExpanded)}
+                          >
+                            <span className="task-group-chevron" aria-hidden="true">
+                              {doneExpanded ? "▾" : "▸"}
+                            </span>
+                            <span>Done</span>
+                            <span className="task-group-count">
+                              ({lifecycle.done.length})
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-inline"
+                            disabled={busyAction}
+                            title="Archive all settled done tasks (keeps audit history)"
+                            onClick={() => void handleArchiveCompleted()}
+                          >
+                            Archive all
+                          </button>
+                        </div>
+                        {doneExpanded && (
+                          <div className="task-group-items">
+                            {lifecycle.done.map(renderCompactDoneCard)}
+                          </div>
+                        )}
+                      </section>
+                    )}
+                  </>
+                )
+              ) : filter === "done" ? (
+                lifecycle.done.length === 0 ? (
+                  <div className="empty-state">No done tasks.</div>
+                ) : (
+                  <>
+                    <div className="done-view-bar">
+                      <button
+                        type="button"
+                        className="btn btn-inline"
+                        disabled={busyAction}
+                        title="Archive all settled done tasks (keeps audit history)"
+                        onClick={() => void handleArchiveCompleted()}
+                      >
+                        Archive all done ({lifecycle.done.length})
+                      </button>
+                    </div>
+                    {lifecycle.done.map(renderCompactDoneCard)}
+                  </>
+                )
+              ) : filter === "archived" ? (
+                lifecycle.archived.length === 0 ? (
+                  <div className="empty-state">No archived tasks.</div>
+                ) : (
+                  lifecycle.archived.map(renderCompactDoneCard)
+                )
+              ) : filteredTasks.length === 0 ? (
+                <div className="empty-state">No {filter} tasks.</div>
               ) : (
-                filteredTasks.map((t) => {
-                  const gateBadge = taskGateBadge(t);
-                  return (
-                    <button
-                      key={t.taskId}
-                      type="button"
-                      className={`task-card ${t.taskId === selectedId ? "selected" : ""}`}
-                      onClick={() => setSelectedId(t.taskId)}
-                    >
-                      <div className="task-card-head">
-                        <span className="task-title">{t.title}</span>
-                        <span className={statusBadgeClass(t.status)}>
-                          <span className={`dot ${t.status === "running" ? "pulse" : ""}`} />
-                          {t.status}
-                        </span>
-                      </div>
-                      <div className="task-meta">
-                        <span className="badge badge-engine">{t.engine}</span>
-                        {selectedProjectId === "all" && t.projectName && (
-                          <span className="badge badge-project" title={t.projectRoot}>
-                            {t.projectName}
-                          </span>
-                        )}
-                        {t.modelTier && <span className="badge badge-neutral">{t.modelTier}</span>}
-                        <span className="mono">{t.model.split("/").pop()}</span>
-                        {t.worktree && <span className="badge badge-neutral">worktree</span>}
-                        {t.mergedAt && <span className="badge badge-completed">merged</span>}
-                        {t.prUrl && <span className="badge badge-neutral">PR</span>}
-                        <span>R{t.runCount}</span>
-                        <span>{t.toolCallCount} tools</span>
-                        {t.reviewGate && (t.reviewCount > 0 || t.reviewGate.securityTriggered) ? (
-                          <>
-                            <span
-                              className={reviewStatusBadgeClass(t.reviewGate.pmqaStatus)}
-                              title={`PMQA: ${t.reviewGate.pmqaRounds ?? t.pmqaReviewCount ?? 0} round(s), ${t.reviewGate.pmqaFailCount ?? 0}/${t.reviewGate.pmqaMaxRounds ?? t.maxPmqaRounds ?? t.maxReviewRounds ?? 3} failed`}
-                            >
-                              PMQA {t.reviewGate.pmqaStatus}{" "}
-                              {t.reviewGate.pmqaFailCount ?? 0}/
-                              {t.reviewGate.pmqaMaxRounds ??
-                                t.maxPmqaRounds ??
-                                t.maxReviewRounds ??
-                                3}
-                            </span>
-                            <span
-                              className={reviewStatusBadgeClass(t.reviewGate.securityStatus)}
-                              title={`Security: ${t.reviewGate.securityRounds ?? t.securityReviewCount ?? 0} round(s), ${t.reviewGate.securityFailCount ?? 0}/${t.reviewGate.securityMaxRounds ?? t.maxSecurityRounds ?? t.maxReviewRounds ?? 3} failed`}
-                            >
-                              Sec {t.reviewGate.securityStatus}{" "}
-                              {t.reviewGate.securityFailCount ?? 0}/
-                              {t.reviewGate.securityMaxRounds ??
-                                t.maxSecurityRounds ??
-                                t.maxReviewRounds ??
-                                3}
-                            </span>
-                          </>
-                        ) : (
-                          t.lastReview && (
-                            <span className={reviewVerdictBadgeClass(t.lastReview.verdict)}>
-                              {t.lastReview.role} {t.lastReview.verdict}
-                            </span>
-                          )
-                        )}
-                        {gateBadge && (
-                          <span className={gateBadge.className}>{gateBadge.label}</span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })
+                filteredTasks.map((t) =>
+                  isTaskSettled(t) ? renderCompactDoneCard(t) : renderTaskCard(t),
+                )
               )}
             </aside>
 
@@ -2358,6 +2718,46 @@ export function AppView() {
                               Cleanup Worktree
                             </button>
                           )}
+                        {detail.task.status !== "running" && (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={busyAction}
+                            title={
+                              detail.task.archivedAt
+                                ? "Unarchive this task"
+                                : "Archive this task (keeps audit history)"
+                            }
+                            onClick={() =>
+                              void handleArchiveTask(
+                                detail.task.taskId,
+                                !detail.task.archivedAt,
+                                detail.task.projectId,
+                              )
+                            }
+                          >
+                            {detail.task.archivedAt ? "Unarchive" : "Archive"}
+                          </button>
+                        )}
+                        {detail.task.status !== "running" && (
+                          <button
+                            type="button"
+                            className="btn btn-danger-subtle"
+                            disabled={busyAction || !canDeleteTask(detail.task)}
+                            title={
+                              canDeleteTask(detail.task)
+                                ? undefined
+                                : "Cleanup or merge worktree before permanently deleting this task"
+                            }
+                            onClick={() =>
+                              setDeleteConfirmTaskId((cur) =>
+                                cur === detail.task.taskId ? null : detail.task.taskId,
+                              )
+                            }
+                          >
+                            Delete…
+                          </button>
+                        )}
                         {canMessage && (
                           <button
                             type="button"
@@ -2369,6 +2769,63 @@ export function AppView() {
                         )}
                       </div>
                     </div>
+
+                    {deleteConfirmTaskId === detail.task.taskId && (
+                      <div
+                        className="delete-confirm-card"
+                        role="alertdialog"
+                        aria-labelledby="delete-confirm-title"
+                      >
+                        <div className="delete-confirm-title" id="delete-confirm-title">
+                          Permanently delete this task?
+                        </div>
+                        <div className="delete-confirm-body">
+                          This action <strong>cannot be undone</strong>. It permanently
+                          removes the task metadata, brief, timeline, and PMQA/Security
+                          review audit history from disk. Prefer Archive instead: it
+                          hides the task safely while keeping its full history.
+                        </div>
+                        <div className="delete-confirm-actions">
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={busyAction}
+                            onClick={() => setDeleteConfirmTaskId(null)}
+                          >
+                            Cancel
+                          </button>
+                          {!detail.task.archivedAt && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={busyAction}
+                              onClick={() =>
+                                void handleArchiveTask(
+                                  detail.task.taskId,
+                                  true,
+                                  detail.task.projectId,
+                                )
+                              }
+                            >
+                              Archive Instead
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-danger-solid"
+                            disabled={busyAction}
+                            onClick={() =>
+                              void handleConfirmDeleteTask(
+                                detail.task.taskId,
+                                detail.task.projectId,
+                              )
+                            }
+                          >
+                            Permanently Delete Task
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {detail.task.status === "blocked" && detail.task.blocked && (
                       <div className="blocked-card">
@@ -2410,6 +2867,11 @@ export function AppView() {
                       <span>
                         ID: <code className="mono">{detail.task.taskId}</code>
                       </span>
+                      {detail.task.archivedAt && (
+                        <span className="badge badge-neutral" title={detail.task.archivedAt}>
+                          archived
+                        </span>
+                      )}
                       <span title={detail.task.projectRoot}>
                         Project: <code className="mono">{detail.task.projectName}</code>
                       </span>

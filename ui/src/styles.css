@@ -215,6 +215,35 @@ body,
   background: var(--color-background-danger, rgba(198, 40, 40, 0.1));
 }
 
+/* Compact secondary inline action (e.g. Archive all in the Done drawer). */
+.btn-inline {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* Quiet danger trigger: colored text only, border stays neutral. */
+.btn-danger-subtle {
+  color: var(--color-text-danger, #c62828);
+}
+
+.btn-danger-subtle:hover:not(:disabled) {
+  border-color: var(--color-border-danger, #e57373);
+  background: var(--color-background-danger, rgba(198, 40, 40, 0.1));
+}
+
+.btn-danger-solid {
+  background: var(--color-text-danger, #b91c1c);
+  border-color: transparent;
+  color: var(--color-text-inverse, #ffffff);
+}
+
+.btn-danger-solid:hover:not(:disabled) {
+  opacity: 0.9;
+  background: var(--color-text-danger, #b91c1c);
+}
+
 .banner {
   padding: 7px 14px;
   font-size: 12px;
@@ -233,6 +262,36 @@ body,
 .banner.info {
   background: var(--color-background-info, rgba(25, 118, 210, 0.1));
   color: var(--color-text-info, #1565c0);
+}
+
+/* Two-step permanent-delete warning card inside the detail header. */
+.delete-confirm-card {
+  border: 1px solid var(--color-border-danger, #e57373);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--color-background-danger, rgba(198, 40, 40, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delete-confirm-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--color-text-danger, #b91c1c);
+}
+
+.delete-confirm-body {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-primary, #1a1d21);
+}
+
+.delete-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .workspace {
@@ -309,6 +368,153 @@ body,
   flex-wrap: wrap;
   font-size: 11px;
   color: var(--color-text-secondary, #5f6675);
+}
+
+/* Settled done cards: compact, muted single-row items at rest. */
+.task-card-compact {
+  padding: 6px 9px;
+  background: transparent;
+  border-color: var(--color-border-primary, #e4e6eb);
+  color: var(--color-text-secondary, #5f6675);
+  opacity: 0.72;
+  overflow: hidden;
+}
+
+.task-card-compact:hover,
+.task-card-compact:focus-visible {
+  opacity: 1;
+  border-color: var(--color-border-secondary, #b9c0cc);
+  color: var(--color-text-primary, #1a1d21);
+}
+
+.task-card-compact.selected {
+  opacity: 1;
+  border-color: var(--color-ring-primary, #2563eb);
+  color: var(--color-text-primary, #1a1d21);
+}
+
+.task-card-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.task-done-icon {
+  flex: 0 0 auto;
+  font-size: 11px;
+}
+
+.task-title-compact {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 500;
+  font-size: 12.5px;
+}
+
+.task-done-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--color-text-secondary, #5f6675);
+  white-space: nowrap;
+}
+
+.task-done-project {
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-done-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.task-done-archived {
+  color: var(--color-text-secondary, #5f6675);
+  opacity: 0.85;
+}
+
+.task-done-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.task-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Done drawer header: collapsible toggle plus the sibling Archive-all action. */
+.task-group-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.task-group-header .task-group-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Small top action strip for the dedicated Done view. */
+.done-view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-bottom: 2px;
+}
+
+/* Subtle divider only when the Done drawer follows the active section. */
+.task-group-items + .task-group-done {
+  margin-top: 6px;
+  border-top: 1px solid var(--color-border-primary, #e4e6eb);
+  padding-top: 8px;
+}
+
+.task-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border-primary, #d8dce3);
+  border-radius: 8px;
+  background: var(--color-background-tertiary, #eceef2);
+  color: var(--color-text-secondary, #525866);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.task-group-toggle:hover {
+  border-color: var(--color-border-secondary, #b9c0cc);
+  color: var(--color-text-primary, #1a1d21);
+}
+
+.task-group-chevron {
+  width: 10px;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.task-group-count {
+  color: var(--color-text-secondary, #5f6675);
+}
+
+.task-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .badge {

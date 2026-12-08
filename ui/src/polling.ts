@@ -11,6 +11,7 @@ export interface PollTaskSummary {
   stopReason?: string;
   lastError?: string;
   cleanedUpAt?: string;
+  archivedAt?: string;
   projectId?: string;
   projectName?: string;
   reviewCount: number;
@@ -49,6 +50,8 @@ export interface PollProjectSummary {
   taskCount: number;
   runningCount: number;
   blockedCount: number;
+  /** Tasks in this project with `archivedAt` set. */
+  archivedCount?: number;
 }
 
 /**
@@ -74,6 +77,7 @@ export function taskSummarySignature(task: PollTaskSummary): string {
     stopReason: task.stopReason ?? null,
     lastError: task.lastError ?? null,
     cleanedUpAt: task.cleanedUpAt ?? null,
+    archivedAt: task.archivedAt ?? null,
     projectId: task.projectId ?? null,
     reviewCount: task.reviewCount,
     pmqaReviewCount: task.pmqaReviewCount ?? null,

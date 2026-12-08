@@ -9,6 +9,7 @@ import {
   resolveSelectedTaskId,
   sanitizePromptPath,
   shouldRefreshTaskDetail,
+  taskSummarySignature,
   type PollProjectSummary,
   type PollTaskSummary,
 } from "../ui/src/polling.js";
@@ -266,6 +267,34 @@ test("taskSummarySignature changes when the owning projectId changes", () => {
       loadedDetailTaskId: "task-1",
     }),
     false,
+  );
+});
+
+test("taskSummarySignature changes when archivedAt is added or cleared", () => {
+  const base = makeTask({ taskId: "task-1" });
+  const archived = makeTask({
+    taskId: "task-1",
+    archivedAt: "2026-12-07T10:00:00.000Z",
+  });
+  // Archiving (adding archivedAt) changes the signature so idle background
+  // polls reload the detail/UI on the archive transition.
+  assert.notEqual(taskSummarySignature(base), taskSummarySignature(archived));
+  // Unarchiving (clearing archivedAt) changes it again, back to the base value.
+  assert.equal(
+    taskSummarySignature(base),
+    taskSummarySignature({ ...archived, archivedAt: undefined }),
+  );
+  // The transition is also visible through shouldRefreshTaskDetail.
+  assert.equal(
+    shouldRefreshTaskDetail({
+      forceDetail: false,
+      inTasksView: true,
+      selectedId: "task-1",
+      prevTask: base,
+      nextTask: archived,
+      loadedDetailTaskId: "task-1",
+    }),
+    true,
   );
 });
 
