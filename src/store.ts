@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { DEFAULT_MAX_REVIEW_ROUNDS } from "./config.js";
 import type { TaskRecord, TimelineEntry } from "./types.js";
 
 /**
- * Persistent file-backed store for Pi Pilot tasks under `--data_dir`.
+ * Persistent file-backed store for Agent Pilot tasks under `--data_dir`.
  * Writes `task.json` atomically so crashes never leave partial metadata.
  */
 export class TaskStore {
@@ -65,7 +66,42 @@ export class TaskStore {
     const target = this.taskJsonPath(taskId);
     if (!fs.existsSync(target)) return null;
     try {
-      return JSON.parse(fs.readFileSync(target, "utf8")) as TaskRecord;
+      const task = JSON.parse(fs.readFileSync(target, "utf8")) as TaskRecord;
+      // Persisted legacy (pi-pilot era) records have no engine field.
+      if (!task.engine) task.engine = "pi";
+      // Legacy records stored a single shared maxReviewRounds limit; normalize
+      // in-memory to per-role limits without mutating the file on disk.
+      const legacyMax =
+        typeof task.maxReviewRounds === "number" &&
+        Number.isFinite(task.maxReviewRounds) &&
+        task.maxReviewRounds >= 1
+          ? task.maxReviewRounds
+          : DEFAULT_MAX_REVIEW_ROUNDS;
+      if (
+        typeof task.maxPmqaRounds !== "number" ||
+        !Number.isFinite(task.maxPmqaRounds) ||
+        task.maxPmqaRounds < 1
+      ) {
+        task.maxPmqaRounds = legacyMax;
+      }
+      if (
+        typeof task.maxSecurityRounds !== "number" ||
+        !Number.isFinite(task.maxSecurityRounds) ||
+        task.maxSecurityRounds < 1
+      ) {
+        task.maxSecurityRounds = legacyMax;
+      }
+      // Legacy records numbered review rounds globally; rewrite them in-memory
+      // to per-role 1..n ordinals (never persisted by this read).
+      if (Array.isArray(task.reviews)) {
+        const counters = new Map<string, number>();
+        for (const review of task.reviews) {
+          const next = (counters.get(review.role) ?? 0) + 1;
+          counters.set(review.role, next);
+          review.round = next;
+        }
+      }
+      return task;
     } catch {
       return null;
     }

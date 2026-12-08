@@ -2,12 +2,23 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import type {
+  AgentPilotConfig,
+  AgyModelTier,
+  CliEngine,
+  ExecutionEngine,
   ModelTier,
-  PiPilotConfig,
+  ReviewPolicy,
+  ReviewStageConfig,
+  StageEngineConfig,
   ThinkingLevel,
-  TierModelConfig,
   ToolProfile,
 } from "./types.js";
+
+export const ExecutionEngineSchema = z.enum(["pi", "claude", "codex", "agy"]);
+
+export const CliEngineSchema = z.enum(["pi", "claude", "codex"]);
+
+export const AgyModelTierSchema = z.enum(["auto", "inherit", "pro", "flash", "flash_lite"]);
 
 export const ThinkingLevelSchema = z.enum([
   "off",
@@ -21,59 +32,112 @@ export const ThinkingLevelSchema = z.enum([
 
 export const ModelTierSchema = z.enum(["small", "large", "research"]);
 
-export const TierModelConfigPatchSchema = z.object({
-  model: z.string().optional(),
+export const ReviewPolicySchema = z.enum(["auto", "required", "skip"]);
+
+export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
+
+export const MaxReviewRoundsSchema = z.number().int().min(1).max(5);
+
+export const StageEngineConfigPatchSchema = z.object({
+  engine: ExecutionEngineSchema.optional(),
+  model: z.union([z.string().trim().max(512), z.literal("")]).optional(),
   thinking: z.union([ThinkingLevelSchema, z.literal("")]).optional(),
+  agyModel: z.union([AgyModelTierSchema, z.literal("")]).optional(),
 });
 
-export const PiPilotConfigPatchSchema = z.object({
+export const ReviewStageConfigPatchSchema = StageEngineConfigPatchSchema.extend({
+  policy: ReviewPolicySchema.optional(),
+  requiredForCompletion: z.boolean().optional(),
+  maxRounds: MaxReviewRoundsSchema.optional(),
+});
+
+export const AgentPilotConfigPatchSchema = z.object({
   defaultTier: ModelTierSchema.optional(),
+  plan: StageEngineConfigPatchSchema.optional(),
   tiers: z
     .object({
-      small: TierModelConfigPatchSchema.optional(),
-      large: TierModelConfigPatchSchema.optional(),
-      research: TierModelConfigPatchSchema.optional(),
+      small: StageEngineConfigPatchSchema.optional(),
+      large: StageEngineConfigPatchSchema.optional(),
+      research: StageEngineConfigPatchSchema.optional(),
     })
     .optional(),
   review: z
     .object({
-      pmqa: TierModelConfigPatchSchema.optional(),
-      security: TierModelConfigPatchSchema.optional(),
+      pmqa: ReviewStageConfigPatchSchema.optional(),
+      security: ReviewStageConfigPatchSchema.optional(),
     })
     .optional(),
   defaults: z
     .object({
       worktree: z.boolean().optional(),
       isolateContext: z.boolean().optional(),
-      maxReviewRounds: z.number().int().min(1).max(5).optional(),
+      /** @deprecated Legacy shared circuit-breaker limit; sets both roles when per-role maxRounds is omitted. */
+      maxReviewRounds: MaxReviewRoundsSchema.optional(),
     })
     .optional(),
 });
 
-export type PiPilotConfigPatch = z.infer<typeof PiPilotConfigPatchSchema>;
+export type StageEngineConfigPatch = z.infer<typeof StageEngineConfigPatchSchema>;
+export type ReviewStageConfigPatch = z.infer<typeof ReviewStageConfigPatchSchema>;
+export type AgentPilotConfigPatch = z.infer<typeof AgentPilotConfigPatchSchema>;
 
-export const DEFAULT_CONFIG: PiPilotConfig = {
+export interface MergeConfigOptions {
+  /**
+   * Allow an override to weaken `review.pmqa/security.policy`
+   * (`required` > `auto` > `skip`). Project overlays must never weaken the
+   * global review policy, so only global config writes/loads set this.
+   */
+  allowReviewPolicyRelaxation?: boolean;
+}
+
+const REVIEW_POLICY_RANK: Record<ReviewPolicy, number> = {
+  skip: 0,
+  auto: 1,
+  required: 2,
+};
+
+/** Returns the stricter of two review policies (`required` > `auto` > `skip`). */
+export function stricterReviewPolicy(a: ReviewPolicy, b: ReviewPolicy): ReviewPolicy {
+  return REVIEW_POLICY_RANK[a] >= REVIEW_POLICY_RANK[b] ? a : b;
+}
+
+/** @deprecated kept as an alias for older imports. */
+export type TierModelConfig = StageEngineConfig;
+
+export const DEFAULT_CONFIG: AgentPilotConfig = {
   defaultTier: "small",
+  plan: { engine: "agy", agyModel: "inherit" },
   tiers: {
-    small: {},
-    large: {},
-    research: {},
+    small: { engine: "pi" },
+    large: { engine: "pi" },
+    research: { engine: "pi" },
   },
   review: {
-    pmqa: {},
-    security: {},
+    pmqa: {
+      engine: "agy",
+      agyModel: "inherit",
+      policy: "required",
+      requiredForCompletion: true,
+      maxRounds: DEFAULT_MAX_REVIEW_ROUNDS,
+    },
+    security: {
+      engine: "agy",
+      agyModel: "inherit",
+      policy: "auto",
+      requiredForCompletion: true,
+      maxRounds: DEFAULT_MAX_REVIEW_ROUNDS,
+    },
   },
   defaults: {
     worktree: false,
     isolateContext: true,
-    maxReviewRounds: 3,
   },
 };
 
 export interface EffectiveConfigResult {
-  config: PiPilotConfig;
-  globalConfig: PiPilotConfig;
-  projectConfig: PiPilotConfigPatch | null;
+  config: AgentPilotConfig;
+  globalConfig: AgentPilotConfig;
+  projectConfig: AgentPilotConfigPatch | null;
   globalPath: string;
   projectOverlayPath?: string;
   hasProjectOverlay: boolean;
@@ -83,27 +147,46 @@ export function globalConfigPath(dataDir: string): string {
   return path.join(path.resolve(dataDir), "config.json");
 }
 
+/**
+ * Returns `.agent-pilot.json` when present. When it is absent but a legacy
+ * `.pi-pilot.json` overlay exists, that legacy path is returned for reading so
+ * existing repositories keep working.
+ */
 export function projectOverlayPath(repoRoot: string): string {
-  return path.join(path.resolve(repoRoot), ".pi-pilot.json");
+  const resolved = path.resolve(repoRoot);
+  const agentPilot = path.join(resolved, ".agent-pilot.json");
+  const legacy = path.join(resolved, ".pi-pilot.json");
+  if (!fs.existsSync(agentPilot) && fs.existsSync(legacy)) {
+    return legacy;
+  }
+  return agentPilot;
 }
 
-export function readConfigFile(filePath: string): PiPilotConfigPatch | null {
+export function readConfigFile(filePath: string): AgentPilotConfigPatch | null {
   if (!fs.existsSync(filePath)) return null;
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-    const parsed = PiPilotConfigPatchSchema.safeParse(raw);
+    const parsed = AgentPilotConfigPatchSchema.safeParse(raw);
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
   }
 }
 
-function mergeTierEntry(
-  base: TierModelConfig,
-  patch?: { model?: string; thinking?: ThinkingLevel | "" },
-): TierModelConfig {
-  const next: TierModelConfig = { ...base };
-  if (!patch) return next;
+function mergeStageEntry(
+  base: StageEngineConfig,
+  patch?: StageEngineConfigPatch,
+): StageEngineConfig {
+  const next: StageEngineConfig = { ...base };
+  if (!patch) {
+    if (next.engine === "agy" && !next.agyModel) next.agyModel = "inherit";
+    return next;
+  }
+
+  if (patch.engine !== undefined) {
+    next.engine = patch.engine;
+  }
+  // Legacy JSON without an explicit engine keeps the stage default engine.
 
   if (patch.model !== undefined) {
     const trimmed = patch.model.trim();
@@ -122,44 +205,117 @@ function mergeTierEntry(
     }
   }
 
+  if (patch.agyModel !== undefined) {
+    if (patch.agyModel === "") {
+      delete next.agyModel;
+    } else {
+      next.agyModel = patch.agyModel;
+    }
+  }
+
+  if (next.engine === "agy") {
+    if (!next.agyModel) next.agyModel = "inherit";
+  } else if (patch.agyModel === undefined) {
+    // Stale agy tier metadata must not survive an engine switch to a CLI.
+    delete next.agyModel;
+  }
+
   return next;
 }
 
+const DEFAULT_REVIEW_POLICY: Record<keyof AgentPilotConfig["review"], ReviewPolicy> = {
+  pmqa: "required",
+  security: "auto",
+};
+
+/**
+ * Merge a review stage (engine/model/thinking/agyModel) while preserving the
+ * two-key review `policy`. Legacy configs without an explicit policy fall back
+ * to `required` for PMQA and `auto` for Security.
+ */
+export function mergeReviewStageEntry(
+  base: ReviewStageConfig,
+  patch: ReviewStageConfigPatch | undefined,
+  fallbackPolicy: ReviewPolicy,
+  options: MergeConfigOptions = {},
+  legacyMaxRounds?: number,
+): ReviewStageConfig {
+  const merged: ReviewStageConfig = mergeStageEntry(base, patch);
+  const basePolicy = base.policy ?? fallbackPolicy;
+  const requested = patch?.policy ?? basePolicy;
+  merged.policy = options.allowReviewPolicyRelaxation
+    ? requested
+    : stricterReviewPolicy(basePolicy, requested);
+  const baseRequired = base.requiredForCompletion ?? true;
+  const requestedRequired = patch?.requiredForCompletion ?? baseRequired;
+  merged.requiredForCompletion = options.allowReviewPolicyRelaxation
+    ? requestedRequired
+    : baseRequired || requestedRequired;
+  merged.maxRounds =
+    patch?.maxRounds ?? legacyMaxRounds ?? base.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
+  return merged;
+}
+
 export function mergeConfigs(
-  base: PiPilotConfig,
-  override?: PiPilotConfigPatch | null,
-): PiPilotConfig {
-  const cloned: PiPilotConfig = {
+  base: AgentPilotConfig,
+  override?: AgentPilotConfigPatch | null,
+  options: MergeConfigOptions = {},
+): AgentPilotConfig {
+  const legacyMaxRounds = override?.defaults?.maxReviewRounds;
+  return {
     defaultTier: override?.defaultTier ?? base.defaultTier,
+    plan: mergeStageEntry(base.plan, override?.plan),
     tiers: {
-      small: mergeTierEntry(base.tiers.small, override?.tiers?.small),
-      large: mergeTierEntry(base.tiers.large, override?.tiers?.large),
-      research: mergeTierEntry(base.tiers.research, override?.tiers?.research),
+      small: mergeStageEntry(base.tiers.small, override?.tiers?.small),
+      large: mergeStageEntry(base.tiers.large, override?.tiers?.large),
+      research: mergeStageEntry(base.tiers.research, override?.tiers?.research),
     },
     review: {
-      pmqa: mergeTierEntry(base.review.pmqa, override?.review?.pmqa),
-      security: mergeTierEntry(base.review.security, override?.review?.security),
+      pmqa: mergeReviewStageEntry(
+        base.review.pmqa,
+        override?.review?.pmqa,
+        DEFAULT_REVIEW_POLICY.pmqa,
+        options,
+        legacyMaxRounds,
+      ),
+      security: mergeReviewStageEntry(
+        base.review.security,
+        override?.review?.security,
+        DEFAULT_REVIEW_POLICY.security,
+        options,
+        legacyMaxRounds,
+      ),
     },
     defaults: {
       worktree: override?.defaults?.worktree ?? base.defaults.worktree,
       isolateContext: override?.defaults?.isolateContext ?? base.defaults.isolateContext,
-      maxReviewRounds: override?.defaults?.maxReviewRounds ?? base.defaults.maxReviewRounds,
     },
   };
-  return cloned;
 }
 
-export function loadGlobalConfig(dataDir: string): PiPilotConfig {
+export function loadGlobalConfig(dataDir: string): AgentPilotConfig {
   const filePath = globalConfigPath(dataDir);
   const raw = readConfigFile(filePath);
-  return mergeConfigs(DEFAULT_CONFIG, raw);
+  // Global config is the user's own choice: it may relax a policy.
+  return mergeConfigs(DEFAULT_CONFIG, raw, { allowReviewPolicyRelaxation: true });
 }
 
-export function saveGlobalConfig(dataDir: string, patch: PiPilotConfigPatch): PiPilotConfig {
+export function saveGlobalConfig(
+  dataDir: string,
+  patch: AgentPilotConfigPatch,
+): AgentPilotConfig {
   const filePath = globalConfigPath(dataDir);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const current = loadGlobalConfig(dataDir);
-  const next = mergeConfigs(current, patch);
+  const next = mergeConfigs(current, patch, { allowReviewPolicyRelaxation: true });
+  if (
+    next.review.pmqa.requiredForCompletion === false &&
+    next.review.security.requiredForCompletion === false
+  ) {
+    throw new Error(
+      "At least one review role (PMQA or Security) must be required for completion.",
+    );
+  }
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
   fs.renameSync(tmp, filePath);
@@ -174,6 +330,7 @@ export function loadEffectiveConfig(
   const globalConfig = loadGlobalConfig(dataDir);
   const overlayPath = repoRoot ? projectOverlayPath(repoRoot) : undefined;
   const projectConfig = overlayPath ? readConfigFile(overlayPath) : null;
+  // A project overlay may tighten the review policy but never weaken it.
   const config = mergeConfigs(globalConfig, projectConfig);
 
   return {
@@ -186,39 +343,93 @@ export function loadEffectiveConfig(
   };
 }
 
-export interface ResolveExecutionModelInput {
+export interface ResolveExecutionTargetInput {
+  explicitEngine?: ExecutionEngine;
   explicitModel?: string;
   explicitThinking?: ThinkingLevel;
   tier?: ModelTier;
   toolProfile?: ToolProfile;
   effective: EffectiveConfigResult;
-  fallbackAutoModel: () => string;
+  /**
+   * Adapter-provided auto fallback (pi: first `pi --list-models` entry,
+   * claude/codex: "default").
+   */
+  fallbackAutoModel: (engine: CliEngine) => string;
 }
 
-export interface ResolvedExecutionModel {
+export interface ResolvedExecutionTarget {
   tier: ModelTier;
-  model: string;
+  engine: ExecutionEngine;
+  model?: string;
   thinking?: ThinkingLevel;
+  agyModel?: AgyModelTier;
   modelSource: string;
 }
 
-export function resolveExecutionModel(
-  input: ResolveExecutionModelInput,
-): ResolvedExecutionModel {
+function stageFor(
+  effective: EffectiveConfigResult,
+  tier: ModelTier,
+): {
+  project?: StageEngineConfigPatch;
+  global: StageEngineConfig;
+} {
+  return {
+    project: effective.projectConfig?.tiers?.[tier],
+    global: effective.globalConfig.tiers[tier],
+  };
+}
+
+/**
+ * Resolve the execution engine + model for a stage using this precedence:
+ * explicit request > project overlay > global config > env > adapter auto.
+ */
+export function resolveExecutionTarget(
+  input: ResolveExecutionTargetInput,
+): ResolvedExecutionTarget {
   const tier: ModelTier =
     input.tier ??
     (input.toolProfile === "read_only" ? "research" : input.effective.config.defaultTier);
 
-  const projectTier = input.effective.projectConfig?.tiers?.[tier];
-  const globalTier = input.effective.globalConfig.tiers[tier];
+  const { project, global } = stageFor(input.effective, tier);
 
-  let model: string;
-  let modelSource: string;
+  const engine: ExecutionEngine =
+    input.explicitEngine ?? project?.engine ?? global.engine ?? "pi";
 
+  // A stage configured for a different engine must not leak its model or
+  // thinking level into an explicit engine override (e.g. resuming a pi task
+  // while the tier is configured for claude).
+  const projectUsable =
+    input.explicitEngine === undefined ||
+    project === undefined ||
+    (project.engine ?? input.explicitEngine) === input.explicitEngine;
+  const globalUsable =
+    input.explicitEngine === undefined ||
+    (global.engine ?? input.explicitEngine) === input.explicitEngine;
+  const projectStage = projectUsable ? project : undefined;
+  const globalStage = globalUsable ? global : undefined;
+
+  if (engine === "agy") {
+    const agyModel: AgyModelTier =
+      (projectStage?.agyModel || globalStage?.agyModel || "inherit") as AgyModelTier;
+    return {
+      tier,
+      engine,
+      agyModel,
+      model: undefined,
+      thinking: undefined,
+      modelSource: projectStage?.engine ? `project-config:${tier}` : "global-config",
+    };
+  }
+
+  const projectModel = projectStage?.model?.trim();
+  const globalModel = globalStage?.model?.trim();
   const explicit = input.explicitModel?.trim();
-  const projectModel = projectTier?.model?.trim();
-  const globalModel = globalTier?.model?.trim();
-  const envModel = process.env.PI_PILOT_DEFAULT_MODEL?.trim();
+  const envModel =
+    process.env.AGENT_PILOT_DEFAULT_MODEL?.trim() ||
+    (engine === "pi" ? process.env.PI_PILOT_DEFAULT_MODEL?.trim() : undefined);
+
+  let model: string | undefined;
+  let modelSource: string;
 
   if (explicit) {
     model = explicit;
@@ -233,16 +444,16 @@ export function resolveExecutionModel(
     model = envModel;
     modelSource = "env";
   } else {
-    model = input.fallbackAutoModel();
+    model = input.fallbackAutoModel(engine);
     modelSource = "auto";
   }
 
+  const projectThinking =
+    projectStage?.thinking && (projectStage.thinking as string) !== ""
+      ? (projectStage.thinking as ThinkingLevel)
+      : undefined;
   const thinking: ThinkingLevel | undefined =
-    input.explicitThinking ??
-    (projectTier?.thinking && projectTier.thinking !== ("" as string)
-      ? (projectTier.thinking as ThinkingLevel)
-      : undefined) ??
-    globalTier?.thinking;
+    input.explicitThinking ?? projectThinking ?? globalStage?.thinking ?? undefined;
 
-  return { tier, model, thinking, modelSource };
+  return { tier, engine, model, thinking, modelSource };
 }

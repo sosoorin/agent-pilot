@@ -1,13 +1,13 @@
 {
-  "name": "pi-pilot",
-  "displayName": "Pi Pilot",
-  "version": "0.1.0",
+  "name": "agent-pilot",
+  "displayName": "Agent Pilot",
+  "version": "0.2.0",
   "author": "sosorin",
-  "description": "Dispatch, monitor, and review local pi CLI coding workers with optional Git worktree isolation, an interactive desktop console, and a lightweight independent review gate.",
+  "description": "Orchestrate multi-CLI coding agents (pi, claude, codex) plus native Antigravity agy subagents with per-stage engine routing, Git worktree isolation, cross-engine independent review, and an interactive desktop console.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open the Pi Pilot desktop console to check running and past worker tasks",
-    "Plan this feature and dispatch the implementation to a local pi worker, then verify and review it",
-    "Split these independent modules and run parallel pi workers in isolated Git worktrees"
+    "Open the Agent Pilot console to check running and past worker tasks",
+    "Plan this feature with agy, dispatch the implementation to a claude or codex worker, then run a cross-engine independent review",
+    "Split these independent modules and run parallel pi and codex workers in isolated Git worktrees"
   ]
 }

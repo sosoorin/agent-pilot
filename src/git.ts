@@ -65,7 +65,7 @@ export function createWorktree(
   taskId: string,
   worktreeBaseDir: string,
 ): { worktreePath: string; branch: string } {
-  const branch = `pi-pilot/${taskId}`;
+  const branch = `agent-pilot/${taskId}`;
   const worktreePath = path.join(worktreeBaseDir, taskId);
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
 
@@ -117,12 +117,40 @@ export function matchesFilePattern(filePath: string, patterns: string[]): boolea
   return false;
 }
 
+const CREDENTIAL_SEGMENT =
+  "(auth|security|permission|sandbox|crypto|credential|credentials|secret|token)";
+
+/**
+ * Credential surface detector: matches credential-ish file names
+ * (`src/auth.ts`), directory segments (`src/auth/session.ts`, `auth/`),
+ * infix hyphen/underscore names (`user-auth.ts`, `my_security_conf.json`),
+ * and dotenv files (`.env`, `.env.local`, `config/.env.production`).
+ */
+const SECURITY_CREDENTIALS_REGEX = new RegExp(
+  [
+    `(^|/)${CREDENTIAL_SEGMENT}(/|[^/]*\\.)`,
+    `(^|/)[^/]*[-_]${CREDENTIAL_SEGMENT}[^/]*\\.`,
+    `(^|/)\\.env`,
+  ].join("|"),
+  "i",
+);
+
 const SENSITIVE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
-  { label: "security/auth/credentials", regex: /(^|\/)(auth|security|permission|sandbox|crypto|credential|secret|token)[^/]*\./i },
+  { label: "security/auth/credentials", regex: SECURITY_CREDENTIALS_REGEX },
   { label: "package/dependency manifest", regex: /(^|\/)(package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.toml|Cargo\.lock|go\.mod|go\.sum|pyproject\.toml|requirements\.txt)$/ },
-  { label: "build/CI/config", regex: /(^|\/)(\.github\/|Dockerfile|Makefile|tsconfig.*\.json$|vite\.config\.|plugin\.json$|mcp_config\.json$)/ },
+  { label: "build/CI/config", regex: /(^|\/)(\.github\/|Dockerfile|Makefile|tsconfig.*\.json$|vite\.config\.|plugin\.json$|mcp_config\.json$|\.(agent|pi)-pilot\.json$)/ },
   { label: "schema/migration", regex: /(^|\/).*(schema|migration)[^/]*\./i },
 ];
+
+/**
+ * Sensitive-path labels that also imply a security-sensitive surface and must
+ * trigger the Stage 2 Security review (schema/migration is reviewed by PMQA).
+ */
+const SECURITY_SURFACE_LABELS = new Set([
+  "security/auth/credentials",
+  "package/dependency manifest",
+  "build/CI/config",
+]);
 
 function isMarkdownOrDoc(filePath: string): boolean {
   return /\.(md|markdown)$/i.test(filePath);
@@ -140,11 +168,16 @@ export function evaluateReviewWhitelist(
   let codeFiles = 0;
   let codeLines = 0;
   const sensitiveHits = new Set<string>();
+  const securityHits = new Set<string>();
 
   for (const file of files) {
     for (const rule of SENSITIVE_PATTERNS) {
       if (rule.regex.test(file.path)) {
-        sensitiveHits.add(`${rule.label} (${file.path})`);
+        const hit = `${rule.label} (${file.path})`;
+        sensitiveHits.add(hit);
+        if (SECURITY_SURFACE_LABELS.has(rule.label)) {
+          securityHits.add(hit);
+        }
       }
     }
     if (file.binary || isMarkdownOrDoc(file.path)) continue;
@@ -162,20 +195,38 @@ export function evaluateReviewWhitelist(
     reasons.push(`touches sensitive path: ${hit}`);
   }
 
+  const securityReasons = [...securityHits].map((hit) => `touches sensitive path: ${hit}`);
+
   return {
     required: reasons.length > 0,
     reasons,
     codeFiles,
     codeLines,
+    securitySuggested: securityReasons.length > 0,
+    securityReasons,
   };
 }
 
-function countFileLines(absPath: string): { lines: number; binary: boolean } {
+/**
+ * Counts lines for an untracked file, refusing symlinks and paths that escape
+ * the workdir, and only reading files that are verified regular + <= 2 MiB.
+ */
+function countFileLines(
+  absPath: string,
+  workdir: string,
+): { lines: number; binary: boolean } {
   try {
-    const stat = fs.statSync(absPath);
-    if (!stat.isFile()) return { lines: 0, binary: false };
+    const stat = fs.lstatSync(absPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) return { lines: 0, binary: false };
+
+    const resolvedRoot = path.resolve(workdir);
+    const resolved = path.resolve(absPath);
+    if (resolved !== resolvedRoot && !resolved.startsWith(`${resolvedRoot}${path.sep}`)) {
+      return { lines: 0, binary: false };
+    }
+
     if (stat.size > 2 * 1024 * 1024) return { lines: 0, binary: true };
-    const buf = fs.readFileSync(absPath);
+    const buf = fs.readFileSync(resolved);
     if (buf.includes(0)) return { lines: 0, binary: true };
     const text = buf.toString("utf8");
     if (!text) return { lines: 0, binary: false };
@@ -204,9 +255,45 @@ export function computeDiff(
     };
   }
 
-  const numstatRes = runGit(workdir, ["diff", "--numstat", task.baseCommit]);
-  const nameStatusRes = runGit(workdir, ["diff", "--name-status", task.baseCommit]);
-  const untrackedRes = runGit(workdir, ["ls-files", "--others", "--exclude-standard"]);
+  // `core.quotePath=false` keeps non-ASCII paths literal so pattern checks see
+  // the real file name; `--no-renames` prevents a rename from hiding the new
+  // path behind a single "renamed" entry.
+  const numstatRes = runGit(workdir, [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--numstat",
+    "--no-renames",
+    task.baseCommit,
+  ]);
+  const nameStatusRes = runGit(workdir, [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--name-status",
+    "--no-renames",
+    task.baseCommit,
+  ]);
+  const untrackedRes = runGit(workdir, [
+    "-c",
+    "core.quotePath=false",
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+  ]);
+
+  // Fail closed: an unreadable diff must never silently produce an empty file
+  // list (which would clear the review whitelist and the Security trigger).
+  if (!numstatRes.ok) {
+    throw new Error(
+      `Failed to compute git diff --numstat for task "${task.taskId}" (base ${task.baseCommit}): ${numstatRes.stderr || numstatRes.stdout}`,
+    );
+  }
+  if (!untrackedRes.ok) {
+    throw new Error(
+      `Failed to list untracked files for task "${task.taskId}" in ${workdir}: ${untrackedRes.stderr || untrackedRes.stdout}`,
+    );
+  }
 
   const statusMap = new Map<string, ChangedFileStat["status"]>();
   if (nameStatusRes.ok) {
@@ -231,45 +318,41 @@ export function computeDiff(
   const files: ChangedFileStat[] = [];
   const seen = new Set<string>();
 
-  if (numstatRes.ok) {
-    for (const line of numstatRes.stdout.split("\n")) {
-      if (!line.trim()) continue;
-      const parts = line.split("\t");
-      if (parts.length < 3) continue;
-      const addedRaw = parts[0];
-      const deletedRaw = parts[1];
-      const filePath = parts.slice(2).join("\t");
-      const binary = addedRaw === "-" || deletedRaw === "-";
-      const added = binary ? 0 : Number.parseInt(addedRaw, 10) || 0;
-      const deleted = binary ? 0 : Number.parseInt(deletedRaw, 10) || 0;
-      const forbidden = matchesFilePattern(filePath, task.forbiddenFiles);
-      seen.add(filePath);
-      files.push({
-        path: filePath,
-        added,
-        deleted,
-        binary,
-        status: statusMap.get(filePath) ?? "modified",
-        forbidden,
-      });
-    }
+  for (const line of numstatRes.stdout.split("\n")) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const addedRaw = parts[0];
+    const deletedRaw = parts[1];
+    const filePath = parts.slice(2).join("\t");
+    const binary = addedRaw === "-" || deletedRaw === "-";
+    const added = binary ? 0 : Number.parseInt(addedRaw, 10) || 0;
+    const deleted = binary ? 0 : Number.parseInt(deletedRaw, 10) || 0;
+    const forbidden = matchesFilePattern(filePath, task.forbiddenFiles);
+    seen.add(filePath);
+    files.push({
+      path: filePath,
+      added,
+      deleted,
+      binary,
+      status: statusMap.get(filePath) ?? "modified",
+      forbidden,
+    });
   }
 
-  if (untrackedRes.ok) {
-    for (const line of untrackedRes.stdout.split("\n")) {
-      const filePath = line.trim();
-      if (!filePath || seen.has(filePath)) continue;
-      const { lines, binary } = countFileLines(path.join(workdir, filePath));
-      const forbidden = matchesFilePattern(filePath, task.forbiddenFiles);
-      files.push({
-        path: filePath,
-        added: lines,
-        deleted: 0,
-        binary,
-        status: "untracked",
-        forbidden,
-      });
-    }
+  for (const line of untrackedRes.stdout.split("\n")) {
+    const filePath = line.trim();
+    if (!filePath || seen.has(filePath)) continue;
+    const { lines, binary } = countFileLines(path.join(workdir, filePath), workdir);
+    const forbidden = matchesFilePattern(filePath, task.forbiddenFiles);
+    files.push({
+      path: filePath,
+      added: lines,
+      deleted: 0,
+      binary,
+      status: "untracked",
+      forbidden,
+    });
   }
 
   const forbiddenViolations = files.filter((f) => f.forbidden).map((f) => f.path);

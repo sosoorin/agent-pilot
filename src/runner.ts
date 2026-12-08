@@ -1,14 +1,15 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import {
+  DEFAULT_MAX_REVIEW_ROUNDS,
   loadEffectiveConfig,
-  resolveExecutionModel,
+  resolveExecutionTarget,
   saveGlobalConfig,
+  type AgentPilotConfigPatch,
   type EffectiveConfigResult,
-  type PiPilotConfigPatch,
 } from "./config.js";
 import {
   cleanupWorktree,
@@ -17,33 +18,31 @@ import {
   findOverlappingActiveTasks,
   inspectRepo,
 } from "./git.js";
-import { evaluateRunOutcome, PiJsonStreamParser } from "./pi-events.js";
+import { getCliAdapter, listAllEngines, type CliAdapter } from "./adapters/registry.js";
+import { BLOCKED_SENTINEL, parseBlockedResponse } from "./blocked.js";
+import type { EngineInfo } from "./adapters/types.js";
+import { evaluateReviewGate, validateReviewRecord } from "./review-gate.js";
 import type { TaskStore } from "./store.js";
 import type {
+  AgentPilotConfig,
   BriefInput,
+  CliEngine,
   DiffSummary,
+  ExecutionEngine,
   ModelTier,
-  PiPilotConfig,
+  ReviewGateSummary,
   ReviewRound,
+  ReviewWhitelistResult,
   RunRecord,
   TaskRecord,
   ThinkingLevel,
   ToolProfile,
 } from "./types.js";
 
-export interface PiModelInfo {
-  provider: string;
-  model: string;
-  fullId: string;
-  context?: string;
-  maxOut?: string;
-  thinking?: string;
-  images?: string;
-}
-
 export interface DispatchParams {
   title: string;
   cwd: string;
+  engine?: ExecutionEngine;
   tier?: ModelTier;
   model?: string;
   toolProfile?: ToolProfile;
@@ -55,6 +54,9 @@ export interface DispatchParams {
   wait?: boolean;
   waitTimeoutSeconds?: number;
   maxRuntimeSeconds?: number;
+  maxPmqaRounds?: number;
+  maxSecurityRounds?: number;
+  /** @deprecated Legacy shared circuit-breaker limit; applies to both roles if per-role limits are omitted. */
   maxReviewRounds?: number;
   brief: BriefInput;
 }
@@ -81,23 +83,6 @@ const PROFILE_TOOLS: Record<Exclude<ToolProfile, "custom">, string> = {
   code: "read,write,edit,bash,grep,find,ls",
   read_only: "read,grep,find,ls",
 };
-
-export function resolvePiBinary(): string {
-  if (process.env.PI_BIN && fs.existsSync(process.env.PI_BIN)) {
-    return process.env.PI_BIN;
-  }
-  const candidates = ["/opt/homebrew/bin/pi", "/usr/local/bin/pi"];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  try {
-    const found = execFileSync("which", ["pi"], { encoding: "utf8" }).trim();
-    if (found) return found;
-  } catch {
-    // Fall through to bare command name.
-  }
-  return "pi";
-}
 
 export function renderBriefMarkdown(title: string, brief: BriefInput): string {
   const listOrNone = (items?: string[], fallback = "None specified") =>
@@ -137,10 +122,32 @@ export function renderBriefMarkdown(title: string, brief: BriefInput): string {
     "1. Files created or modified;",
     "2. Exact verification commands run, exit codes, and test counts;",
     "3. Any remaining assumptions or risks (or 'None').",
+    "",
+    "## 6. Escalation & Uncertainty Protocol",
+    "You MUST stop and escalate (do NOT guess, and never edit a forbidden path) when any of:",
+    "1. Completing the goal would require editing a `forbiddenFiles` path or adding an unapproved dependency;",
+    "2. Requirements or public contracts are contradictory or materially ambiguous;",
+    "3. A required external credential, secret, or environment prerequisite is missing.",
+    "",
+    "For routine internal implementation details that stay inside the contract and `allowedFiles`, proceed without escalating, and document your assumptions in section 3 of the final summary.",
+    "",
+    "When escalating, end your response with exactly this block (and nothing after it):",
+    "",
+    "```",
+    BLOCKED_SENTINEL,
+    "reason: forbidden_file | ambiguous_requirement | missing_prerequisite | other",
+    "question: <one concrete question for the controller>",
+    "options:",
+    "- <option 1>",
+    "- <option 2>",
+    "affected_files: path/to/file.ts, path/to/other.ts",
+    "```",
+    "",
+    "The controller will answer your question and resume this same session. Do not fabricate an answer or continue past the escalation point.",
   ];
 
   if (brief.extraContext?.trim()) {
-    sections.push("", "## 6. Additional Context", brief.extraContext.trim());
+    sections.push("", "## 7. Additional Context", brief.extraContext.trim());
   }
 
   return sections.join("\n");
@@ -169,7 +176,19 @@ function resolveToolsArg(profile: ToolProfile, customTools?: string): string {
   return PROFILE_TOOLS[profile];
 }
 
-export class PiRunner {
+export function agyInstruction(tier: ModelTier, agyModel?: string): string {
+  const modelGuidance =
+    agyModel === "auto"
+      ? 'agyModel="auto" (choose concrete Model="flash_lite" | "flash" | "pro" | "inherit" based on task complexity; do not pass "auto" literally to invoke_subagent)'
+      : `agyModel="${agyModel ?? "inherit"}"`;
+  return [
+    `Stage/tier "${tier}" is configured for engine "agy" (Antigravity native subagent), which cannot be spawned from the Agent Pilot MCP server.`,
+    `Execute this stage natively via Antigravity / invoke_subagent using ${modelGuidance}.`,
+    `Alternatively pass an explicit CLI engine ("pi" | "claude" | "codex") to pilot_dispatch.`,
+  ].join(" ");
+}
+
+export class AgentRunner {
   readonly store: TaskStore;
   private readonly active = new Map<string, ActiveProcess>();
 
@@ -181,58 +200,13 @@ export class PiRunner {
     return this.active.has(taskId);
   }
 
-  listModels(): { piBinary: string; version: string; models: PiModelInfo[] } {
-    const piBinary = resolvePiBinary();
-    const version = execFileSync(piBinary, ["--version"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    const raw = execFileSync(piBinary, ["--list-models"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    const lines = raw
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const models: PiModelInfo[] = [];
-
-    for (const line of lines) {
-      if (/^provider\s+model\s+/i.test(line) || /^-+$/.test(line)) continue;
-      const cols = line.split(/\s{2,}/);
-      if (cols.length >= 2) {
-        const provider = cols[0].trim();
-        const model = cols[1].trim();
-        models.push({
-          provider,
-          model,
-          fullId: `${provider}/${model}`,
-          context: cols[2]?.trim(),
-          maxOut: cols[3]?.trim(),
-          thinking: cols[4]?.trim(),
-          images: cols[5]?.trim(),
-        });
-      }
-    }
-
-    return { piBinary, version, models };
+  /** Adapter for a CLI engine (throws for the host-only `agy` engine). */
+  adapter(engine: CliEngine): CliAdapter {
+    return getCliAdapter(engine);
   }
 
-  private resolveFallbackAutoModel(): string {
-    const { models } = this.listModels();
-    if (models[0]?.fullId) return models[0].fullId;
-    throw new Error(
-      "No default pi model found. Pass 'model' explicitly, configure a tier via pi_config_set, set PI_PILOT_DEFAULT_MODEL, or configure a model in pi.",
-    );
-  }
-
-  listModelsSafe(): PiModelInfo[] {
-    try {
-      return this.listModels().models;
-    } catch {
-      return [];
-    }
+  listEngines(cwd?: string): EngineInfo[] {
+    return listAllEngines(cwd);
   }
 
   getEffectiveConfig(cwd?: string): EffectiveConfigResult {
@@ -246,10 +220,17 @@ export class PiRunner {
     return loadEffectiveConfig(this.store.dataDir, repoRoot);
   }
 
-  updateGlobalConfig(patch: PiPilotConfigPatch): { config: PiPilotConfig; globalPath: string } {
+  updateGlobalConfig(patch: AgentPilotConfigPatch): {
+    config: AgentPilotConfig;
+    globalPath: string;
+  } {
     const config = saveGlobalConfig(this.store.dataDir, patch);
     const effective = loadEffectiveConfig(this.store.dataDir);
     return { config, globalPath: effective.globalPath };
+  }
+
+  private fallbackAutoModel(engine: CliEngine): string {
+    return getCliAdapter(engine).fallbackAutoModel();
   }
 
   async dispatch(params: DispatchParams): Promise<TaskRecord> {
@@ -261,11 +242,26 @@ export class PiRunner {
     const taskId = makeTaskId(params.title);
     const repo = inspectRepo(cwd);
     const effective = loadEffectiveConfig(this.store.dataDir, repo.repoRoot);
+    const toolProfile: ToolProfile = params.toolProfile ?? "code";
+
+    const target = resolveExecutionTarget({
+      explicitEngine: params.engine,
+      explicitModel: params.model,
+      explicitThinking: params.thinking,
+      tier: params.tier,
+      toolProfile,
+      effective,
+      fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
+    });
+
+    if (target.engine === "agy") {
+      throw new Error(agyInstruction(target.tier, target.agyModel));
+    }
+    const engine: CliEngine = target.engine;
+
     const useWorktree = params.worktree ?? effective.config.defaults.worktree;
     if (useWorktree && (!repo.isGitRepo || !repo.repoRoot || !repo.headCommit)) {
-      throw new Error(
-        "worktree=true requires a Git repository with at least one commit.",
-      );
+      throw new Error("worktree=true requires a Git repository with at least one commit.");
     }
 
     const allowedFiles = params.brief.allowedFiles ?? [];
@@ -286,16 +282,8 @@ export class PiRunner {
       branch = wt.branch;
     }
 
-    const toolProfile: ToolProfile = params.toolProfile ?? "code";
     const tools = resolveToolsArg(toolProfile, params.customTools);
-    const resolvedModel = resolveExecutionModel({
-      explicitModel: params.model,
-      explicitThinking: params.thinking,
-      tier: params.tier,
-      toolProfile,
-      effective,
-      fallbackAutoModel: () => this.resolveFallbackAutoModel(),
-    });
+    const model = target.model ?? this.fallbackAutoModel(engine);
     const isolateContext = params.isolateContext ?? effective.config.defaults.isolateContext;
     const keepProjectContext = Boolean(params.keepProjectContext);
     const now = new Date().toISOString();
@@ -313,12 +301,13 @@ export class PiRunner {
       repoRoot: repo.repoRoot,
       isGitRepo: repo.isGitRepo,
       baseCommit: repo.headCommit,
-      model: resolvedModel.model,
-      modelTier: resolvedModel.tier,
-      modelSource: resolvedModel.modelSource,
+      engine,
+      model,
+      modelTier: target.tier,
+      modelSource: target.modelSource,
       toolProfile,
       tools,
-      thinking: resolvedModel.thinking,
+      thinking: target.thinking,
       isolateContext,
       keepProjectContext,
       sessionDir: this.store.sessionsDir(taskId),
@@ -327,7 +316,16 @@ export class PiRunner {
       forbiddenFiles,
       verificationCommand: params.brief.verificationCommand,
       overlapWarnings,
-      maxReviewRounds: params.maxReviewRounds ?? effective.config.defaults.maxReviewRounds,
+      maxPmqaRounds:
+        params.maxPmqaRounds ??
+        params.maxReviewRounds ??
+        effective.config.review.pmqa.maxRounds ??
+        DEFAULT_MAX_REVIEW_ROUNDS,
+      maxSecurityRounds:
+        params.maxSecurityRounds ??
+        params.maxReviewRounds ??
+        effective.config.review.security.maxRounds ??
+        DEFAULT_MAX_REVIEW_ROUNDS,
       runs: [],
       reviews: [],
     };
@@ -341,15 +339,17 @@ export class PiRunner {
       "Execute the task described above in the current working directory and report the requested summary.",
     ].join("\n");
 
-    const proc = this.spawnPiRun(task, {
-      kind: "dispatch",
-      prompt,
-      model: resolvedModel.model,
-      modelTier: resolvedModel.tier,
-      modelSource: resolvedModel.modelSource,
-      thinking: resolvedModel.thinking,
-      maxRuntimeSeconds: params.maxRuntimeSeconds ?? 1800,
-    });
+    const proc = this.guardSpawn(task, () =>
+      this.spawnRun(task, {
+        kind: "dispatch",
+        prompt,
+        model,
+        modelTier: target.tier,
+        modelSource: target.modelSource,
+        thinking: target.thinking,
+        maxRuntimeSeconds: params.maxRuntimeSeconds ?? 1800,
+      }),
+    );
 
     if (params.wait === false) {
       return this.store.getTask(taskId)!;
@@ -373,15 +373,14 @@ export class PiRunner {
       throw new Error(`Task working directory no longer exists: ${workdir}`);
     }
 
-    const sessionArg =
-      (task.sessionFile && fs.existsSync(task.sessionFile) ? task.sessionFile : undefined) ??
-      this.store.findSessionFile(task.sessionDir, task.sessionId) ??
-      task.sessionId;
+    const engine: CliEngine = task.engine ?? "pi";
 
-    if (!sessionArg) {
-      throw new Error(
-        `No saved pi session found for task "${params.taskId}" in ${task.sessionDir}`,
-      );
+    const sessionFile =
+      (task.sessionFile && fs.existsSync(task.sessionFile) ? task.sessionFile : undefined) ??
+      this.store.findSessionFile(task.sessionDir, task.sessionId);
+
+    if (!task.sessionId && !sessionFile) {
+      throw new Error(`No saved ${engine} session found for task "${params.taskId}"`);
     }
 
     let model = task.model;
@@ -391,15 +390,16 @@ export class PiRunner {
 
     if (params.model?.trim() || params.tier) {
       const effective = loadEffectiveConfig(this.store.dataDir, task.repoRoot);
-      const resolved = resolveExecutionModel({
+      const resolved = resolveExecutionTarget({
+        explicitEngine: engine,
         explicitModel: params.model,
         explicitThinking: params.thinking,
         tier: params.tier ?? task.modelTier,
         toolProfile: task.toolProfile,
         effective,
-        fallbackAutoModel: () => this.resolveFallbackAutoModel(),
+        fallbackAutoModel: (target) => this.fallbackAutoModel(target),
       });
-      model = resolved.model;
+      model = resolved.model ?? model;
       modelTier = resolved.tier;
       modelSource = resolved.modelSource;
       thinking = resolved.thinking;
@@ -412,16 +412,22 @@ export class PiRunner {
       });
     }
 
-    const proc = this.spawnPiRun(task, {
-      kind: "resume",
-      prompt: params.message,
-      sessionArg,
-      model,
-      modelTier,
-      modelSource,
-      thinking,
-      maxRuntimeSeconds: params.maxRuntimeSeconds ?? 1800,
-    });
+    const proc = this.guardSpawn(
+      { ...task, engine, sessionFile, sessionId: task.sessionId },
+      () =>
+        this.spawnRun(
+          { ...task, engine, sessionFile, sessionId: task.sessionId },
+          {
+            kind: "resume",
+            prompt: params.message,
+            model,
+            modelTier,
+            modelSource,
+            thinking,
+            maxRuntimeSeconds: params.maxRuntimeSeconds ?? 1800,
+          },
+        ),
+    );
 
     if (params.wait === false) {
       return this.store.getTask(params.taskId)!;
@@ -492,20 +498,34 @@ export class PiRunner {
   recordReview(
     taskId: string,
     review: Omit<ReviewRound, "round" | "recordedAt">,
-  ): { task: TaskRecord; circuitBreakerHit: boolean } {
-    let circuitBreakerHit = false;
+  ): { task: TaskRecord; circuitBreakerHit: boolean; reviewGate: ReviewGateSummary } {
+    const existing = this.store.getTask(taskId);
+    if (!existing) throw new Error(`Task not found: ${taskId}`);
+
+    const effective = loadEffectiveConfig(this.store.dataDir, existing.repoRoot);
+    // The diff whitelist is the user/diff override for Stage 2: a security-
+    // sensitive diff both triggers the gate and forbids a Security N/A.
+    const whitelist = computeDiff(existing).reviewWhitelist;
+    validateReviewRecord(existing, effective.config, review, whitelist);
+
     const updated = this.store.updateTask(taskId, (task) => {
-      const nextRound = task.reviews.length + 1;
-      const round: ReviewRound = {
+      // Round numbers are per role (1..n within PMQA or Security), not global.
+      const nextRound = task.reviews.filter((r) => r.role === review.role).length + 1;
+      task.reviews.push({
         ...review,
         round: nextRound,
         recordedAt: new Date().toISOString(),
-      };
-      task.reviews.push(round);
-      const failRounds = task.reviews.filter((r) => r.verdict === "FAIL").length;
-      circuitBreakerHit = failRounds >= task.maxReviewRounds;
+      });
     });
-    return { task: updated, circuitBreakerHit };
+
+    const reviewGate = evaluateReviewGate(updated, effective.config, whitelist);
+    return { task: updated, circuitBreakerHit: reviewGate.circuitBreakerHit, reviewGate };
+  }
+
+  /** Evaluate the two-key (PMQA + Security) review gate for a persisted task. */
+  getReviewGate(task: TaskRecord, whitelist?: ReviewWhitelistResult): ReviewGateSummary {
+    const effective = loadEffectiveConfig(this.store.dataDir, task.repoRoot);
+    return evaluateReviewGate(task, effective.config, whitelist);
   }
 
   cleanupTask(
@@ -517,6 +537,19 @@ export class PiRunner {
     }
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
+
+    if (!options.force && task.status === "completed" && task.reviews.length > 0) {
+      // Fail closed: computeDiff() throws if the diff cannot be inspected, and
+      // a security-sensitive diff must keep the gate open even after a stale
+      // `Security: N/A` was recorded.
+      const whitelist = computeDiff(task).reviewWhitelist;
+      const reviewGate = this.getReviewGate(task, whitelist);
+      if (!reviewGate.closed) {
+        throw new Error(
+          `Cannot clean up task "${taskId}" while review gate is open: ${reviewGate.nextAction}. Close the required review gate(s) (${reviewGate.requiredRoles.join(" + ")}) or pass force=true.`,
+        );
+      }
+    }
 
     let removedWorktree = false;
     let deletedBranch = false;
@@ -553,12 +586,31 @@ export class PiRunner {
     return outcome;
   }
 
-  private spawnPiRun(
+  private guardSpawn(task: TaskRecord, spawnFn: () => ActiveProcess): ActiveProcess {
+    try {
+      return spawnFn();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.store.updateTask(task.taskId, (t) => {
+        t.status = "failed";
+        t.lastError = message;
+        t.blocked = undefined;
+        const run = t.runs[t.runs.length - 1];
+        if (run && run.status === "running") {
+          run.status = "failed";
+          run.endedAt = new Date().toISOString();
+          run.failureReason = message;
+        }
+      });
+      throw err;
+    }
+  }
+
+  private spawnRun(
     task: TaskRecord,
     opts: {
       kind: "dispatch" | "resume";
       prompt: string;
-      sessionArg?: string;
       model: string;
       modelTier?: ModelTier;
       modelSource?: string;
@@ -567,37 +619,35 @@ export class PiRunner {
     },
   ): ActiveProcess {
     const workdir = task.worktreePath ?? task.cwd;
-    const piBinary = resolvePiBinary();
-    const argv: string[] = [
-      "-p",
-      "--mode",
-      "json",
-      "--model",
-      opts.model,
-      "--tools",
-      task.tools,
-      "--session-dir",
-      task.sessionDir,
-    ];
+    const engine: CliEngine = task.engine ?? "pi";
+    const adapter = getCliAdapter(engine);
 
-    if (opts.thinking) {
-      argv.push("--thinking", opts.thinking);
-    }
-    if (opts.sessionArg) {
-      argv.push("--session", opts.sessionArg);
-    }
-    if (task.isolateContext) {
-      argv.push("--no-extensions", "--no-mcp");
-      if (!task.keepProjectContext) {
-        argv.push("--no-context-files");
-      }
-    }
-    argv.push("--", opts.prompt);
-
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    if (task.keepProjectContext || !task.isolateContext) {
-      env.PI_KANDER_RULES = "0";
-    }
+    const spec =
+      opts.kind === "resume"
+        ? adapter.buildResumeCommand({
+            prompt: opts.prompt,
+            workdir,
+            tools: task.tools,
+            toolProfile: task.toolProfile,
+            sessionId: task.sessionId,
+            sessionFile: task.sessionFile,
+            sessionDir: task.sessionDir,
+            model: opts.model,
+            thinking: opts.thinking,
+            isolateContext: task.isolateContext,
+            keepProjectContext: task.keepProjectContext,
+          })
+        : adapter.buildDispatchCommand({
+            prompt: opts.prompt,
+            workdir,
+            tools: task.tools,
+            toolProfile: task.toolProfile,
+            model: opts.model,
+            thinking: opts.thinking,
+            sessionDir: task.sessionDir,
+            isolateContext: task.isolateContext,
+            keepProjectContext: task.keepProjectContext,
+          });
 
     const runNumber = task.runs.length + 1;
     const startedAt = new Date().toISOString();
@@ -605,9 +655,11 @@ export class PiRunner {
     this.store.updateTask(task.taskId, (t) => {
       t.status = "running";
       t.lastError = undefined;
+      t.blocked = undefined;
       t.runs.push({
         runNumber,
         kind: opts.kind,
+        engine,
         startedAt,
         status: "running",
         model: opts.model,
@@ -627,9 +679,9 @@ export class PiRunner {
       });
     });
 
-    const child = spawn(piBinary, argv, {
+    const child = spawn(spec.binary, spec.argv, {
       cwd: workdir,
-      env,
+      env: spec.env ?? { ...process.env },
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -640,7 +692,7 @@ export class PiRunner {
       completionPromise: Promise.resolve(task),
     };
 
-    const parser = new PiJsonStreamParser();
+    const parser = adapter.createParser();
     const stderrStream = fs.createWriteStream(this.store.stderrPath(task.taskId), { flags: "a" });
     child.stderr.pipe(stderrStream);
 
@@ -681,7 +733,7 @@ export class PiRunner {
         const summary = parser.getSummary();
         const outcome = spawnError
           ? { status: "failed" as const, reason: spawnError.message }
-          : evaluateRunOutcome({
+          : adapter.evaluateOutcome({
               exitCode,
               signal,
               manuallyStopped: activeState.manuallyStopped,
@@ -690,23 +742,33 @@ export class PiRunner {
             });
 
         const endedAt = new Date().toISOString();
-        const sessionFile = this.store.findSessionFile(task.sessionDir, summary.sessionId);
+        const sessionFile =
+          engine === "pi" ? this.store.findSessionFile(task.sessionDir, summary.sessionId) : undefined;
+        // Only a genuinely completed run may escalate: a failed/stopped run has
+        // no trustworthy final answer to parse.
+        const blockedInfo =
+          !spawnError && outcome.status === "completed"
+            ? parseBlockedResponse(summary.finalResponse, endedAt)
+            : null;
+        const finalStatus = blockedInfo ? "blocked" : outcome.status;
 
         const updated = this.store.updateTask(task.taskId, (t) => {
-          t.status = outcome.status;
-          t.lastError = outcome.reason;
+          t.status = finalStatus;
+          t.lastError = blockedInfo ? undefined : outcome.reason;
+          t.blocked = blockedInfo ?? undefined;
           if (summary.sessionId) t.sessionId = summary.sessionId;
           if (sessionFile) t.sessionFile = sessionFile;
 
           const run: RunRecord | undefined = t.runs[t.runs.length - 1];
           if (run) {
             run.endedAt = endedAt;
-            run.status = outcome.status;
+            run.status = finalStatus;
+            run.blocked = blockedInfo ?? undefined;
             run.exitCode = exitCode;
             run.signal = signal;
             run.stopReason = summary.lastStopReason;
             run.settledAborted = summary.settledAborted;
-            run.failureReason = outcome.reason;
+            run.failureReason = blockedInfo ? undefined : outcome.reason;
             run.sessionId = summary.sessionId ?? t.sessionId;
             run.sessionFile = sessionFile ?? t.sessionFile;
             run.finalResponse = summary.finalResponse;
@@ -720,11 +782,12 @@ export class PiRunner {
           seq: Date.now(),
           timestamp: endedAt,
           kind: "system",
-          isError: outcome.status !== "completed",
-          message:
-            outcome.status === "completed"
-              ? `Run #${runNumber} completed (${summary.toolCallCount} tool calls)`
-              : `Run #${runNumber} ${outcome.status}: ${outcome.reason ?? "unknown"}`,
+          isError: blockedInfo ? false : outcome.status !== "completed",
+          message: blockedInfo
+            ? `Run #${runNumber} (${engine}) blocked (needs input): ${blockedInfo.question.slice(0, 240)}`
+            : outcome.status === "completed"
+              ? `Run #${runNumber} (${engine}) completed (${summary.toolCallCount} tool calls)`
+              : `Run #${runNumber} (${engine}) ${outcome.status}: ${outcome.reason ?? "unknown"}`,
         });
 
         resolve(updated);
@@ -738,3 +801,4 @@ export class PiRunner {
     return activeState;
   }
 }
+

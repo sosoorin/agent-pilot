@@ -1,10 +1,10 @@
 {
-  "name": "pi-pilot",
-  "version": "0.1.0",
+  "name": "agent-pilot",
+  "version": "0.2.0",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "Antigravity desktop plugin for dispatching, monitoring, and reviewing local pi CLI coding workers.",
+  "description": "Antigravity desktop plugin for orchestrating multi-CLI coding agents (pi, claude, codex) plus native agy subagents with tiered model config, worktree isolation, and independent review tracking.",
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.json",
     "build:server": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.mjs",

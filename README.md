@@ -1,22 +1,38 @@
-# Pi Pilot
+# Agent Pilot
 
-**Pi Pilot** is an Antigravity Desktop plugin that turns your local `pi` CLI into an observable, structured coding sub-agent with optional Git worktree isolation, an interactive MCP App desktop console, and a lightweight independent review gate.
+**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs into observable, structured sub-agents — and lets you route every workflow stage to a different engine. It orchestrates **`pi`**, **`claude`**, and **`codex`** CLI workers plus the native Antigravity **`agy`** subagent, with per-stage engine/model routing, optional Git worktree isolation, an interactive MCP App desktop console, and a Kander-inspired **two-stage `PMQA` + `Security` evidence gate**.
+
+## Supported Engines
+
+| Engine | Kind | Dispatch | Stage controls |
+| --- | --- | --- | --- |
+| `pi` | CLI | `pilot_dispatch(engine: "pi")` | Model (auto-discovered via `pi --list-models`) + thinking level (`off` … `max`) |
+| `claude` | CLI | `pilot_dispatch(engine: "claude")` | Model text/preset (`sonnet`, `opus`, `haiku`) + effort (`low` … `max`) |
+| `codex` | CLI | `pilot_dispatch(engine: "codex")` | Model text/preset (`gpt-5-codex`, `o3`, `o4-mini`, `gpt-4.1`) + reasoning effort (`low` … `xhigh`) |
+| `agy` | Host | Native `invoke_subagent` by Antigravity | Subagent tier `auto` / `inherit` / `pro` / `flash` / `flash_lite` |
+
+Missing or uninstalled CLIs are reported by `pilot_list_engines` and shown as `not installed` in the console; stages routed to them fail gracefully instead of crashing the server.
 
 ## Features
 
-- **Process-level `pi --mode json` orchestration**: Spawns `pi` via `argv` arrays (no shell interpolation), isolates extensions/context by default (`--no-extensions --no-mcp --no-context-files`, or `PI_KANDER_RULES=0` when preserving repo context), and verifies true completion (`stopReason === "stop"` and `agent_settled.aborted === false`) rather than trusting exit code `0` alone.
-- **Hybrid Git isolation**: Run single tasks directly in the project directory (`worktree: false`) or spin up isolated `pi-pilot/<taskId>` branches and external worktrees (`worktree: true`) for parallel or high-risk edits, with active-task overlap warnings and frozen `baseCommit` diffs.
-- **Interactive Desktop Console (MCP App)**: Opens in both Antigravity's side pane (`aux_pane`) and left sidebar (`global`) with live auto-refresh, `Timeline / Diff / Brief / Review` tabs, clickable changed files (`toggle-aux-pane`), stop/resume controls (including tier escalation), worktree cleanup, one-click `Send to Chat`, and a **Config** settings view.
-- **Tiered Model & Orchestration Config**: Map `small`, `large`, `research`, and advisory `review.pmqa` / `review.security` tiers to local `pi` models and thinking levels via the **Config** UI view, `pi_config_set`, or per-project `.pi-pilot.json` overlays.
-- **Lightweight Evidence Gate & Workflow Skill**: Includes an English `SKILL.md` guiding planning, self-checks, forbidden-file checks, review trigger whitelists, independent `PMQA` / `Security` rounds (`pi_record_review`), incremental re-reviews, and a 2–3 round circuit breaker.
+- **Multi-CLI process orchestration**: Spawns each engine via `argv` arrays (no shell interpolation), isolates user-level extensions/context by default, and verifies true completion semantics per engine instead of trusting exit code `0`.
+- **Per-stage engine routing**: Route `plan`, `tiers.small`, `tiers.large`, `tiers.research`, `review.pmqa`, and `review.security` to any of the four engines, each with its own model/effort/tier controls.
+- **Hybrid Git isolation**: Run single tasks directly in the project directory (`worktree: false`) or spin up isolated `agent-pilot/<taskId>` branches and external worktrees (`worktree: true`) for parallel or high-risk edits, with active-task overlap warnings and frozen `baseCommit` diffs.
+- **Cross-engine independent review**: The reviewer runs on the stage's configured engine — a fresh read-only CLI worker for `pi`/`claude`/`codex`, or a fresh `agy` `research` subagent — always isolated from the coding session. Every round records `reviewerEngine` and `reviewerModel`.
+- **Two-stage review gate (Kander-inspired)**: `PMQA` (Stage 1: contract, architecture, correctness, regressions, tests) and `Security` (Stage 2: trust boundaries and end-to-end exploit chains) are tracked as **independent per-role gates** with `auto` / `required` / `skip` policies, a per-role `requiredForCompletion` flag, explicit `N/A` accounting, a PMQA-emitted `securitySurface` trigger, per-role rounds, a `reviewGate.nextAction` state machine, and mandatory unresolved-items reporting.
+- **Interactive Desktop Console (MCP App)**: Opens in Antigravity's side pane (`aux_pane`) and left sidebar (`global`) with live auto-refresh, engine badges, `Timeline / Diff / Brief / Review` tabs, clickable changed files, stop/resume controls (including tier escalation), worktree cleanup, one-click `Send to Chat`, and a **Config** view with a detected-engine strip and per-stage routing. The **Review** tab splits into independent `PMQA | Security` panels, each with its own gate card, unresolved items, and rounds.
+- **Workflow Skills**: Ship an English `agent-pilot` orchestration `SKILL.md` (engine discovery, stage routing, AGY compliance, self-checks, forbidden-file checks, review trigger whitelists, closure gate, incremental re-reviews, and a 2–3 round circuit breaker) plus dedicated `agent-pilot-pmqa` and `agent-pilot-security` reviewer skills carrying the full per-role rubrics and reviewer prompt templates.
 
 ## Prerequisites
 
 - macOS or Linux
 - [Node.js](https://nodejs.org/) >= 22
 - [pnpm](https://pnpm.io/)
-- Local [`pi` CLI](https://github.com/earendil-works/pi) installed and configured (`pi --list-models` returns at least one available model)
-- Antigravity Desktop
+- At least one usable worker engine:
+  - [`pi` CLI](https://github.com/earendil-works/pi) (recommended default worker, `pi --list-models` must return at least one model)
+  - `claude` CLI (Claude Code)
+  - `codex` CLI (OpenAI Codex)
+- Antigravity Desktop (provides the native `agy` engine)
 
 ## Installation & Deployment
 
@@ -25,56 +41,185 @@ pnpm install
 pnpm run deploy
 ```
 
-`pnpm run deploy` builds the self-contained MCP server (`dist/server.mjs`) and single-file console UI (`dist/console.html`), then installs the plugin bundle into `~/.gemini/config/plugins/pi-pilot/`. Antigravity discovers it automatically without a restart.
+`pnpm run deploy` builds the self-contained MCP server (`dist/server.mjs`) and single-file console UI (`dist/console.html`), then installs the plugin bundle into `~/.gemini/config/plugins/agent-pilot/`:
+
+```
+~/.gemini/config/plugins/agent-pilot/
+├── plugin.json
+├── mcp_config.json
+├── assets/logo.svg
+├── skills/agent-pilot/SKILL.md
+├── skills/agent-pilot-pmqa/SKILL.md
+├── skills/agent-pilot-security/SKILL.md
+├── dist/server.mjs
+├── dist/console.html
+└── bin/agent-pilot-mcp        # executable wrapper (node dist/server.mjs)
+```
+
+Antigravity discovers it automatically without a restart. The MCP server is registered as `pilot`:
+
+```json
+{ "mcpServers": { "pilot": { "command": "/bin/sh", "args": ["${PLUGIN_ROOT}/bin/agent-pilot-mcp", "--data_dir=${PLUGIN_DATA}"] } } }
+```
 
 Once installed:
-- Open **Pi Pilot** from the side pane `+` menu or the left sidebar.
-- Ask Antigravity to plan and dispatch scoped coding or research tasks to `pi`.
+- Open **Agent Pilot** from the side pane `+` menu or the left sidebar.
+- Ask Antigravity to plan and dispatch scoped coding or research tasks to any configured engine.
 
 ## MCP Tools
 
 | Tool | Purpose |
 | --- | --- |
-| `pi_list_models` | Inspect local `pi` version and available `provider/model` IDs |
-| `pi_dispatch` | Freeze baseline, render structured brief, and spawn a `pi` worker |
-| `pi_resume` | Resume an existing task in-place via its saved `pi` session |
-| `pi_status` | List all tasks or inspect one task's timeline and stderr tail |
-| `pi_wait` | Block until asynchronous workers settle or timeout elapses |
-| `pi_stop` | Stop a running `pi` worker cleanly (`SIGTERM` -> `SIGKILL` fallback) |
-| `pi_diff` | Compute changes since `baseCommit`, check forbidden files, and evaluate review whitelist |
-| `pi_record_review` | Record `PMQA` / `Security` review verdicts and track the circuit breaker |
-| `pi_cleanup` | Remove an isolated Git worktree (and optionally its branch) |
-| `pi_config_get` | Inspect effective tiered model configuration and available `pi` models |
-| `pi_config_set` | Update and persist global model tiers, thinking levels, and defaults |
-| `pi_console` | Open the interactive Pi Pilot desktop console (with **Config** settings view) |
+| `pilot_list_engines` | Inspect `pi`, `claude`, `codex`, and `agy`: install state, version, capabilities, models/tiers |
+| `pilot_dispatch` | Freeze baseline, render a structured brief, and spawn a CLI worker (`pi` / `claude` / `codex`) |
+| `pilot_resume` | Resume an existing CLI task in-place via its persisted session |
+| `pilot_status` | List all tasks or inspect one task's timeline and stderr tail |
+| `pilot_wait` | Block until asynchronous workers settle or the timeout elapses |
+| `pilot_stop` | Stop a running worker cleanly (`SIGTERM` → `SIGKILL` fallback) |
+| `pilot_diff` | Compute changes since `baseCommit`, check forbidden files, and evaluate the review whitelist |
+| `pilot_record_pmqa` | Record a Stage 1 `PMQA` round (`PASS` / `FAIL` / `N/A`) with `securitySurface` / `securitySurfaceReason`, `reviewerEngine` / `reviewerModel`, findings and dispositions; returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.pmqa` |
+| `pilot_record_security` | Record a Stage 2 `Security` round (`PASS` / `FAIL` / `N/A`) with `reviewerEngine` / `reviewerModel`, findings and dispositions; returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.security` |
+| `pilot_cleanup` | Remove an isolated Git worktree (and optionally its branch) |
+| `pilot_config_get` | Inspect effective per-stage routing (global + project overlay) and available engines/models |
+| `pilot_config_set` | Update and persist global stage routing, models, effort, and execution defaults |
+| `pilot_console` | Open the interactive Agent Pilot desktop console (with **Config** view) |
 
-## Model Configuration
+## Configuration
 
-Pi Pilot supports orchestrator-style model tiers persisted globally in `${PLUGIN_DATA}/config.json` and optionally overridden per repository in `<repoRoot>/.pi-pilot.json`:
+Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optionally overridden per repository in `<repoRoot>/.agent-pilot.json` (legacy `.pi-pilot.json` files are still read as a fallback overlay).
 
-1. **Tiers**: `small` (fast routine work), `large` (complex tasks & rework escalation), `research` (read-only exploration), plus advisory `review.pmqa` and `review.security` entries.
-2. **Precedence**: `explicit model` > `project .pi-pilot.json` > `global config.json` > `PI_PILOT_DEFAULT_MODEL` > first model from `pi --list-models`.
-3. **Editing**: Click **Config** in the Pi Pilot desktop console top bar or call `pi_config_set`.
+```json
+{
+  "defaultTier": "small",
+  "plan": { "engine": "agy", "agyModel": "inherit" },
+  "tiers": {
+    "small":    { "engine": "claude", "model": "sonnet", "thinking": "low" },
+    "large":    { "engine": "codex", "model": "gpt-5-codex", "thinking": "high" },
+    "research": { "engine": "pi", "model": "provider/research-model" }
+  },
+  "review": {
+    "pmqa":     { "engine": "agy", "agyModel": "inherit", "policy": "required", "requiredForCompletion": true, "maxRounds": 3 },
+    "security": { "engine": "codex", "model": "gpt-5-codex", "thinking": "high", "policy": "auto", "requiredForCompletion": true, "maxRounds": 3 }
+  },
+  "defaults": { "worktree": false, "isolateContext": true }
+}
+```
+
+1. **Stages**: `plan` (planning), `tiers.small` (fast routine work), `tiers.large` (complex tasks & rework escalation), `tiers.research` (read-only exploration), `review.pmqa` and `review.security` (independent review).
+2. **Per-stage fields**: `engine` (`pi` | `claude` | `codex` | `agy`), plus `model` and `thinking` for CLI engines, or `agyModel` (`auto` | `inherit` | `pro` | `flash` | `flash_lite`) for `agy`. Review stages additionally accept `policy` (`auto` | `required` | `skip`), defaulting to `required` for `pmqa` and `auto` for `security`, `requiredForCompletion` (default `true`), and `maxRounds` (`1`–`5`, default `3`, independent per-role failed-round circuit-breaker limit). Setting `requiredForCompletion: false` makes that role **advisory**: it is still evaluated and reported, but it does not block `reviewGate.closed` or `pilot_cleanup`. At least one role must remain required — `pilot_config_set` / `app_save_config` reject a config where both are `false`. Legacy `defaults.maxReviewRounds` is still honored as a fallback for both roles when per-role `maxRounds` is omitted.
+3. **Precedence**: `explicit model` > `project .agent-pilot.json` > `global config.json` > `AGENT_PILOT_DEFAULT_MODEL` > adapter auto model (first `pi --list-models` entry, or the CLI default for `claude` / `codex`).
+4. **Editing**: Click **Config** in the Agent Pilot console — the detected-engine strip shows what is installed, and each stage row renders engine-specific controls — or call `pilot_config_set`.
+
+### AGY Compliance
+
+- Keep `agyModel` at `"inherit"` unless the user explicitly configured `auto`, `pro`, `flash`, or `flash_lite`.
+- Always pass the configured model to `invoke_subagent`. Fixed tiers (`inherit` / `pro` / `flash` / `flash_lite`) are passed verbatim, never upgraded or downgraded.
+- `auto` does controller-side complexity routing into `flash_lite` / `flash` / `pro` / `inherit` and is never passed literally to `invoke_subagent`; the resolved tier is recorded as `auto-><chosen>` (e.g. `auto->pro`) for review provenance.
+- Never silently switch models on quota/availability errors — ask the user first.
+
+## Two-Stage Review Gate (Kander-inspired)
+
+Independent review is a **two-key evidence gate**. `PMQA` and `Security` are tracked as **independent per-role gates** in `reviewGate`, and neither may be silently skipped.
+
+| Stage | Role | Skill | Finding IDs | Scope |
+| --- | --- | --- | --- | --- |
+| 1 | `PMQA` | `agent-pilot-pmqa` | `PMQA-` | Contract compliance, forbidden files, architecture, correctness, regressions, real test coverage. **Forbidden from auditing Security** or declaring "security verified safe"; it only emits `securitySurface: true \| false` plus `securitySurfaceReason`. |
+| 2 | `Security` | `agent-pilot-security` | `Security-` | Untrusted inputs across trust boundaries and end-to-end exploit chains (authn/authz, injection, path traversal, secrets, deserialization, SSRF, dependency risk). |
+
+**Per-role rounds**: every `ReviewRound` carries a `round` that is a **per-role 1-based ordinal** (`1..n` within `PMQA` or within `Security`). Round numbers are never comparable across roles; use `reviewGate.pmqa.latestRound` / `reviewGate.security.latestRound` for the count inside a role. Legacy persisted tasks are normalized on read.
+
+**Policies** (`review.pmqa.policy` / `review.security.policy`):
+- `auto` — stage runs whenever it is triggered (PMQA flag / diff whitelist / required security policy).
+- `required` — stage must always produce a verdict and can never be recorded as `N/A`.
+- `skip` — stage is optional and may be recorded as `N/A` with a concrete reason.
+
+**Required vs. advisory roles** (`review.<role>.requiredForCompletion`, default `true`):
+- `requiredForCompletion: true` — the role is listed in `reviewGate.requiredRoles` and must close (`passed` or `na`) before the gate can close.
+- `requiredForCompletion: false` — the role is **advisory**: still evaluated and reported through its `roleGate` and through `reviewGate.unresolvedItems`, but it does not block `reviewGate.closed` or `pilot_cleanup`.
+- At least one role must remain required; `pilot_config_set` / `app_save_config` reject a config where both roles are advisory. Project overlays may tighten `false → true` but never weaken it.
+
+**Two-key `PASS | FAIL | N/A` accounting** (per role, via its own tool):
+- Record Stage 1 with `pilot_record_pmqa` and Stage 2 with `pilot_record_security`.
+- `N/A` requires a non-empty `summary` explaining why the role does not apply and cannot carry `findings` or `nonBlocking` items.
+- The backend rejects `Security: N/A` when `securityTriggered === true`, when `review.security.policy === "required"`, or when the Security `N/A` predates a required PMQA round.
+- `PMQA` cannot substitute for `Security`, and a `Security` pass does not satisfy the PMQA contract check.
+
+**`securitySurface` trigger**: Stage 2 is mandatory whenever `reviewGate.securityTriggered === true`, which happens when `review.security.policy === "required"`, OR the latest PMQA round set `securitySurface: true`, OR `pilot_diff.reviewWhitelist.securitySuggested === true`, or when the user explicitly requests it. Security-only fixes receive an incremental Security re-review on `lastReviewedCommit..HEAD` and do **not** reopen a passed PMQA.
+
+**`reviewGate` state machine**: `pilot_record_pmqa`, `pilot_record_security`, `pilot_status`, and `pilot_diff` return:
+
+```json
+{
+  "reviewGate": {
+    "closed": false,
+    "requiredRoles": ["PMQA", "Security"],
+    "pmqa": {
+      "role": "PMQA",
+      "policy": "required",
+      "status": "passed",
+      "closed": true,
+      "requiredForCompletion": true,
+      "circuitBreakerHit": false,
+      "nextAction": "PMQA closed (passed)",
+      "latestRound": 1,
+      "lastVerdict": "PASS",
+      "roundCount": 1,
+      "failCount": 0,
+      "maxRounds": 3,
+      "reviewedCommit": "a1b2c3d..."
+    },
+    "security": {
+      "role": "Security",
+      "policy": "auto",
+      "status": "pending",
+      "closed": false,
+      "requiredForCompletion": true,
+      "circuitBreakerHit": false,
+      "nextAction": "Run Stage 2 Security review (diff touches security-sensitive files)",
+      "roundCount": 0,
+      "failCount": 0,
+      "maxRounds": 3
+    },
+    "securityTriggered": true,
+    "securityTriggerReason": "diff touches security-sensitive files",
+    "circuitBreakerHit": false,
+    "nextAction": "Run Stage 2 Security review (diff touches security-sensitive files)",
+    "unresolvedItems": []
+  }
+}
+```
+
+- Each role gate exposes `closed`, `requiredForCompletion`, `circuitBreakerHit`, and its own `nextAction`; `requiredRoles` lists the roles that block completion.
+- Overall `closed` becomes `true` only when **every** role in `requiredRoles` has `closed === true` (`passed` or `na`).
+- When closed with an open advisory role, `nextAction` reports it: `Review gate closed (required: PMQA); advisory Security is pending: <role nextAction>`. When both roles are closed it reads `Review gate closed (PMQA + Security accounted for)`.
+- The controller must not declare completion, deploy, or clean up while `closed === false` — it follows `nextAction` instead.
+
+**Unresolved-items reporting**: every entry in `reviewGate.unresolvedItems` (non-blocking `low` / `recommend` / `suggest` findings, retained or waived risks, **including items from advisory roles**) and every `N/A` reason recorded for either role must appear in the final report.
+
+**Console Review tab**: the Review tab shows a slim gate banner (`Gate closed` / `Gate open`, `Required: ...`, per-role `status` / `rounds` / `fails/maxRounds`, overall `nextAction`, circuit-breaker warning) followed by a persistent `PMQA | Security` sub-tab switcher (`PMQA 1r · 0/3`, `Security 0r · 0/3`). Each panel renders its own gate card (status, policy, `required` / `advisory`, `Closed` / `Open`, `rounds`, `failCount` / `maxRounds`, per-role `nextAction`, and `N/A` reason), role-filtered unresolved items, and role-filtered rounds (`Round N · engine (model)`). The Security panel also shows `securityTriggered` / `securityTriggerReason`; the PMQA panel also shows the latest round's `securitySurface` metadata. Task list cards and the Review tab label (`Review (PMQA N · Sec M)`) display PMQA and Security counts separately as well.
 
 ## Environment Variables
 
 | Variable | Description |
 | --- | --- |
 | `PI_BIN` | Override path to the `pi` binary (defaults to `/opt/homebrew/bin/pi`, `/usr/local/bin/pi`, or `PATH`) |
-| `PI_PILOT_DEFAULT_MODEL` | Default `provider/model` used when `pi_dispatch` omits `model` (defaults to the first entry from `pi --list-models`) |
-| `PI_PILOT_UI_HTML` | Override path to `console.html` for fast UI development without rebuilding the server |
+| `CLAUDE_BIN` | Override path to the `claude` binary |
+| `CODEX_BIN` | Override path to the `codex` binary |
+| `AGENT_PILOT_DEFAULT_MODEL` | Default model used when a stage has no configured model (`PI_PILOT_DEFAULT_MODEL` is still honored for `pi`) |
+| `AGENT_PILOT_UI_HTML` | Override path to `console.html` for fast UI development (`PI_PILOT_UI_HTML` is still honored) |
+| `PLUGIN_DATA` | Data directory injected into `--data_dir=` by Antigravity (tasks, sessions, logs, `config.json`) |
 
 ## Development
 
 ```bash
 pnpm run typecheck   # Type-check server, tests, and UI
 pnpm run build       # Build dist/server.mjs and dist/console.html
-pnpm test            # Run unit, git integration, and MCP stdio smoke tests
-pnpm run deploy      # Build and install to ~/.gemini/config/plugins/pi-pilot
+pnpm test            # Run unit, git integration, adapter, and MCP stdio smoke tests
+pnpm run deploy      # Build and install to ~/.gemini/config/plugins/agent-pilot
 ```
 
 ## Disclaimer & License
 
 Released under the [MIT License](./LICENSE).
 
-Pi Pilot is an independent third-party community plugin and is not affiliated with Google, Antigravity, or the `pi` project. Users are responsible for complying with the terms of service of their configured model providers. Its engineering gates (baseline freezing, worktree isolation, review whitelists, and circuit breakers) are inspired by Kander's workflow patterns.
+Agent Pilot is an independent third-party community plugin and is not affiliated with Google, Antigravity, Anthropic, OpenAI, or the `pi` project. Users are responsible for complying with the terms of service of their configured model providers. Its engineering gates (baseline freezing, worktree isolation, review whitelists, and circuit breakers) are inspired by Kander's workflow patterns.

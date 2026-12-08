@@ -12,6 +12,10 @@ export interface PollTaskSummary {
   lastError?: string;
   cleanedUpAt?: string;
   reviewCount: number;
+  pmqaReviewCount?: number;
+  securityReviewCount?: number;
+  maxPmqaRounds?: number;
+  maxSecurityRounds?: number;
   lastReview?: {
     round: number;
     role: string;
@@ -23,6 +27,12 @@ export interface PollTaskSummary {
     closed: boolean;
     pmqaStatus: string;
     securityStatus: string;
+    pmqaRounds?: number;
+    pmqaFailCount?: number;
+    pmqaMaxRounds?: number;
+    securityRounds?: number;
+    securityFailCount?: number;
+    securityMaxRounds?: number;
     securityTriggered: boolean;
     nextAction: string;
     unresolvedCount: number;
@@ -53,6 +63,10 @@ export function taskSummarySignature(task: PollTaskSummary): string {
     lastError: task.lastError ?? null,
     cleanedUpAt: task.cleanedUpAt ?? null,
     reviewCount: task.reviewCount,
+    pmqaReviewCount: task.pmqaReviewCount ?? null,
+    securityReviewCount: task.securityReviewCount ?? null,
+    maxPmqaRounds: task.maxPmqaRounds ?? null,
+    maxSecurityRounds: task.maxSecurityRounds ?? null,
     lastReview: task.lastReview
       ? {
           round: task.lastReview.round,
@@ -67,6 +81,12 @@ export function taskSummarySignature(task: PollTaskSummary): string {
           closed: task.reviewGate.closed,
           pmqaStatus: task.reviewGate.pmqaStatus,
           securityStatus: task.reviewGate.securityStatus,
+          pmqaRounds: task.reviewGate.pmqaRounds ?? null,
+          pmqaFailCount: task.reviewGate.pmqaFailCount ?? null,
+          pmqaMaxRounds: task.reviewGate.pmqaMaxRounds ?? null,
+          securityRounds: task.reviewGate.securityRounds ?? null,
+          securityFailCount: task.reviewGate.securityFailCount ?? null,
+          securityMaxRounds: task.reviewGate.securityMaxRounds ?? null,
           securityTriggered: task.reviewGate.securityTriggered,
           nextAction: task.reviewGate.nextAction,
           unresolvedCount: task.reviewGate.unresolvedCount,

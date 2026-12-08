@@ -6,142 +6,822 @@ import test from "node:test";
 import {
   DEFAULT_CONFIG,
   loadEffectiveConfig,
+  mergeConfigs,
   loadGlobalConfig,
-  resolveExecutionModel,
+  projectOverlayPath,
+  resolveExecutionTarget,
   saveGlobalConfig,
 } from "../src/config.js";
+import { agyInstruction } from "../src/runner.js";
 
-test("saveGlobalConfig persists updates atomically and clears fields with empty strings", () => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pilot-cfg-"));
+function tempDir(label: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `agent-pilot-${label}-`));
+}
+
+test("DEFAULT_CONFIG describes agy plan/review stages with pi CLI tiers", () => {
+  assert.equal(DEFAULT_CONFIG.defaultTier, "small");
+  assert.deepEqual(DEFAULT_CONFIG.plan, { engine: "agy", agyModel: "inherit" });
+  assert.deepEqual(DEFAULT_CONFIG.tiers, {
+    small: { engine: "pi" },
+    large: { engine: "pi" },
+    research: { engine: "pi" },
+  });
+  assert.deepEqual(DEFAULT_CONFIG.review, {
+    pmqa: {
+      engine: "agy",
+      agyModel: "inherit",
+      policy: "required",
+      requiredForCompletion: true,
+      maxRounds: 3,
+    },
+    security: {
+      engine: "agy",
+      agyModel: "inherit",
+      policy: "auto",
+      requiredForCompletion: true,
+      maxRounds: 3,
+    },
+  });
+  assert.deepEqual(DEFAULT_CONFIG.defaults, {
+    worktree: false,
+    isolateContext: true,
+  });
+
+  const dataDir = tempDir("cfg-defaults");
   try {
-    const initial = loadGlobalConfig(dataDir);
-    assert.deepEqual(initial, DEFAULT_CONFIG);
-
-    const updated = saveGlobalConfig(dataDir, {
-      defaultTier: "large",
-      tiers: {
-        small: { model: "p1/fast", thinking: "low" },
-        large: { model: "p1/pro", thinking: "high" },
-      },
-      defaults: { worktree: true, maxReviewRounds: 2 },
-    });
-
-    assert.equal(updated.defaultTier, "large");
-    assert.equal(updated.tiers.small.model, "p1/fast");
-    assert.equal(updated.tiers.large.thinking, "high");
-    assert.equal(updated.defaults.worktree, true);
-    assert.equal(updated.defaults.maxReviewRounds, 2);
-
-    const cleared = saveGlobalConfig(dataDir, {
-      tiers: { small: { model: "", thinking: "" } },
-    });
-    assert.equal(cleared.tiers.small.model, undefined);
-    assert.equal(cleared.tiers.small.thinking, undefined);
-    assert.equal(cleared.tiers.large.model, "p1/pro");
+    assert.deepEqual(loadGlobalConfig(dataDir), DEFAULT_CONFIG);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
 
-test("resolveExecutionModel honors precedence: explicit > project overlay > global > env > auto", () => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pilot-cfg-data-"));
-  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pilot-cfg-repo-"));
-  const prevEnv = process.env.PI_PILOT_DEFAULT_MODEL;
+test("saveGlobalConfig persists multi-engine stages and clears fields with empty strings", () => {
+  const dataDir = tempDir("cfg-save");
+  try {
+    const updated = saveGlobalConfig(dataDir, {
+      defaultTier: "large",
+      plan: { engine: "pi", model: "anthropic/claude-sonnet-4", thinking: "high" },
+      tiers: {
+        small: { engine: "claude", model: "sonnet", thinking: "low" },
+        large: { engine: "codex", model: "gpt-5-codex", thinking: "high" },
+        research: { engine: "pi", model: "provider/research" },
+      },
+      review: {
+        pmqa: { engine: "pi", model: "provider/review", maxRounds: 2 },
+        security: { engine: "agy", agyModel: "pro", maxRounds: 4 },
+      },
+      defaults: { worktree: true, isolateContext: false },
+    });
 
+    assert.equal(updated.defaultTier, "large");
+    assert.deepEqual(updated.plan, {
+      engine: "pi",
+      model: "anthropic/claude-sonnet-4",
+      thinking: "high",
+    });
+    assert.equal(updated.tiers.small.engine, "claude");
+    assert.equal(updated.tiers.small.model, "sonnet");
+    assert.equal(updated.tiers.small.thinking, "low");
+    assert.equal(updated.tiers.small.agyModel, undefined);
+    assert.equal(updated.tiers.large.engine, "codex");
+    assert.equal(updated.tiers.large.model, "gpt-5-codex");
+    assert.equal(updated.tiers.research.engine, "pi");
+    assert.equal(updated.review.pmqa.engine, "pi");
+    assert.equal(updated.review.security.engine, "agy");
+    assert.equal(updated.review.security.agyModel, "pro");
+    // Review policies and per-role maxRounds survive engine/model merges unchanged.
+    assert.equal(updated.review.pmqa.policy, "required");
+    assert.equal(updated.review.security.policy, "auto");
+    assert.equal(updated.review.pmqa.maxRounds, 2);
+    assert.equal(updated.review.security.maxRounds, 4);
+    assert.equal(updated.defaults.worktree, true);
+    assert.equal(updated.defaults.isolateContext, false);
+    assert.equal("maxReviewRounds" in updated.defaults, false);
+
+    // Persisted to disk as the merged config, not just the patch.
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(dataDir, "config.json"), "utf8"),
+    ) as typeof updated;
+    assert.equal(persisted.tiers.large.engine, "codex");
+
+    const cleared = saveGlobalConfig(dataDir, {
+      tiers: { small: { model: "", thinking: "" } },
+      review: { security: { agyModel: "" } },
+    });
+    assert.equal(cleared.tiers.small.model, undefined);
+    assert.equal(cleared.tiers.small.thinking, undefined);
+    // engine survives an empty-string model/thinking clear.
+    assert.equal(cleared.tiers.small.engine, "claude");
+    assert.equal(cleared.tiers.large.model, "gpt-5-codex");
+    // agyModel is re-defaulted to inherit for agy stages.
+    assert.equal(cleared.review.security.agyModel, "inherit");
+    assert.equal(cleared.review.pmqa.policy, "required");
+    assert.equal(cleared.review.security.policy, "auto");
+    assert.equal(cleared.review.pmqa.maxRounds, 2);
+    assert.equal(cleared.review.security.maxRounds, 4);
+
+    // Switching a stage to agy clears into the inherited agy model.
+    const switched = saveGlobalConfig(dataDir, {
+      tiers: { research: { engine: "agy", model: "" } },
+    });
+    assert.equal(switched.tiers.research.engine, "agy");
+    assert.equal(switched.tiers.research.agyModel, "inherit");
+    assert.equal(switched.tiers.research.model, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("project overlay prefers .agent-pilot.json and falls back to legacy .pi-pilot.json", () => {
+  const dataDir = tempDir("cfg-overlay-data");
+  const repoDir = tempDir("cfg-overlay-repo");
   try {
     saveGlobalConfig(dataDir, {
-      defaultTier: "small",
       tiers: {
-        small: { model: "global/small-m", thinking: "low" },
-        large: { model: "global/large-m", thinking: "high" },
-        research: { model: "global/research-m" },
+        small: { engine: "pi", model: "global/small-m", thinking: "low" },
+        large: { engine: "pi", model: "global/large-m" },
       },
     });
 
     fs.writeFileSync(
-      path.join(repoDir, ".pi-pilot.json"),
+      path.join(repoDir, ".agent-pilot.json"),
       JSON.stringify({
         tiers: {
-          small: { model: "project/small-m", thinking: "medium" },
+          small: { engine: "claude", model: "project/small-m", thinking: "medium" },
+          large: { engine: "claude" },
+        },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoDir, ".pi-pilot.json"),
+      JSON.stringify({ tiers: { small: { model: "legacy/should-be-ignored" } } }),
+      "utf8",
+    );
+
+    assert.equal(projectOverlayPath(repoDir), path.join(repoDir, ".agent-pilot.json"));
+
+    const effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.hasProjectOverlay, true);
+    assert.equal(effective.projectOverlayPath, path.join(repoDir, ".agent-pilot.json"));
+    assert.equal(effective.config.tiers.small.engine, "claude");
+    assert.equal(effective.config.tiers.small.model, "project/small-m");
+    assert.equal(effective.config.tiers.small.thinking, "medium");
+    // Engine-only overlay keeps the global model for that stage.
+    assert.equal(effective.config.tiers.large.engine, "claude");
+    assert.equal(effective.config.tiers.large.model, "global/large-m");
+
+    // Legacy overlay is still read when the new file is absent.
+    fs.rmSync(path.join(repoDir, ".agent-pilot.json"));
+    assert.equal(projectOverlayPath(repoDir), path.join(repoDir, ".pi-pilot.json"));
+    const legacyEffective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(legacyEffective.hasProjectOverlay, true);
+    assert.equal(legacyEffective.config.tiers.small.model, "legacy/should-be-ignored");
+    assert.equal(legacyEffective.config.tiers.small.engine, "pi");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveExecutionTarget honors precedence: explicit > project overlay > global > env > auto", () => {
+  const dataDir = tempDir("cfg-resolve-data");
+  const repoDir = tempDir("cfg-resolve-repo");
+  const prevAgent = process.env.AGENT_PILOT_DEFAULT_MODEL;
+  const prevPi = process.env.PI_PILOT_DEFAULT_MODEL;
+
+  try {
+    delete process.env.AGENT_PILOT_DEFAULT_MODEL;
+    delete process.env.PI_PILOT_DEFAULT_MODEL;
+
+    saveGlobalConfig(dataDir, {
+      defaultTier: "small",
+      tiers: {
+        small: { engine: "pi", model: "global/small-m", thinking: "low" },
+        large: { engine: "claude", model: "global/large-m", thinking: "high" },
+        research: { engine: "codex", model: "global/research-m" },
+      },
+    });
+
+    fs.writeFileSync(
+      path.join(repoDir, ".agent-pilot.json"),
+      JSON.stringify({
+        tiers: {
+          small: { engine: "claude", model: "project/small-m", thinking: "medium" },
         },
       }),
       "utf8",
     );
 
     const effective = loadEffectiveConfig(dataDir, repoDir);
-    assert.equal(effective.hasProjectOverlay, true);
+    const fallback = (engine: "pi" | "claude" | "codex") => `auto/${engine}`;
 
-    // 1. Explicit wins over everything
-    const explicitRes = resolveExecutionModel({
+    // 1. Explicit engine/model/thinking wins over everything.
+    const explicit = resolveExecutionTarget({
+      explicitEngine: "pi",
       explicitModel: "explicit/m",
       explicitThinking: "max",
       effective,
-      fallbackAutoModel: () => "auto/m",
+      fallbackAutoModel: fallback,
     });
-    assert.equal(explicitRes.model, "explicit/m");
-    assert.equal(explicitRes.thinking, "max");
-    assert.equal(explicitRes.modelSource, "explicit");
+    assert.equal(explicit.engine, "pi");
+    assert.equal(explicit.model, "explicit/m");
+    assert.equal(explicit.thinking, "max");
+    assert.equal(explicit.modelSource, "explicit");
 
-    // 2. Project overlay overrides global for small tier
-    const projectRes = resolveExecutionModel({
-      effective,
-      fallbackAutoModel: () => "auto/m",
-    });
-    assert.equal(projectRes.tier, "small");
-    assert.equal(projectRes.model, "project/small-m");
-    assert.equal(projectRes.thinking, "medium");
-    assert.equal(projectRes.modelSource, "project-config:small");
+    // 2. Project overlay overrides global for the default tier.
+    const project = resolveExecutionTarget({ effective, fallbackAutoModel: fallback });
+    assert.equal(project.tier, "small");
+    assert.equal(project.engine, "claude");
+    assert.equal(project.model, "project/small-m");
+    assert.equal(project.thinking, "medium");
+    assert.equal(project.modelSource, "project-config:small");
 
-    // 3. Global config used for large tier when project doesn't override it
-    const globalRes = resolveExecutionModel({
+    // 3. Global config used for a tier the project does not override.
+    const global = resolveExecutionTarget({
       tier: "large",
       effective,
-      fallbackAutoModel: () => "auto/m",
+      fallbackAutoModel: fallback,
     });
-    assert.equal(globalRes.tier, "large");
-    assert.equal(globalRes.model, "global/large-m");
-    assert.equal(globalRes.thinking, "high");
-    assert.equal(globalRes.modelSource, "global-config:large");
+    assert.equal(global.engine, "claude");
+    assert.equal(global.model, "global/large-m");
+    assert.equal(global.thinking, "high");
+    assert.equal(global.modelSource, "global-config:large");
 
-    // 4. read_only toolProfile auto-selects research tier when tier omitted
-    const researchRes = resolveExecutionModel({
+    // 4. read_only toolProfile auto-selects the research tier.
+    const research = resolveExecutionTarget({
       toolProfile: "read_only",
       effective,
-      fallbackAutoModel: () => "auto/m",
+      fallbackAutoModel: fallback,
     });
-    assert.equal(researchRes.tier, "research");
-    assert.equal(researchRes.model, "global/research-m");
-    assert.equal(researchRes.modelSource, "global-config:research");
+    assert.equal(research.tier, "research");
+    assert.equal(research.engine, "codex");
+    assert.equal(research.model, "global/research-m");
+    assert.equal(research.modelSource, "global-config:research");
 
-    // 5. Env and Auto fallbacks when unconfigured
-    const emptyDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pilot-cfg-empty-"));
+    // 5. Explicit engine does not inherit another engine's stage model/thinking.
+    const engineOverride = resolveExecutionTarget({
+      explicitEngine: "pi",
+      tier: "large",
+      effective,
+      fallbackAutoModel: fallback,
+    });
+    assert.equal(engineOverride.engine, "pi");
+    assert.equal(engineOverride.model, "auto/pi");
+    assert.equal(engineOverride.thinking, undefined);
+    assert.equal(engineOverride.modelSource, "auto");
+
+    // 6. Env fallback (AGENT_PILOT_DEFAULT_MODEL) then adapter auto fallback.
+    const emptyDir = tempDir("cfg-resolve-empty");
     try {
-      const emptyEffective = loadEffectiveConfig(emptyDataDir);
-      process.env.PI_PILOT_DEFAULT_MODEL = "env/model";
-      const envRes = resolveExecutionModel({
+      const emptyEffective = loadEffectiveConfig(emptyDir);
+      process.env.AGENT_PILOT_DEFAULT_MODEL = "env/model";
+      const env = resolveExecutionTarget({
         effective: emptyEffective,
-        fallbackAutoModel: () => "auto/m",
+        fallbackAutoModel: fallback,
       });
-      assert.equal(envRes.model, "env/model");
-      assert.equal(envRes.modelSource, "env");
+      assert.equal(env.engine, "pi");
+      assert.equal(env.model, "env/model");
+      assert.equal(env.modelSource, "env");
+
+      // Legacy PI_PILOT_DEFAULT_MODEL only applies to the pi engine.
+      delete process.env.AGENT_PILOT_DEFAULT_MODEL;
+      process.env.PI_PILOT_DEFAULT_MODEL = "legacy/env";
+      const legacyPi = resolveExecutionTarget({
+        explicitEngine: "pi",
+        effective: emptyEffective,
+        fallbackAutoModel: fallback,
+      });
+      assert.equal(legacyPi.model, "legacy/env");
+      assert.equal(legacyPi.modelSource, "env");
+
+      const legacyClaude = resolveExecutionTarget({
+        explicitEngine: "claude",
+        effective: emptyEffective,
+        fallbackAutoModel: fallback,
+      });
+      assert.equal(legacyClaude.model, "auto/claude");
+      assert.equal(legacyClaude.modelSource, "auto");
 
       delete process.env.PI_PILOT_DEFAULT_MODEL;
-      const autoRes = resolveExecutionModel({
+      const auto = resolveExecutionTarget({
         effective: emptyEffective,
-        fallbackAutoModel: () => "auto/m",
+        fallbackAutoModel: fallback,
       });
-      assert.equal(autoRes.model, "auto/m");
-      assert.equal(autoRes.modelSource, "auto");
+      assert.equal(auto.model, "auto/pi");
+      assert.equal(auto.modelSource, "auto");
     } finally {
-      fs.rmSync(emptyDataDir, { recursive: true, force: true });
+      fs.rmSync(emptyDir, { recursive: true, force: true });
     }
   } finally {
-    if (prevEnv === undefined) {
-      delete process.env.PI_PILOT_DEFAULT_MODEL;
-    } else {
-      process.env.PI_PILOT_DEFAULT_MODEL = prevEnv;
-    }
+    if (prevAgent === undefined) delete process.env.AGENT_PILOT_DEFAULT_MODEL;
+    else process.env.AGENT_PILOT_DEFAULT_MODEL = prevAgent;
+    if (prevPi === undefined) delete process.env.PI_PILOT_DEFAULT_MODEL;
+    else process.env.PI_PILOT_DEFAULT_MODEL = prevPi;
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
+});
+
+test("legacy config JSON without engine keeps stage default engines", () => {
+  const dataDir = tempDir("cfg-legacy");
+  const repoDir = tempDir("cfg-legacy-repo");
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({
+        defaultTier: "large",
+        tiers: {
+          small: { model: "legacy/small", thinking: "low" },
+          large: { model: "legacy/large", thinking: "high" },
+        },
+        review: { pmqa: { model: "legacy/review" } },
+        defaults: { worktree: true, maxReviewRounds: 4 },
+      }),
+      "utf8",
+    );
+
+    const global = loadGlobalConfig(dataDir);
+    assert.equal(global.defaultTier, "large");
+    assert.equal(global.tiers.small.engine, "pi");
+    assert.equal(global.tiers.small.model, "legacy/small");
+    assert.equal(global.tiers.small.thinking, "low");
+    assert.equal(global.tiers.large.engine, "pi");
+    assert.equal(global.tiers.large.model, "legacy/large");
+    // Review stages default to the agy host engine, and inherit its tier.
+    assert.equal(global.review.pmqa.engine, "agy");
+    assert.equal(global.review.pmqa.agyModel, "inherit");
+    assert.equal(global.review.pmqa.model, "legacy/review");
+    // Legacy config JSON without a review policy keeps the safe defaults.
+    assert.equal(global.review.pmqa.policy, "required");
+    assert.equal(global.review.security.engine, "agy");
+    assert.equal(global.review.security.policy, "auto");
+    assert.equal(global.defaults.worktree, true);
+    // Legacy defaults.maxReviewRounds populates both role maxRounds limits.
+    assert.equal(global.review.pmqa.maxRounds, 4);
+    assert.equal(global.review.security.maxRounds, 4);
+    assert.equal("maxReviewRounds" in global.defaults, false);
+
+    // Explicit per-role maxRounds overrides legacy defaults.maxReviewRounds.
+    fs.writeFileSync(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({
+        review: { pmqa: { maxRounds: 2 } },
+        defaults: { maxReviewRounds: 5 },
+      }),
+      "utf8",
+    );
+    const partialLegacy = loadGlobalConfig(dataDir);
+    assert.equal(partialLegacy.review.pmqa.maxRounds, 2);
+    assert.equal(partialLegacy.review.security.maxRounds, 5);
+
+    fs.writeFileSync(
+      path.join(repoDir, ".pi-pilot.json"),
+      JSON.stringify({ tiers: { small: { model: "project/legacy" } } }),
+      "utf8",
+    );
+    const effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.config.tiers.small.engine, "pi");
+    assert.equal(effective.config.tiers.small.model, "project/legacy");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveExecutionTarget returns agy tiers as native host executions", () => {
+  const dataDir = tempDir("cfg-agy");
+  const repoDir = tempDir("cfg-agy-repo");
+  try {
+    saveGlobalConfig(dataDir, {
+      tiers: { small: { engine: "agy", agyModel: "pro" } },
+    });
+    const effective = loadEffectiveConfig(dataDir);
+    const resolved = resolveExecutionTarget({
+      effective,
+      fallbackAutoModel: () => {
+        throw new Error("agy must not trigger CLI model discovery");
+      },
+    });
+    assert.equal(resolved.engine, "agy");
+    assert.equal(resolved.agyModel, "pro");
+    assert.equal(resolved.model, undefined);
+
+    fs.writeFileSync(
+      path.join(repoDir, ".agent-pilot.json"),
+      JSON.stringify({ tiers: { small: { engine: "agy" } } }),
+      "utf8",
+    );
+    const projectEffective = loadEffectiveConfig(dataDir, repoDir);
+    const projectResolved = resolveExecutionTarget({
+      effective: projectEffective,
+      fallbackAutoModel: () => "auto/pi",
+    });
+    assert.equal(projectResolved.engine, "agy");
+    assert.equal(projectResolved.agyModel, "pro");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("review policies persist across merges and fall back per role for legacy configs", () => {
+  const dataDir = tempDir("cfg-policy-data");
+  const repoDir = tempDir("cfg-policy-repo");
+  try {
+    // Defaults: PMQA is mandatory, Security is surface-triggered.
+    assert.equal(DEFAULT_CONFIG.review.pmqa.policy, "required");
+    assert.equal(DEFAULT_CONFIG.review.security.policy, "auto");
+    assert.deepEqual(loadGlobalConfig(dataDir).review, DEFAULT_CONFIG.review);
+
+    // An explicit policy is persisted and does not disturb the stage engine.
+    const saved = saveGlobalConfig(dataDir, {
+      review: { security: { policy: "required" } },
+    });
+    assert.equal(saved.review.security.policy, "required");
+    assert.equal(saved.review.security.engine, "agy");
+    assert.equal(saved.review.pmqa.policy, "required");
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(dataDir, "config.json"), "utf8"),
+    ) as { review?: { security?: { policy?: string } } };
+    assert.equal(persisted.review?.security?.policy, "required");
+
+    // A later engine-only patch keeps the stored policy.
+    const enginePatch = saveGlobalConfig(dataDir, {
+      review: { security: { engine: "pi", model: "provider/security" } },
+    });
+    assert.equal(enginePatch.review.security.policy, "required");
+    assert.equal(enginePatch.review.security.engine, "pi");
+
+    const cleared = saveGlobalConfig(dataDir, { review: { security: { policy: "skip" } } });
+    assert.equal(cleared.review.security.policy, "skip");
+    assert.equal(cleared.review.security.model, "provider/security");
+
+    // Project overlay can tighten the policy for one repository only; it can
+    // never weaken the global policy, so the PMQA "skip" request is ignored.
+    fs.writeFileSync(
+      path.join(repoDir, ".agent-pilot.json"),
+      JSON.stringify({ review: { pmqa: { policy: "skip" }, security: { policy: "auto" } } }),
+      "utf8",
+    );
+    const effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.projectConfig?.review?.pmqa?.policy, "skip");
+    assert.equal(effective.config.review.pmqa.policy, "required");
+    assert.equal(effective.config.review.security.policy, "auto");
+    // Global config is untouched by the overlay.
+    assert.equal(effective.globalConfig.review.pmqa.policy, "required");
+    assert.equal(loadGlobalConfig(dataDir).review.security.policy, "skip");
+
+    // Legacy global JSON without a policy -> per-role legacy fallbacks.
+    const legacyDir = tempDir("cfg-policy-legacy");
+    try {
+      fs.writeFileSync(
+        path.join(legacyDir, "config.json"),
+        JSON.stringify({ review: { pmqa: { model: "legacy/pmqa" } } }),
+        "utf8",
+      );
+      const legacy = loadGlobalConfig(legacyDir);
+      assert.equal(legacy.review.pmqa.policy, "required");
+      assert.equal(legacy.review.security.policy, "auto");
+      assert.equal(legacy.review.pmqa.model, "legacy/pmqa");
+    } finally {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+    }
+
+    // Invalid policies are rejected by the patch schema; the file is ignored.
+    const invalidDir = tempDir("cfg-policy-invalid");
+    try {
+      fs.writeFileSync(
+        path.join(invalidDir, "config.json"),
+        JSON.stringify({ review: { security: { policy: "sometimes" } } }),
+        "utf8",
+      );
+      assert.deepEqual(loadGlobalConfig(invalidDir).review, DEFAULT_CONFIG.review);
+    } finally {
+      fs.rmSync(invalidDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("project overlays may tighten but never weaken review policies", () => {
+  const dataDir = tempDir("cfg-monotonic-data");
+  const repoDir = tempDir("cfg-monotonic-repo");
+  try {
+    const globalPath = path.join(dataDir, "config.json");
+    const writeOverlay = (patch: unknown): void => {
+      fs.writeFileSync(
+        path.join(repoDir, ".agent-pilot.json"),
+        JSON.stringify(patch),
+        "utf8",
+      );
+    };
+
+    // Global defaults: pmqa required, security auto.
+    assert.equal(loadGlobalConfig(dataDir).review.pmqa.policy, "required");
+    assert.equal(loadGlobalConfig(dataDir).review.security.policy, "auto");
+
+    // A weakening overlay is ignored (effective policy keeps the stricter global).
+    writeOverlay({ review: { pmqa: { policy: "skip" }, security: { policy: "skip" } } });
+    let effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.projectConfig?.review?.pmqa?.policy, "skip");
+    assert.equal(effective.config.review.pmqa.policy, "required");
+    assert.equal(effective.config.review.security.policy, "auto");
+
+    // A tightening overlay wins.
+    writeOverlay({ review: { security: { policy: "required" } } });
+    effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.config.review.security.policy, "required");
+
+    // Strengthening from a relaxed global works too, and weakening does not.
+    saveGlobalConfig(dataDir, {
+      review: { pmqa: { policy: "skip" }, security: { policy: "skip" } },
+    });
+    // Global writes are the user's own choice and are not clamped.
+    assert.equal(loadGlobalConfig(dataDir).review.pmqa.policy, "skip");
+    assert.equal(loadGlobalConfig(dataDir).review.security.policy, "skip");
+    assert.equal(
+      JSON.parse(fs.readFileSync(globalPath, "utf8")).review.security.policy,
+      "skip",
+    );
+
+    writeOverlay({ review: { pmqa: { policy: "auto" }, security: { policy: "skip" } } });
+    effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.config.review.pmqa.policy, "auto");
+    assert.equal(effective.config.review.security.policy, "skip");
+
+    writeOverlay({ review: { pmqa: { policy: "required" }, security: { policy: "auto" } } });
+    effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.config.review.pmqa.policy, "required");
+    assert.equal(effective.config.review.security.policy, "auto");
+
+    // Legacy overlay behaves the same way: a weaker policy is ignored, a
+    // stronger one is honored.
+    fs.rmSync(path.join(repoDir, ".agent-pilot.json"));
+    fs.writeFileSync(
+      path.join(repoDir, ".pi-pilot.json"),
+      JSON.stringify({ review: { security: { policy: "skip" } } }),
+      "utf8",
+    );
+    effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.projectOverlayPath, path.join(repoDir, ".pi-pilot.json"));
+    assert.equal(effective.config.review.security.policy, "skip");
+
+    fs.writeFileSync(
+      path.join(repoDir, ".pi-pilot.json"),
+      JSON.stringify({ review: { security: { policy: "auto" } } }),
+      "utf8",
+    );
+    effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.config.review.security.policy, "auto");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("mergeConfigs keeps the stricter review policy unless relaxation is allowed", () => {
+  const base = {
+    ...DEFAULT_CONFIG,
+    review: {
+      pmqa: { ...DEFAULT_CONFIG.review.pmqa, policy: "required" as const },
+      security: { ...DEFAULT_CONFIG.review.security, policy: "auto" as const },
+    },
+  };
+
+  const clamped = mergeConfigs(base, {
+    review: { pmqa: { policy: "skip" }, security: { policy: "skip" } },
+  });
+  assert.equal(clamped.review.pmqa.policy, "required");
+  assert.equal(clamped.review.security.policy, "auto");
+
+  const tightened = mergeConfigs(base, {
+    review: { pmqa: { policy: "required" }, security: { policy: "required" } },
+  });
+  assert.equal(tightened.review.security.policy, "required");
+
+  const relaxed = mergeConfigs(
+    base,
+    { review: { pmqa: { policy: "skip" }, security: { policy: "skip" } } },
+    { allowReviewPolicyRelaxation: true },
+  );
+  assert.equal(relaxed.review.pmqa.policy, "skip");
+  assert.equal(relaxed.review.security.policy, "skip");
+
+  // Engine/model overrides never touch the policy.
+  const engineOnly = mergeConfigs(base, {
+    review: { pmqa: { engine: "pi", model: "provider/pmqa" } },
+  });
+  assert.equal(engineOnly.review.pmqa.policy, "required");
+  assert.equal(engineOnly.review.pmqa.engine, "pi");
+  assert.equal(engineOnly.review.pmqa.model, "provider/pmqa");
+});
+
+test("requiredForCompletion defaults to true and only explicit config weakens it", () => {
+  const dataDir = tempDir("cfg-required-data");
+  const repoDir = tempDir("cfg-required-repo");
+  try {
+    // Defaults: both roles must close before completion.
+    assert.equal(DEFAULT_CONFIG.review.pmqa.requiredForCompletion, true);
+    assert.equal(DEFAULT_CONFIG.review.security.requiredForCompletion, true);
+    assert.equal(loadGlobalConfig(dataDir).review.pmqa.requiredForCompletion, true);
+    assert.equal(loadGlobalConfig(dataDir).review.security.requiredForCompletion, true);
+
+    // Legacy config JSON without the field keeps the fail-closed default.
+    fs.writeFileSync(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({ review: { pmqa: { model: "legacy/pmqa" } } }),
+      "utf8",
+    );
+    const legacy = loadGlobalConfig(dataDir);
+    assert.equal(legacy.review.pmqa.requiredForCompletion, true);
+    assert.equal(legacy.review.security.requiredForCompletion, true);
+
+    // Global config may make exactly one role advisory.
+    const relaxed = saveGlobalConfig(dataDir, {
+      review: { security: { requiredForCompletion: false } },
+    });
+    assert.equal(relaxed.review.security.requiredForCompletion, false);
+    assert.equal(relaxed.review.pmqa.requiredForCompletion, true);
+    assert.equal(loadGlobalConfig(dataDir).review.security.requiredForCompletion, false);
+
+    // A project overlay can tighten back to required...
+    fs.writeFileSync(
+      path.join(repoDir, ".agent-pilot.json"),
+      JSON.stringify({ review: { security: { requiredForCompletion: true } } }),
+      "utf8",
+    );
+    let effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.projectConfig?.review?.security?.requiredForCompletion, true);
+    assert.equal(effective.config.review.security.requiredForCompletion, true);
+    // ...but can never weaken a required role.
+    fs.writeFileSync(
+      path.join(repoDir, ".agent-pilot.json"),
+      JSON.stringify({ review: { pmqa: { requiredForCompletion: false } } }),
+      "utf8",
+    );
+    effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.projectConfig?.review?.pmqa?.requiredForCompletion, false);
+    assert.equal(effective.config.review.pmqa.requiredForCompletion, true);
+    // The already-advisory role stays advisory (no weakening to defend against).
+    assert.equal(effective.config.review.security.requiredForCompletion, false);
+
+    // A global write that would drop both roles is rejected outright.
+    fs.rmSync(path.join(repoDir, ".agent-pilot.json"));
+    assert.throws(
+      () => saveGlobalConfig(dataDir, { review: { pmqa: { requiredForCompletion: false } } }),
+      /At least one review role \(PMQA or Security\) must be required for completion/,
+    );
+    // The rejected write leaves the previous config in place.
+    assert.equal(loadGlobalConfig(dataDir).review.pmqa.requiredForCompletion, true);
+    assert.equal(loadGlobalConfig(dataDir).review.security.requiredForCompletion, false);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("per-role maxRounds can be configured and overridden independently", () => {
+  const dataDir = tempDir("cfg-max-rounds-data");
+  const repoDir = tempDir("cfg-max-rounds-repo");
+  try {
+    const saved = saveGlobalConfig(dataDir, {
+      review: { pmqa: { maxRounds: 2 }, security: { maxRounds: 5 } },
+    });
+    assert.equal(saved.review.pmqa.maxRounds, 2);
+    assert.equal(saved.review.security.maxRounds, 5);
+
+    // Project overlay can independently raise or lower either role's maxRounds within 1..5.
+    fs.writeFileSync(
+      path.join(repoDir, ".agent-pilot.json"),
+      JSON.stringify({ review: { pmqa: { maxRounds: 4 }, security: { maxRounds: 1 } } }),
+      "utf8",
+    );
+    const effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.config.review.pmqa.maxRounds, 4);
+    assert.equal(effective.config.review.security.maxRounds, 1);
+
+    // Invalid maxRounds values outside 1..5 cause the patch to be ignored.
+    fs.writeFileSync(
+      path.join(repoDir, ".agent-pilot.json"),
+      JSON.stringify({ review: { pmqa: { maxRounds: 0 }, security: { maxRounds: 6 } } }),
+      "utf8",
+    );
+    const invalidEffective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(invalidEffective.projectConfig, null);
+    assert.equal(invalidEffective.config.review.pmqa.maxRounds, 2);
+    assert.equal(invalidEffective.config.review.security.maxRounds, 5);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('agyModel "auto" persists, merges over inherit, and clears back to inherit', () => {
+  const dataDir = tempDir("cfg-auto-data");
+  const repoDir = tempDir("cfg-auto-repo");
+  try {
+    // Global config persists the auto tier for every agy-capable stage.
+    const saved = saveGlobalConfig(dataDir, {
+      plan: { engine: "agy", agyModel: "auto" },
+      tiers: { small: { engine: "agy", agyModel: "auto" } },
+      review: {
+        pmqa: { engine: "agy", agyModel: "auto" },
+        security: { engine: "agy", agyModel: "auto" },
+      },
+    });
+    assert.equal(saved.plan.agyModel, "auto");
+    assert.equal(saved.tiers.small.agyModel, "auto");
+    assert.equal(saved.review.pmqa.agyModel, "auto");
+    assert.equal(saved.review.security.agyModel, "auto");
+
+    // It survives a reload from disk.
+    const reloaded = loadGlobalConfig(dataDir);
+    assert.equal(reloaded.plan.agyModel, "auto");
+    assert.equal(reloaded.tiers.small.agyModel, "auto");
+    assert.equal(reloaded.review.pmqa.agyModel, "auto");
+    assert.equal(reloaded.review.security.agyModel, "auto");
+
+    // resolveExecutionTarget surfaces "auto" for the agy tier.
+    const effective = loadEffectiveConfig(dataDir);
+    const resolved = resolveExecutionTarget({
+      effective,
+      fallbackAutoModel: () => {
+        throw new Error("agy must not trigger CLI model discovery");
+      },
+    });
+    assert.equal(resolved.engine, "agy");
+    assert.equal(resolved.agyModel, "auto");
+    assert.equal(resolved.model, undefined);
+    assert.equal(resolved.thinking, undefined);
+
+    const largeResolved = resolveExecutionTarget({
+      tier: "large",
+      effective,
+      fallbackAutoModel: () => "auto/pi",
+    });
+    // Large is still on the default pi engine, so no agy tier leaks in.
+    assert.equal(largeResolved.engine, "pi");
+    assert.equal(largeResolved.agyModel, undefined);
+
+    // A project overlay may opt a stage into "auto" while the global stage
+    // stays on the default "inherit".
+    const inheritDir = tempDir("cfg-auto-inherit");
+    try {
+      saveGlobalConfig(inheritDir, {
+        tiers: { small: { engine: "agy", agyModel: "inherit" } },
+      });
+      fs.writeFileSync(
+        path.join(repoDir, ".agent-pilot.json"),
+        JSON.stringify({ tiers: { small: { engine: "agy", agyModel: "auto" } } }),
+        "utf8",
+      );
+      const overlayEffective = loadEffectiveConfig(inheritDir, repoDir);
+      assert.equal(overlayEffective.config.tiers.small.agyModel, "auto");
+      const overlayResolved = resolveExecutionTarget({
+        effective: overlayEffective,
+        fallbackAutoModel: () => "auto/pi",
+      });
+      assert.equal(overlayResolved.engine, "agy");
+      assert.equal(overlayResolved.agyModel, "auto");
+    } finally {
+      fs.rmSync(inheritDir, { recursive: true, force: true });
+    }
+
+    // Clearing agyModel with an empty string re-defaults the agy stage to inherit.
+    const cleared = saveGlobalConfig(dataDir, {
+      plan: { agyModel: "" },
+      tiers: { small: { agyModel: "" } },
+      review: {
+        pmqa: { agyModel: "" },
+        security: { agyModel: "" },
+      },
+    });
+    assert.equal(cleared.plan.agyModel, "inherit");
+    assert.equal(cleared.tiers.small.agyModel, "inherit");
+    assert.equal(cleared.review.pmqa.agyModel, "inherit");
+    assert.equal(cleared.review.security.agyModel, "inherit");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('agyInstruction delegates "auto" routing to the controller but pins fixed tiers', () => {
+  const auto = agyInstruction("small", "auto");
+  assert.match(auto, /agyModel="auto"/);
+  assert.match(auto, /do not pass "auto" literally/);
+  for (const tier of ["flash_lite", "flash", "pro", "inherit"]) {
+    assert.ok(auto.includes(tier), `auto instruction should mention ${tier}`);
+  }
+
+  const pro = agyInstruction("small", "pro");
+  assert.ok(pro.includes('agyModel="pro"'));
+  assert.equal(pro.includes("auto"), false);
+
+  // No configured tier falls back to the host default.
+  assert.ok(agyInstruction("small").includes('agyModel="inherit"'));
 });

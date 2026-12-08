@@ -3,7 +3,7 @@
     "pilot": {
       "command": "/bin/sh",
       "args": [
-        "${PLUGIN_ROOT}/bin/pi-pilot-mcp",
+        "${PLUGIN_ROOT}/bin/agent-pilot-mcp",
         "--data_dir=${PLUGIN_DATA}"
       ]
     }

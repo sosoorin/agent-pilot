@@ -2,8 +2,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { PiRunner } from "./runner.js";
-import { createPiPilotServer } from "./server.js";
+import { AgentRunner } from "./runner.js";
+import { createAgentPilotServer } from "./server.js";
 import { TaskStore } from "./store.js";
 
 function ensurePathEntries(): void {
@@ -19,7 +19,7 @@ function ensurePathEntries(): void {
 
 function parseCliArgs(argv: string[]): { dataDir: string; uiHtmlPath: string } {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  let dataDir = path.join(os.homedir(), ".gemini", "config", "plugins", "pi-pilot", "data");
+  let dataDir = path.join(os.homedir(), ".gemini", "config", "plugins", "agent-pilot", "data");
   let uiHtmlPath = path.resolve(__dirname, "..", "dist", "console.html");
   // When bundled into <plugin>/dist/server.mjs, console.html sits right beside server.mjs.
   const siblingHtml = path.resolve(__dirname, "console.html");
@@ -49,13 +49,13 @@ async function main(): Promise<void> {
   const store = new TaskStore(dataDir);
   store.reconcileOnBoot();
 
-  const runner = new PiRunner(store);
-  const server = createPiPilotServer(runner, { uiHtmlPath });
+  const runner = new AgentRunner(store);
+  const server = createAgentPilotServer(runner, { uiHtmlPath });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 
 main().catch((err) => {
-  console.error("pi-pilot MCP server fatal error:", err);
+  console.error("agent-pilot MCP server fatal error:", err);
   process.exit(1);
 });

@@ -1,4 +1,29 @@
-export type TaskStatus = "running" | "completed" | "failed" | "stopped";
+export type ExecutionEngine = "pi" | "claude" | "codex" | "agy";
+
+export type CliEngine = "pi" | "claude" | "codex";
+
+export type AgyModelTier = "auto" | "inherit" | "pro" | "flash" | "flash_lite";
+
+export type TaskStatus = "running" | "blocked" | "completed" | "failed" | "stopped";
+
+export type BlockedReasonKind =
+  | "forbidden_file"
+  | "ambiguous_requirement"
+  | "missing_prerequisite"
+  | "other";
+
+/**
+ * Structured escalation payload emitted by a CLI worker when it cannot
+ * continue without a controller/user decision. Parsed from the final
+ * response and surfaced to the controller and desktop console.
+ */
+export interface BlockedInfo {
+  reason: BlockedReasonKind;
+  question: string;
+  options: string[];
+  affectedFiles?: string[];
+  detectedAt: string;
+}
 
 export type ToolProfile = "code" | "read_only" | "custom";
 
@@ -6,32 +31,63 @@ export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhi
 
 export type ModelTier = "small" | "large" | "research";
 
-export interface TierModelConfig {
+export interface StageEngineConfig {
+  engine: ExecutionEngine;
   model?: string;
   thinking?: ThinkingLevel;
+  agyModel?: AgyModelTier;
 }
 
-export interface PiPilotConfig {
+/**
+ * Two-key review accounting policy for a review role.
+ * - `required`: the role must always produce a verdict (never N/A).
+ * - `auto`: the role runs whenever it is triggered (PMQA flag / diff whitelist).
+ * - `skip`: the role is optional and may be recorded as N/A.
+ */
+export type ReviewPolicy = "auto" | "required" | "skip";
+
+export interface ReviewStageConfig extends StageEngineConfig {
+  policy?: ReviewPolicy;
+  /**
+   * Whether this review role must close (`passed` or `na`) before task
+   * completion / cleanup. When `false`, the role is advisory: still evaluated
+   * and surfaced, but does not block overall `reviewGate.closed`. Defaults to `true`.
+   */
+  requiredForCompletion?: boolean;
+  /** Circuit-breaker limit for failed review rounds for this role (1-5, default 3). */
+  maxRounds?: number;
+}
+
+export interface AgentPilotConfig {
   defaultTier: ModelTier;
+  plan: StageEngineConfig;
   tiers: {
-    small: TierModelConfig;
-    large: TierModelConfig;
-    research: TierModelConfig;
+    small: StageEngineConfig;
+    large: StageEngineConfig;
+    research: StageEngineConfig;
   };
   review: {
-    pmqa: TierModelConfig;
-    security: TierModelConfig;
+    pmqa: ReviewStageConfig;
+    security: ReviewStageConfig;
   };
   defaults: {
     worktree: boolean;
     isolateContext: boolean;
-    maxReviewRounds: number;
   };
 }
 
 export type ReviewRole = "PMQA" | "Security";
-export type ReviewVerdict = "PASS" | "FAIL";
+export type ReviewVerdict = "PASS" | "FAIL" | "N/A";
 export type ReviewSeverity = "blocking" | "high" | "medium" | "low" | "recommend" | "suggest";
+
+/** How a previously reported finding was resolved after a rework round. */
+export type ReviewDispositionStatus = "fixed" | "deferred" | "rejected" | "waived";
+
+export interface ReviewDisposition {
+  findingId: string;
+  status: ReviewDispositionStatus;
+  basis: string;
+}
 
 export interface UsageSummary {
   input: number;
@@ -59,6 +115,7 @@ export interface TimelineEntry {
 export interface RunRecord {
   runNumber: number;
   kind: "dispatch" | "resume";
+  engine: CliEngine;
   startedAt: string;
   endedAt?: string;
   status: TaskStatus;
@@ -77,6 +134,7 @@ export interface RunRecord {
   usage: UsageSummary;
   toolCallCount: number;
   toolErrorCount: number;
+  blocked?: BlockedInfo;
 }
 
 export interface ReviewFinding {
@@ -89,6 +147,7 @@ export interface ReviewFinding {
 }
 
 export interface ReviewRound {
+  /** Per-role 1-based ordinal (1..n within `role`). */
   round: number;
   role: ReviewRole;
   verdict: ReviewVerdict;
@@ -97,6 +156,13 @@ export interface ReviewRound {
   summary: string;
   findings: ReviewFinding[];
   nonBlocking: ReviewFinding[];
+  reviewerEngine?: ExecutionEngine;
+  reviewerModel?: string;
+  /** PMQA only: whether this round exposed a security-sensitive surface. */
+  securitySurface?: boolean;
+  securitySurfaceReason?: string;
+  /** Dispositions for findings carried over from earlier rounds. */
+  dispositions?: ReviewDisposition[];
 }
 
 export interface BriefInput {
@@ -123,6 +189,7 @@ export interface TaskRecord {
   repoRoot?: string;
   isGitRepo: boolean;
   baseCommit?: string;
+  engine: CliEngine;
   model: string;
   modelTier?: ModelTier;
   modelSource?: string;
@@ -139,10 +206,14 @@ export interface TaskRecord {
   forbiddenFiles: string[];
   verificationCommand?: string;
   overlapWarnings: string[];
-  maxReviewRounds: number;
+  maxPmqaRounds: number;
+  maxSecurityRounds: number;
+  /** @deprecated Legacy shared limit retained only for reading old task.json records. */
+  maxReviewRounds?: number;
   runs: RunRecord[];
   reviews: ReviewRound[];
   lastError?: string;
+  blocked?: BlockedInfo;
   cleanedUpAt?: string;
 }
 
@@ -160,6 +231,49 @@ export interface ReviewWhitelistResult {
   reasons: string[];
   codeFiles: number;
   codeLines: number;
+  /** True when the diff touches a security-sensitive surface (Stage 2 trigger). */
+  securitySuggested: boolean;
+  securityReasons: string[];
+}
+
+export type ReviewRoleStatus = "pending" | "passed" | "failed" | "na";
+
+export interface ReviewRoleGateState {
+  role: ReviewRole;
+  policy: ReviewPolicy;
+  status: ReviewRoleStatus;
+  closed: boolean;
+  requiredForCompletion: boolean;
+  circuitBreakerHit: boolean;
+  nextAction: string;
+  latestRound?: number;
+  lastVerdict?: ReviewVerdict;
+  roundCount: number;
+  failCount: number;
+  maxRounds: number;
+  reviewedCommit?: string;
+  summary?: string;
+}
+
+export interface ReviewGateUnresolvedItem {
+  role: ReviewRole;
+  id: string;
+  severity: ReviewSeverity;
+  location: string;
+  description: string;
+  kind: "open_finding" | "non_blocking";
+}
+
+export interface ReviewGateSummary {
+  closed: boolean;
+  requiredRoles: ReviewRole[];
+  pmqa: ReviewRoleGateState;
+  security: ReviewRoleGateState;
+  securityTriggered: boolean;
+  securityTriggerReason?: string;
+  circuitBreakerHit: boolean;
+  nextAction: string;
+  unresolvedItems: ReviewGateUnresolvedItem[];
 }
 
 export interface DiffSummary {

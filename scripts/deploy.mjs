@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
-const targetDir = path.join(os.homedir(), ".gemini", "config", "plugins", "pi-pilot");
+const targetDir = path.join(os.homedir(), ".gemini", "config", "plugins", "agent-pilot");
 
 function copyFile(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -28,14 +28,20 @@ function main() {
     path.join(projectRoot, "plugin-assets", "assets", "logo.svg"),
     path.join(targetDir, "assets", "logo.svg"),
   );
-  copyFile(
-    path.join(projectRoot, "plugin-assets", "skills", "pi-pilot", "SKILL.md"),
-    path.join(targetDir, "skills", "pi-pilot", "SKILL.md"),
-  );
+  const skillsSourceDir = path.join(projectRoot, "plugin-assets", "skills");
+  const skillDirs = fs
+    .readdirSync(skillsSourceDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory());
+  for (const entry of skillDirs) {
+    const skillFile = path.join(skillsSourceDir, entry.name, "SKILL.md");
+    if (!fs.existsSync(skillFile)) continue;
+    copyFile(skillFile, path.join(targetDir, "skills", entry.name, "SKILL.md"));
+  }
+
   copyFile(distServer, path.join(targetDir, "dist", "server.mjs"));
   copyFile(distHtml, path.join(targetDir, "dist", "console.html"));
 
-  const wrapperPath = path.join(targetDir, "bin", "pi-pilot-mcp");
+  const wrapperPath = path.join(targetDir, "bin", "agent-pilot-mcp");
   const wrapperScript = `#!/bin/sh
 set -eu
 PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -46,7 +52,7 @@ exec node "$SCRIPT_DIR/../dist/server.mjs" "$@"
   fs.writeFileSync(wrapperPath, wrapperScript, "utf8");
   fs.chmodSync(wrapperPath, 0o755);
 
-  console.log(`Deployed pi-pilot plugin to: ${targetDir}`);
+  console.log(`Deployed agent-pilot plugin to: ${targetDir}`);
 }
 
 main();
