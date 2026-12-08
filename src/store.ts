@@ -5,11 +5,30 @@ import { assertSafeProjectId, canonicalizeExistingPath, deriveProjectForTask } f
 import type {
   ProjectIdentity,
   ProjectSummary,
+  ReviewGateSummary,
   TaskRecord,
   TimelineEntry,
 } from "./types.js";
 
 const TASK_ID_PATTERN = /^[a-zA-Z0-9._-]+$/;
+
+/**
+ * A completed task counts as settled (safe to batch-archive) once its output
+ * is durable: merged, its worktree cleaned up, research-only (no worktree
+ * expectation), or — for in-place tasks — its review gate is closed.
+ */
+export function isTaskSettled(
+  task: Pick<TaskRecord, "status" | "mergedAt" | "cleanedUpAt" | "worktree" | "taskKind">,
+  reviewGate?: Pick<ReviewGateSummary, "closed">,
+): boolean {
+  if (task.status !== "completed") return false;
+  return (
+    Boolean(task.mergedAt) ||
+    Boolean(task.cleanedUpAt) ||
+    task.taskKind === "research" ||
+    (!task.worktree && (reviewGate ? reviewGate.closed : true))
+  );
+}
 
 /** True when `p` exists as any dirent (incl. a dangling symlink): never follows. */
 function pathExistsNoFollow(p: string): boolean {
@@ -347,6 +366,61 @@ export class TaskStore {
     return current;
   }
 
+  /** Soft-archives (or unarchives) a task by setting/clearing `archivedAt`. */
+  archiveTask(taskId: string, archived: boolean, projectId?: string): TaskRecord {
+    return this.updateTask(
+      taskId,
+      (t) => {
+        t.archivedAt = archived ? new Date().toISOString() : undefined;
+      },
+      projectId,
+    );
+  }
+
+  unarchiveTask(taskId: string, projectId?: string): TaskRecord {
+    return this.archiveTask(taskId, false, projectId);
+  }
+
+  /**
+   * Permanently removes a task directory. The physical directory is resolved
+   * with `lstatSync` (never following symlinks), must be strictly inside the
+   * owning project's tasks root (or the legacy flat root), and a symlinked
+   * target is refused outright. Returns false when no task directory exists.
+   */
+  deleteTask(taskId: string, projectId?: string): boolean {
+    assertSafeTaskId(taskId);
+    let dir: string | undefined;
+    if (projectId !== undefined) {
+      assertSafeProjectId(projectId);
+      dir = this.existingTaskDirNoFollow(taskId, this.projectTasksRoot(projectId));
+    } else {
+      for (const pid of this.listProjectIds()) {
+        dir = this.existingTaskDirNoFollow(taskId, this.projectTasksRoot(pid));
+        if (dir) break;
+      }
+      dir ??= this.existingTaskDirNoFollow(taskId, this.legacyTasksRoot);
+    }
+    if (!dir) return false;
+    fs.rmSync(dir, { recursive: true, force: true });
+    return true;
+  }
+
+  /** The task dir under `root` only when it is a real directory (no symlink follow). */
+  private existingTaskDirNoFollow(taskId: string, root: string): string | undefined {
+    const dir = path.join(root, taskId);
+    assertInsideRoot(root, dir, `Task directory "${taskId}"`);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(dir);
+    } catch {
+      return undefined;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to delete a symlinked task directory: ${dir}`);
+    }
+    return stat.isDirectory() ? dir : undefined;
+  }
+
   /** Valid, non-symlink project directory ids under `projectsRoot`. */
   private listProjectIds(): string[] {
     const ids: string[] = [];
@@ -361,14 +435,20 @@ export class TaskStore {
     return ids;
   }
 
-  listTasks(projectId?: string): TaskRecord[] {
+  /**
+   * Lists tasks, newest first. Archived tasks are included by default so
+   * existing callers stay backwards compatible; pass `includeArchived: false`
+   * to omit them.
+   */
+  listTasks(projectId?: string, options?: { includeArchived?: boolean }): TaskRecord[] {
+    const includeArchived = options?.includeArchived ?? true;
     const tasks: TaskRecord[] = [];
     const seen = new Set<string>();
     const push = (task: TaskRecord | null): void => {
-      if (task && !seen.has(task.taskId)) {
-        seen.add(task.taskId);
-        tasks.push(task);
-      }
+      if (!task || seen.has(task.taskId)) return;
+      if (!includeArchived && Boolean(task.archivedAt)) return;
+      seen.add(task.taskId);
+      tasks.push(task);
     };
 
     if (projectId !== undefined) {
@@ -422,6 +502,7 @@ export class TaskStore {
         taskCount: 0,
         runningCount: 0,
         blockedCount: 0,
+        archivedCount: 0,
       });
     }
     for (const task of this.listTasks()) {
@@ -435,10 +516,12 @@ export class TaskStore {
           taskCount: 0,
           runningCount: 0,
           blockedCount: 0,
+          archivedCount: 0,
         };
         summaries.set(task.projectId, summary);
       }
       summary.taskCount += 1;
+      if (Boolean(task.archivedAt)) summary.archivedCount += 1;
       if (task.status === "running") summary.runningCount += 1;
       if (task.status === "blocked") summary.blockedCount += 1;
       if (!summary.lastUpdatedAt || task.updatedAt > summary.lastUpdatedAt) {

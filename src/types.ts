@@ -195,6 +195,8 @@ export interface ProjectSummary extends ProjectIdentity {
   taskCount: number;
   runningCount: number;
   blockedCount: number;
+  /** Tasks in this project with `archivedAt` set. */
+  archivedCount: number;
   lastUpdatedAt?: string;
 }
 
@@ -251,6 +253,8 @@ export interface TaskRecord {
   lastError?: string;
   blocked?: BlockedInfo;
   cleanedUpAt?: string;
+  /** Soft-archive timestamp; absent while the task is active/unarchived. */
+  archivedAt?: string;
 }
 
 export interface ChangedFileStat {

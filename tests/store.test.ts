@@ -5,7 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { deriveProjectId, resolveProject } from "../src/project.js";
-import { TaskStore } from "../src/store.js";
+import { AgentRunner } from "../src/runner.js";
+import { isTaskSettled, TaskStore } from "../src/store.js";
 import type { TaskRecord } from "../src/types.js";
 
 function makeSampleTask(
@@ -699,5 +700,399 @@ test("getProject and getTaskInProject fail closed on tampered project metadata",
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("isTaskSettled requires completed status plus one durable outcome", () => {
+  const base = {
+    status: "completed" as const,
+    mergedAt: undefined,
+    cleanedUpAt: undefined,
+    worktree: true,
+    taskKind: "feature" as const,
+  };
+  // A bare completed worktree task is never settled.
+  assert.equal(isTaskSettled(base), false);
+  // Non-completed statuses are never settled, even with durable marks.
+  assert.equal(
+    isTaskSettled({ ...base, status: "failed" as const, mergedAt: "2026-01-01T00:00:00.000Z" }),
+    false,
+  );
+  assert.equal(isTaskSettled({ ...base, mergedAt: "2026-01-01T00:00:00.000Z" }), true);
+  assert.equal(isTaskSettled({ ...base, cleanedUpAt: "2026-01-01T00:00:00.000Z" }), true);
+  assert.equal(isTaskSettled({ ...base, taskKind: "research" }), true);
+
+  const inPlace = { ...base, worktree: false };
+  // In-place tasks settle only on a closed review gate.
+  assert.equal(isTaskSettled(inPlace, { closed: true }), true);
+  assert.equal(isTaskSettled(inPlace, { closed: false }), false);
+  // Without a gate snapshot the in-place task defaults to settled.
+  assert.equal(isTaskSettled(inPlace), true);
+});
+
+test("TaskStore archive/unarchive persists across reloads and filters listTasks/listProjects", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-archive-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-archive-repo-"));
+  try {
+    const identity = resolveProject(projectRoot);
+    const store = new TaskStore(tmpDir);
+    const mk = (taskId: string, overrides: Partial<TaskRecord> = {}): void => {
+      store.createTask(
+        makeSampleTask(taskId, store.sessionsDir(taskId, identity.projectId), "completed", {
+          cwd: projectRoot,
+          repoRoot: projectRoot,
+          isGitRepo: true,
+          projectId: identity.projectId,
+          projectName: identity.projectName,
+          projectRoot: identity.projectRoot,
+          sessionDir: store.sessionsDir(taskId, identity.projectId),
+          ...overrides,
+        }),
+        "# brief\n",
+      );
+    };
+    mk("20261208-archive-a1-01");
+    mk("20261208-archive-a2-02");
+    mk("20261208-archive-a3-03", { status: "blocked" });
+
+    const archived = store.archiveTask("20261208-archive-a1-01", true);
+    assert.ok(archived.archivedAt);
+    assert.equal(store.getTask("20261208-archive-a1-01")?.archivedAt, archived.archivedAt);
+
+    // Default listing stays fully backwards compatible (archived included).
+    assert.equal(store.listTasks().length, 3);
+    assert.equal(store.listTasks(identity.projectId).length, 3);
+    // includeArchived=false omits only archived tasks.
+    assert.deepEqual(
+      store
+        .listTasks(undefined, { includeArchived: false })
+        .map((t) => t.taskId)
+        .sort(),
+      ["20261208-archive-a2-02", "20261208-archive-a3-03"],
+    );
+    assert.deepEqual(
+      store
+        .listTasks(identity.projectId, { includeArchived: false })
+        .map((t) => t.taskId)
+        .sort(),
+      ["20261208-archive-a2-02", "20261208-archive-a3-03"],
+    );
+
+    // Project summaries count archived tasks without losing taskCount accuracy.
+    const summary = store.listProjects().find((p) => p.projectId === identity.projectId)!;
+    assert.equal(summary.taskCount, 3);
+    assert.equal(summary.archivedCount, 1);
+
+    // Unarchive clears archivedAt again.
+    const unarchived = store.unarchiveTask("20261208-archive-a1-01");
+    assert.equal(unarchived.archivedAt, undefined);
+    assert.equal(store.getTask("20261208-archive-a1-01")?.archivedAt, undefined);
+    assert.equal(store.listTasks(undefined, { includeArchived: false }).length, 3);
+    assert.equal(store.listProjects()[0].archivedCount, 0);
+
+    // Persistence: an archived record survives a full store reload.
+    store.archiveTask("20261208-archive-a1-01", true);
+    const reloaded = new TaskStore(tmpDir);
+    assert.ok(reloaded.getTask("20261208-archive-a1-01")?.archivedAt);
+    assert.equal(
+      reloaded.listTasks(undefined, { includeArchived: false }).map((t) => t.taskId).length,
+      2,
+    );
+    const reloadedSummary = reloaded
+      .listProjects()
+      .find((p) => p.projectId === identity.projectId);
+    assert.equal(reloadedSummary?.archivedCount, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("TaskStore.deleteTask removes directories, reports not-found, and refuses symlinks and traversal", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-delete-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-delete-repo-"));
+  const otherRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-delete-other-"));
+  try {
+    const identity = resolveProject(projectRoot);
+    const otherIdentity = resolveProject(otherRoot);
+    const store = new TaskStore(tmpDir);
+    const mk = (taskId: string, id: typeof identity): void => {
+      store.createTask(
+        makeSampleTask(taskId, store.sessionsDir(taskId, id.projectId), "completed", {
+          cwd: id.projectRoot,
+          repoRoot: id.projectRoot,
+          isGitRepo: true,
+          projectId: id.projectId,
+          projectName: id.projectName,
+          projectRoot: id.projectRoot,
+          sessionDir: store.sessionsDir(taskId, id.projectId),
+        }),
+        "# brief\n",
+      );
+    };
+    mk("20261208-delete-a1-01", identity);
+    mk("20261208-delete-a2-02", identity);
+    mk("20261208-delete-b1-03", otherIdentity);
+
+    // Scoped deletion removes the physical project task directory.
+    const taskDir = store.taskDir("20261208-delete-a1-01", identity.projectId);
+    assert.equal(fs.existsSync(taskDir), true);
+    assert.equal(store.deleteTask("20261208-delete-a1-01", identity.projectId), true);
+    assert.equal(fs.existsSync(taskDir), false);
+    assert.equal(store.getTask("20261208-delete-a1-01"), null);
+    // A second attempt reports not-found instead of throwing.
+    assert.equal(store.deleteTask("20261208-delete-a1-01", identity.projectId), false);
+
+    // Unscoped deletion resolves the owning project directory by scan.
+    assert.equal(store.deleteTask("20261208-delete-b1-03"), true);
+    assert.equal(
+      fs.existsSync(store.taskDir("20261208-delete-b1-03", otherIdentity.projectId)),
+      false,
+    );
+
+    // Deleting against the wrong project scope reports not-found.
+    assert.equal(store.deleteTask("20261208-delete-a2-02", otherIdentity.projectId), false);
+
+    // Unsafe identifiers fail closed before any filesystem access.
+    assert.throws(() => store.deleteTask("../escape"), /Invalid taskId/);
+    assert.throws(() => store.deleteTask("x", "../escape"), /Invalid projectId/);
+
+    // A symlinked task directory is refused without following it.
+    const linkId = "20261208-delete-link-04";
+    const outside = path.join(tmpDir, "outside-target");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "keep.txt"), "keep", "utf8");
+    mk(linkId, identity);
+    const linkDir = store.taskDir(linkId, identity.projectId);
+    fs.rmSync(linkDir, { recursive: true, force: true });
+    fs.symlinkSync(outside, linkDir);
+    assert.throws(
+      () => store.deleteTask(linkId, identity.projectId),
+      /Refusing to delete a symlinked task directory/,
+    );
+    assert.equal(fs.lstatSync(linkDir).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(outside, "keep.txt")), true);
+
+    // Unmigrated legacy flat-layout tasks are deletable too.
+    const legacyId = "20261208-delete-legacy-05";
+    const legacyDir = store.taskDir(legacyId);
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify(makeSampleTask(legacyId, "", "completed"), null, 2),
+      "utf8",
+    );
+    assert.equal(store.deleteTask(legacyId), true);
+    assert.equal(fs.existsSync(legacyDir), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+    fs.rmSync(otherRoot, { recursive: true, force: true });
+  }
+});
+
+test("AgentRunner.deleteTask enforces confirmDelete, running, and worktree guards", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-runner-delete-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-runner-delete-repo-"));
+  const otherRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-runner-delete-other-"));
+  try {
+    const identity = resolveProject(projectRoot);
+    const otherIdentity = resolveProject(otherRoot);
+    const store = new TaskStore(tmpDir);
+    const runner = new AgentRunner(store);
+    const mk = (taskId: string, id: typeof identity, overrides: Partial<TaskRecord> = {}): void => {
+      store.createTask(
+        makeSampleTask(taskId, store.sessionsDir(taskId, id.projectId), "completed", {
+          cwd: id.projectRoot,
+          repoRoot: id.projectRoot,
+          isGitRepo: true,
+          projectId: id.projectId,
+          projectName: id.projectName,
+          projectRoot: id.projectRoot,
+          sessionDir: store.sessionsDir(taskId, id.projectId),
+          ...overrides,
+        }),
+        "# brief\n",
+      );
+    };
+    mk("20261208-rdel-plain-01", identity);
+    mk("20261208-rdel-run-02", identity, { status: "running" });
+    mk("20261208-rdel-wt-03", identity, { worktree: true, worktreePath: path.join(tmpDir, "wt") });
+    mk("20261208-rdel-cross-04", otherIdentity);
+
+    // Guard (a): deletion without explicit confirmDelete is refused verbatim.
+    assert.throws(
+      () => runner.deleteTask("20261208-rdel-plain-01", {}),
+      (err: Error) =>
+        err.message ===
+        "Permanent deletion requires explicit confirmation (confirmDelete: true). Archive the task instead if you want to keep its audit history.",
+    );
+    assert.throws(
+      () => runner.deleteTask("20261208-rdel-plain-01", { confirmDelete: false }),
+      /confirmDelete: true/,
+    );
+    assert.equal(fs.existsSync(store.taskDir("20261208-rdel-plain-01", identity.projectId)), true);
+
+    // Guard (b): a running task is refused.
+    assert.throws(
+      () => runner.deleteTask("20261208-rdel-run-02", { confirmDelete: true }),
+      /Cannot delete a running task\. Stop it first\./,
+    );
+
+    // Guard (c): a worktree task without cleanup is refused.
+    assert.throws(
+      () => runner.deleteTask("20261208-rdel-wt-03", { confirmDelete: true }),
+      /Cannot delete a task with an active worktree\. Merge or cleanup its worktree first\./,
+    );
+
+    // Ownership: a cross-project delete is refused before any guard result.
+    assert.throws(
+      () => runner.deleteTask("20261208-rdel-cross-04", { confirmDelete: true }, { projectId: identity.projectId }),
+      /does not belong to project/,
+    );
+
+    // The cleaned-up worktree task now deletes successfully.
+    store.updateTask("20261208-rdel-wt-03", (t) => {
+      t.cleanedUpAt = new Date().toISOString();
+    }, identity.projectId);
+    const wtResult = runner.deleteTask("20261208-rdel-wt-03", { confirmDelete: true });
+    assert.deepEqual(wtResult, {
+      deleted: true,
+      taskId: "20261208-rdel-wt-03",
+      projectId: identity.projectId,
+    });
+    assert.equal(fs.existsSync(store.taskDir("20261208-rdel-wt-03", identity.projectId)), false);
+
+    // A plain non-worktree task deletes once all guards pass.
+    const plainResult = runner.deleteTask("20261208-rdel-plain-01", { confirmDelete: true });
+    assert.equal(plainResult.deleted, true);
+    assert.equal(
+      fs.existsSync(store.taskDir("20261208-rdel-plain-01", identity.projectId)),
+      false,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+    fs.rmSync(otherRoot, { recursive: true, force: true });
+  }
+});
+
+test("AgentRunner.archiveTask refuses running tasks and toggles archivedAt", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-runner-archive-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-runner-archive-repo-"));
+  try {
+    const identity = resolveProject(projectRoot);
+    const store = new TaskStore(tmpDir);
+    const runner = new AgentRunner(store);
+    const mk = (taskId: string, status: TaskRecord["status"]): void => {
+      store.createTask(
+        makeSampleTask(taskId, store.sessionsDir(taskId, identity.projectId), status, {
+          cwd: projectRoot,
+          repoRoot: projectRoot,
+          isGitRepo: true,
+          projectId: identity.projectId,
+          projectName: identity.projectName,
+          projectRoot: identity.projectRoot,
+          sessionDir: store.sessionsDir(taskId, identity.projectId),
+        }),
+        "# brief\n",
+      );
+    };
+    mk("20261208-rarch-a1-01", "completed");
+    mk("20261208-rarch-a2-02", "running");
+
+    assert.throws(
+      () => runner.archiveTask("20261208-rarch-a2-02", true),
+      /Cannot archive a running task/,
+    );
+    assert.equal(store.getTask("20261208-rarch-a2-02")?.archivedAt, undefined);
+
+    const archived = runner.archiveTask("20261208-rarch-a1-01", true);
+    assert.ok(archived.archivedAt);
+    const unarchived = runner.archiveTask("20261208-rarch-a1-01", false);
+    assert.equal(unarchived.archivedAt, undefined);
+    assert.equal(store.getTask("20261208-rarch-a1-01")?.archivedAt, undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("AgentRunner.archiveCompletedTasks archives settled tasks in scope and is idempotent", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-runner-batch-"));
+  const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-batch-a-"));
+  const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-batch-b-"));
+  try {
+    const idA = resolveProject(rootA);
+    const idB = resolveProject(rootB);
+    const store = new TaskStore(tmpDir);
+    const runner = new AgentRunner(store);
+    const mk = (taskId: string, id: typeof idA, overrides: Partial<TaskRecord> = {}): void => {
+      store.createTask(
+        makeSampleTask(taskId, store.sessionsDir(taskId, id.projectId), "completed", {
+          cwd: id.projectRoot,
+          repoRoot: id.projectRoot,
+          isGitRepo: true,
+          projectId: id.projectId,
+          projectName: id.projectName,
+          projectRoot: id.projectRoot,
+          sessionDir: store.sessionsDir(taskId, id.projectId),
+          ...overrides,
+        }),
+        "# brief\n",
+      );
+    };
+    const aMerged = "20261208-batch-a-merged-01";
+    const aCleaned = "20261208-batch-a-clean-02";
+    const aResearch = "20261208-batch-a-research-03";
+    const aOpen = "20261208-batch-a-open-04";
+    const aPreArchived = "20261208-batch-a-prearch-05";
+    const aBlocked = "20261208-batch-a-blocked-06";
+    const bMerged = "20261208-batch-b-merged-07";
+    mk(aMerged, idA, { mergedAt: "2026-12-08T00:00:00.000Z" });
+    mk(aCleaned, idA, {
+      worktree: true,
+      worktreePath: path.join(tmpDir, "wt-a"),
+      cleanedUpAt: "2026-12-08T00:01:00.000Z",
+    });
+    mk(aResearch, idA, { taskKind: "research" });
+    mk(aOpen, idA); // completed in-place with no reviews: gate open, not settled
+    mk(aPreArchived, idA, {
+      mergedAt: "2026-12-08T00:00:00.000Z",
+      archivedAt: "2026-12-08T00:02:00.000Z",
+    });
+    mk(aBlocked, idA, { status: "blocked", mergedAt: "2026-12-08T00:00:00.000Z" });
+    mk(bMerged, idB, { mergedAt: "2026-12-08T00:00:00.000Z" });
+
+    // cwd scope: archives exactly the settled, non-archived tasks of project A.
+    const byCwd = runner.archiveCompletedTasks({ cwd: rootA });
+    assert.equal(byCwd.archivedCount, 3);
+    assert.deepEqual(
+      [...byCwd.archivedTaskIds].sort(),
+      [aMerged, aCleaned, aResearch].sort(),
+    );
+    // Not-settled and already-archived tasks are untouched.
+    assert.equal(store.getTask(aOpen, idA.projectId)?.archivedAt, undefined);
+    assert.equal(
+      store.getTask(aPreArchived, idA.projectId)?.archivedAt,
+      "2026-12-08T00:02:00.000Z",
+    );
+    assert.equal(store.getTask(aBlocked, idA.projectId)?.archivedAt, undefined);
+
+    // Re-running the same scope is a no-op.
+    assert.deepEqual(runner.archiveCompletedTasks({ projectId: idA.projectId }), {
+      archivedTaskIds: [],
+      archivedCount: 0,
+    });
+
+    // No scope sweeps every project, picking up only the remaining settled task.
+    const all = runner.archiveCompletedTasks();
+    assert.deepEqual(all, { archivedTaskIds: [bMerged], archivedCount: 1 });
+    assert.equal(store.getTask(aOpen, idA.projectId)?.archivedAt, undefined);
+    assert.ok(store.getTask(bMerged, idB.projectId)?.archivedAt);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(rootA, { recursive: true, force: true });
+    fs.rmSync(rootB, { recursive: true, force: true });
   }
 });

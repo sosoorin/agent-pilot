@@ -98,6 +98,7 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
     blocked: task.blocked,
     overlapWarnings: task.overlapWarnings,
     cleanedUpAt: task.cleanedUpAt,
+    archivedAt: task.archivedAt,
     reviewCount: task.reviews.length,
     pmqaReviewCount,
     securityReviewCount,
@@ -942,6 +943,12 @@ export function createAgentPilotServer(
           .optional()
           .describe("Optional project to select ('all' for the cross-project view)."),
         selectedTaskId: z.string().optional().describe("Optional task ID to focus initially."),
+        includeArchived: z
+          .boolean()
+          .optional()
+          .describe(
+            "Include archived tasks in the task list (default true). Pass false to omit tasks with archivedAt set.",
+          ),
       },
       _meta: {
         ui: {
@@ -962,7 +969,13 @@ export function createAgentPilotServer(
         if (typeof args.cwd === "string" && args.cwd.trim().length > 0) {
           const project = runner.resolveProjectScope(args.cwd);
           if (!projects.some((p) => p.projectId === project.projectId)) {
-            projects.unshift({ ...project, taskCount: 0, runningCount: 0, blockedCount: 0 });
+            projects.unshift({
+              ...project,
+              taskCount: 0,
+              runningCount: 0,
+              blockedCount: 0,
+              archivedCount: 0,
+            });
           }
           selectedProjectId = project.projectId;
         } else if (args.projectId !== undefined && args.projectId !== "") {
@@ -978,10 +991,11 @@ export function createAgentPilotServer(
         } else {
           selectedProjectId = projects[0]?.projectId ?? "all";
         }
+        const includeArchived = args.includeArchived ?? true;
         const tasks = (
           selectedProjectId === "all"
-            ? runner.store.listTasks()
-            : runner.store.listTasks(selectedProjectId)
+            ? runner.store.listTasks(undefined, { includeArchived })
+            : runner.store.listTasks(selectedProjectId, { includeArchived })
         ).map((t) => summarizeTask(t, runner.getReviewGate(t)));
         const runningCount = tasks.filter((t) => t.status === "running").length;
         const blockedCount = tasks.filter((t) => t.status === "blocked").length;
@@ -1023,6 +1037,12 @@ export function createAgentPilotServer(
           .max(4096)
           .optional()
           .describe("Optional project directory overriding projectId filtering."),
+        includeArchived: z
+          .boolean()
+          .optional()
+          .describe(
+            "Include archived tasks (default true). Pass false to omit tasks with archivedAt set.",
+          ),
       },
       _meta: { ui: { visibility: ["app"] } },
     },
@@ -1036,10 +1056,11 @@ export function createAgentPilotServer(
           assertSafeProjectId(args.projectId);
           activeProjectId = args.projectId;
         }
+        const includeArchived = args.includeArchived ?? true;
         const tasks = (
           activeProjectId === "all"
-            ? runner.store.listTasks()
-            : runner.store.listTasks(activeProjectId)
+            ? runner.store.listTasks(undefined, { includeArchived })
+            : runner.store.listTasks(activeProjectId, { includeArchived })
         ).map((t) => summarizeTask(t, runner.getReviewGate(t)));
         return jsonTextResult({ tasks, projects, activeProjectId, generatedAt: new Date().toISOString() });
       } catch (err) {
@@ -1288,6 +1309,92 @@ export function createAgentPilotServer(
           gitState: res.gitState,
           reviewGate: res.reviewGate,
         });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_archive_task",
+    {
+      title: "App Archive Task",
+      description:
+        "Internal UI tool: archive (or unarchive) a task. Archiving is a soft delete that keeps the audit history; running tasks are refused.",
+      inputSchema: {
+        taskId: z.string().min(1),
+        archived: z.boolean(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const task = runner.archiveTask(
+          args.taskId,
+          args.archived,
+          args.projectId ? { projectId: args.projectId } : {},
+        );
+        return jsonTextResult({ task: summarizeTask(task, runner.getReviewGate(task)) });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_archive_completed",
+    {
+      title: "App Archive Completed Tasks",
+      description:
+        "Internal UI tool: batch-archive every settled completed task (merged, cleaned up, research, or a closed review gate on an in-place task). projectId 'all' or omitted sweeps every project; cwd overrides projectId scoping.",
+      inputSchema: {
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
+        cwd: z
+          .string()
+          .trim()
+          .max(4096)
+          .optional()
+          .describe("Optional project directory overriding projectId scoping."),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const scope =
+          typeof args.cwd === "string" && args.cwd.trim().length > 0
+            ? { cwd: args.cwd }
+            : args.projectId && args.projectId !== "all"
+              ? { projectId: args.projectId }
+              : {};
+        return jsonTextResult(runner.archiveCompletedTasks(scope));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_delete_task",
+    {
+      title: "App Delete Task",
+      description:
+        "Internal UI tool: permanently delete a task directory. Requires explicit confirmDelete=true and refuses running tasks or tasks with an uncleaned worktree; prefer archiving to keep audit history.",
+      inputSchema: {
+        taskId: z.string().min(1),
+        confirmDelete: z.boolean(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const res = runner.deleteTask(
+          args.taskId,
+          { confirmDelete: args.confirmDelete },
+          args.projectId ? { projectId: args.projectId } : {},
+        );
+        return jsonTextResult(res);
       } catch (err) {
         return errorResult(err);
       }

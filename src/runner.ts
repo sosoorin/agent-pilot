@@ -27,6 +27,7 @@ import {
   pushBranch,
 } from "./git.js";
 import { assertSafeProjectId, resolveProject } from "./project.js";
+import { isTaskSettled } from "./store.js";
 import { getCliAdapter, listAllEngines, type CliAdapter } from "./adapters/registry.js";
 import { BLOCKED_SENTINEL, parseBlockedResponse } from "./blocked.js";
 import type { EngineInfo } from "./adapters/types.js";
@@ -1102,6 +1103,70 @@ export class AgentRunner {
       task.projectId,
     );
     return { task: updated, removedWorktree, deletedBranch };
+  }
+
+  /** Soft-archives (or unarchives) a task; running tasks are refused. */
+  archiveTask(taskId: string, archived: boolean, scope: TaskScope = {}): TaskRecord {
+    const task = this.assertTaskInProject(taskId, scope);
+    if (task.status === "running") {
+      throw new Error(`Cannot archive a running task. Stop it first.`);
+    }
+    return this.store.archiveTask(task.taskId, archived, task.projectId);
+  }
+
+  /**
+   * Bulk-archives every settled completed task in scope (the named project, or
+   * all projects when the scope names neither cwd nor projectId). Already
+   * archived tasks are skipped.
+   */
+  archiveCompletedTasks(
+    scope: TaskScope = {},
+  ): { archivedTaskIds: string[]; archivedCount: number } {
+    let tasks: TaskRecord[];
+    if (typeof scope.cwd === "string" && scope.cwd.trim().length > 0) {
+      tasks = this.store.listTasks(resolveProject(scope.cwd).projectId);
+    } else if (typeof scope.projectId === "string" && scope.projectId.length > 0) {
+      assertSafeProjectId(scope.projectId);
+      tasks = this.store.listTasks(scope.projectId);
+    } else {
+      tasks = this.store.listTasks();
+    }
+    const archivedTaskIds: string[] = [];
+    for (const task of tasks) {
+      if (task.archivedAt) continue;
+      if (!isTaskSettled(task, this.getReviewGate(task))) continue;
+      this.store.archiveTask(task.taskId, true, task.projectId);
+      archivedTaskIds.push(task.taskId);
+    }
+    return { archivedTaskIds, archivedCount: archivedTaskIds.length };
+  }
+
+  /**
+   * Permanently deletes a task directory behind three fail-closed guards:
+   * explicit `confirmDelete: true`, no running process, and no uncleaned
+   * worktree.
+   */
+  deleteTask(
+    taskId: string,
+    options: { confirmDelete?: boolean },
+    scope: TaskScope = {},
+  ): { deleted: boolean; taskId: string; projectId: string } {
+    const task = this.assertTaskInProject(taskId, scope);
+    if (options.confirmDelete !== true) {
+      throw new Error(
+        "Permanent deletion requires explicit confirmation (confirmDelete: true). Archive the task instead if you want to keep its audit history.",
+      );
+    }
+    if (task.status === "running" || this.active.has(this.activeKey(task.projectId, task.taskId))) {
+      throw new Error("Cannot delete a running task. Stop it first.");
+    }
+    if (task.worktree && !task.cleanedUpAt) {
+      throw new Error(
+        "Cannot delete a task with an active worktree. Merge or cleanup its worktree first.",
+      );
+    }
+    const deleted = this.store.deleteTask(task.taskId, task.projectId);
+    return { deleted, taskId: task.taskId, projectId: task.projectId };
   }
 
   private async awaitWithTimeout(

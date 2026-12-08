@@ -129,12 +129,15 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       "app_cleanup_task",
       "app_commit_task",
       "app_merge_task",
+      "app_archive_task",
+      "app_archive_completed",
+      "app_delete_task",
     ]) {
       assert.ok(names.includes(expected), `Missing tool: ${expected}`);
     }
     assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 15);
     assert.equal(names.includes("pilot_record_review"), false);
-    assert.equal(names.filter((n) => n.startsWith("app_")).length, 9);
+    assert.equal(names.filter((n) => n.startsWith("app_")).length, 12);
 
     // Every model-facing pilot_* task tool REQUIRES a non-empty cwd.
     for (const [tool, args] of [
@@ -879,6 +882,178 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     const agyText = (agyDispatch.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
     assert.match(agyText, /agy/);
     assert.match(agyText, /invoke_subagent/);
+
+    // --- Archive lifecycle & guarded delete (app-only tools) ---
+    // Archiving a completed (open-gate) task succeeds and reports archivedAt.
+    const archiveRes = await client.callTool({
+      name: "app_archive_task",
+      arguments: {
+        taskId: unreviewedTaskId,
+        archived: true,
+        projectId: expectedIdentity.projectId,
+      },
+    });
+    assert.equal(archiveRes.isError, undefined);
+    const archivedTask = (archiveRes.structuredContent as { task?: { archivedAt?: string } }).task;
+    assert.ok(archivedTask?.archivedAt);
+
+    // Cross-project archiving is refused without leaking the other project.
+    const archiveCross = await client.callTool({
+      name: "app_archive_task",
+      arguments: {
+        taskId: crossTaskId,
+        archived: true,
+        projectId: expectedIdentity.projectId,
+      },
+    });
+    assert.equal(archiveCross.isError, true);
+    assert.match(textOf(archiveCross), /does not belong to project/);
+    assert.equal(textOf(archiveCross).includes(otherProjectDir), false);
+
+    // includeArchived=false omits archived tasks; the default keeps them.
+    const listNoArch = await client.callTool({
+      name: "app_list_tasks",
+      arguments: { projectId: expectedIdentity.projectId, includeArchived: false },
+    });
+    assert.equal(listNoArch.isError, undefined);
+    const noArchList = listNoArch.structuredContent as { tasks?: Array<{ taskId: string }> };
+    assert.equal(noArchList.tasks?.length, 2);
+    assert.equal(noArchList.tasks?.some((t) => t.taskId === unreviewedTaskId), false);
+
+    const listWithArch = await client.callTool({
+      name: "app_list_tasks",
+      arguments: { projectId: expectedIdentity.projectId },
+    });
+    assert.equal(listWithArch.isError, undefined);
+    const withArchList = listWithArch.structuredContent as { tasks?: Array<{ taskId: string }> };
+    assert.equal(withArchList.tasks?.length, 3);
+
+    // Project summaries report archivedCount next to an accurate taskCount.
+    const listAll = await client.callTool({ name: "app_list_tasks", arguments: {} });
+    assert.equal(listAll.isError, undefined);
+    const listAllPayload = listAll.structuredContent as {
+      tasks?: Array<{ taskId: string }>;
+      projects?: Array<{ projectId: string; taskCount: number; archivedCount: number }>;
+    };
+    assert.equal(listAllPayload.tasks?.length, 4);
+    const repoSummary = listAllPayload.projects?.find(
+      (p) => p.projectId === expectedIdentity.projectId,
+    );
+    assert.equal(repoSummary?.taskCount, 3);
+    assert.equal(repoSummary?.archivedCount, 1);
+    const otherSummary = listAllPayload.projects?.find(
+      (p) => p.projectId === otherIdentity.projectId,
+    );
+    assert.equal(otherSummary?.taskCount, 1);
+    assert.equal(otherSummary?.archivedCount, 0);
+
+    // Batch archive sweeps exactly the settled completed tasks of the project:
+    // seededTask is in-place with a closed review gate (PMQA PASS + Security N/A).
+    const batchRes = await client.callTool({
+      name: "app_archive_completed",
+      arguments: { projectId: expectedIdentity.projectId },
+    });
+    assert.equal(batchRes.isError, undefined);
+    assert.deepEqual(batchRes.structuredContent, {
+      archivedTaskIds: [seededTaskId],
+      archivedCount: 1,
+    });
+
+    // The cross-project sweep archives nothing new: the other project's task
+    // is completed but unsettled (open review gate), the blocked task is not
+    // completed, and both repo tasks are already archived.
+    const batchAll = await client.callTool({ name: "app_archive_completed", arguments: {} });
+    assert.equal(batchAll.isError, undefined);
+    assert.deepEqual(batchAll.structuredContent, { archivedTaskIds: [], archivedCount: 0 });
+
+    const listNoArchAll = await client.callTool({
+      name: "app_list_tasks",
+      arguments: { includeArchived: false },
+    });
+    assert.equal(listNoArchAll.isError, undefined);
+    const noArchAll = listNoArchAll.structuredContent as { tasks?: Array<{ taskId: string }> };
+    assert.deepEqual(
+      noArchAll.tasks?.map((t) => t.taskId).sort(),
+      [blockedTaskId, crossTaskId].sort(),
+    );
+
+    // pilot_console honors includeArchived the same way.
+    const consoleNoArch = await client.callTool({
+      name: "pilot_console",
+      arguments: { projectId: expectedIdentity.projectId, includeArchived: false },
+    });
+    assert.equal(consoleNoArch.isError, undefined);
+    const consoleNoArchPayload = consoleNoArch.structuredContent as {
+      tasks?: Array<{ taskId: string }>;
+    };
+    assert.deepEqual(consoleNoArchPayload.tasks?.map((t) => t.taskId), [blockedTaskId]);
+
+    // Deletion is refused without an explicit confirmDelete=true.
+    const deleteNoConfirm = await client.callTool({
+      name: "app_delete_task",
+      arguments: {
+        taskId: unreviewedTaskId,
+        confirmDelete: false,
+        projectId: expectedIdentity.projectId,
+      },
+    });
+    assert.equal(deleteNoConfirm.isError, true);
+    assert.match(textOf(deleteNoConfirm), /confirmDelete: true/);
+    assert.equal(
+      fs.existsSync(
+        path.join(dataDir, "projects", expectedIdentity.projectId, "tasks", unreviewedTaskId),
+      ),
+      true,
+    );
+
+    // A missing confirmDelete fails schema validation outright.
+    const deleteMissing = await client.callTool({
+      name: "app_delete_task",
+      arguments: { taskId: unreviewedTaskId, projectId: expectedIdentity.projectId },
+    });
+    assert.equal(deleteMissing.isError, true);
+
+    // With confirmDelete=true a settled non-worktree task deletes permanently.
+    const deleteOk = await client.callTool({
+      name: "app_delete_task",
+      arguments: {
+        taskId: unreviewedTaskId,
+        confirmDelete: true,
+        projectId: expectedIdentity.projectId,
+      },
+    });
+    assert.equal(deleteOk.isError, undefined);
+    assert.deepEqual(deleteOk.structuredContent, {
+      deleted: true,
+      taskId: unreviewedTaskId,
+      projectId: expectedIdentity.projectId,
+    });
+    assert.equal(
+      fs.existsSync(
+        path.join(dataDir, "projects", expectedIdentity.projectId, "tasks", unreviewedTaskId),
+      ),
+      false,
+    );
+
+    // The blocked task (not running, no worktree) deletes too, and deleted
+    // tasks disappear from every surface.
+    const deleteBlocked = await client.callTool({
+      name: "app_delete_task",
+      arguments: {
+        taskId: blockedTaskId,
+        confirmDelete: true,
+        projectId: expectedIdentity.projectId,
+      },
+    });
+    assert.equal(deleteBlocked.isError, undefined);
+    assert.equal((deleteBlocked.structuredContent as { deleted?: boolean }).deleted, true);
+
+    const detailGone = await client.callTool({
+      name: "app_get_task_detail",
+      arguments: { taskId: blockedTaskId, projectId: expectedIdentity.projectId },
+    });
+    assert.equal(detailGone.isError, true);
+    assert.match(textOf(detailGone), /Task not found/);
   } finally {
     await client.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
