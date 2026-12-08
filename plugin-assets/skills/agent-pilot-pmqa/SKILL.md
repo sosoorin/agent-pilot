@@ -35,10 +35,13 @@ language.
 
 ## Inputs the reviewer needs
 
+**Project scoping**: `pilot_record_pmqa` requires `cwd`; the task must belong to the project resolved from `cwd` (the canonical main worktree root of the repository), otherwise the call is rejected.
+
+
 - `workdir` (the task `worktreePath ?? cwd`)
 - The rendered brief: `goal`, `contract`, `acceptanceCriteria`, `allowedFiles`,
   `forbiddenFiles`
-- The `baseCommit..HEAD` diff/patch (`pilot_diff(taskId, includePatch: true)`)
+- The `baseCommit..HEAD` diff/patch (`pilot_diff(taskId, cwd, includePatch: true)`)
 - The controller's Step 4 self-check evidence: `verificationCommand`, exit code, test
   counts, and any forbidden-file findings
 
@@ -124,7 +127,7 @@ Acceptance criteria:
 Allowed files: <allowedFiles>
 Forbidden files: <forbiddenFiles>
 
-Review range: <baseCommit>..HEAD  (diff and patch attached / available via pilot_diff)
+Review range: <baseCommit>..HEAD  (diff and patch attached / available via `pilot_diff(taskId, cwd, includePatch: true)`)
 Controller self-check: `<verificationCommand>` exited <code>, tests: <passed>/<total>
 
 Rules:
@@ -149,7 +152,7 @@ Output:
 ## Recording the round
 
 **Pre-review commit gate**: before recording a `PASS` / `FAIL`, the controller must
-commit the worktree cleanly with `pilot_commit(taskId, message)` (Conventional Commit
+commit the worktree cleanly with `pilot_commit(taskId, cwd, message)` (Conventional Commit
 message) so `reviewedCommit` matches the audited snapshot; `pilot_record_pmqa` rejects a
 `PASS` / `FAIL` while the worktree is dirty. After rework, commit the new snapshot again
 before the incremental re-review.
@@ -159,6 +162,7 @@ Record the verdict exactly once per round with `pilot_record_pmqa`:
 ```json
 {
   "taskId": "<taskId>",
+  "cwd": "<project directory (required) - resolves the owning project>",
   "verdict": "FAIL",
   "summary": "Contract clause 2 unmet: ... (evidence: src/x.ts:42)",
   "reviewedCommit": "<HEAD sha of the reviewed range>",

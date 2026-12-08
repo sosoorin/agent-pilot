@@ -165,14 +165,74 @@ export function assertSafeRelativePath(p: string, workdir: string): void {
   }
 }
 
+/**
+ * Canonicalizes a path that may or may not exist on disk: existing paths are
+ * resolved through `fs.realpathSync` (so symlinks like /tmp -> /private/tmp
+ * collapse to one canonical form), missing paths fall back to `path.resolve`.
+ */
+export function canonicalizeExistingPath(inputPath: string): string {
+  if (typeof inputPath !== "string" || inputPath.includes("\0")) {
+    throw new Error("Path must be a string without NUL bytes.");
+  }
+  try {
+    return fs.realpathSync(inputPath);
+  } catch {
+    return path.resolve(inputPath);
+  }
+}
+
+/**
+ * Resolves the canonical main worktree root of the repository containing
+ * `cwd` (Kander convention: the first `worktree <path>` entry of
+ * `git worktree list --porcelain`). Returns `undefined` outside a Git
+ * repository.
+ *
+ * Fails closed on spoofed `.git` files/symlinks: when `rev-parse
+ * --show-toplevel` reports a toplevel that is not a registered worktree of
+ * the referenced Git metadata (a `.git` file like `gitdir: /victim/.git` or
+ * a `.git` symlink), this throws instead of binding to the victim repo.
+ */
+export function resolveMainWorktreeRoot(cwd: string): string | undefined {
+  const rootRes = runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!rootRes.ok || !rootRes.stdout.trim()) {
+    return undefined;
+  }
+  const canonicalToplevel = canonicalizeExistingPath(rootRes.stdout.trim());
+  const wtRes = runGit(cwd, ["worktree", "list", "--porcelain"]);
+  if (wtRes.ok) {
+    const worktrees = wtRes.stdout
+      .split("\n")
+      .filter((line) => line.startsWith("worktree "))
+      .map((line) => line.slice("worktree ".length).trim())
+      .filter((raw) => raw.length > 0)
+      .map((raw) => canonicalizeExistingPath(raw));
+    if (worktrees.length > 0) {
+      if (!worktrees.includes(canonicalToplevel)) {
+        // Never fall back to worktrees[0] or leak it: the toplevel reported by
+        // `rev-parse` is not a registered worktree of the referenced metadata,
+        // which is the signature of a spoofed `.git` file or symlink.
+        throw new Error(
+          `Refusing to resolve Git repository: "${canonicalToplevel}" is not a registered worktree of its referenced Git metadata.`,
+        );
+      }
+      return worktrees[0];
+    }
+  }
+  // Older git edge case: the worktree list itself failed or was empty.
+  return canonicalToplevel;
+}
+
 export function inspectRepo(cwd: string): RepoInspection {
   const rootRes = runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (!rootRes.ok || !rootRes.stdout.trim()) {
     return { isGitRepo: false, dirty: false };
   }
-  const repoRoot = rootRes.stdout.trim();
-  const headRes = runGit(repoRoot, ["rev-parse", "HEAD"]);
-  const branchRes = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  // `repoRoot` is the canonical main worktree root so tasks dispatched from a
+  // subdirectory or a linked worktree still share one project identity and one
+  // config overlay location. HEAD/branch/dirty keep inspecting `cwd` itself.
+  const repoRoot = resolveMainWorktreeRoot(cwd) ?? canonicalizeExistingPath(rootRes.stdout.trim());
+  const headRes = runGit(cwd, ["rev-parse", "HEAD"]);
+  const branchRes = runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
   const statusRes = runGit(cwd, ["status", "--porcelain"]);
 
   return {

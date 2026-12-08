@@ -94,6 +94,36 @@ body,
   color: var(--color-text-secondary, #5f6675);
 }
 
+.project-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.project-select {
+  max-width: 260px;
+  font-size: 12px;
+  padding: 3px 6px;
+}
+
+.project-root {
+  font-size: 11px;
+  color: var(--color-text-secondary, #5f6675);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge-project {
+  border: 1px solid var(--color-border-primary, #d8dce3);
+  color: var(--color-text-secondary, #5f6675);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .brand {
   display: flex;
   align-items: center;

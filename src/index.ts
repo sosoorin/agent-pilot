@@ -47,6 +47,14 @@ async function main(): Promise<void> {
   ensurePathEntries();
   const { dataDir, uiHtmlPath } = parseCliArgs(process.argv.slice(2));
   const store = new TaskStore(dataDir);
+  // Migrate the legacy flat tasks/ layout into projects/<projectId>/ before
+  // reconciling, so boot-time reconciliation sees the physical new layout.
+  const migration = store.migrateLegacyTasks();
+  if (migration.errors.length > 0) {
+    for (const error of migration.errors) {
+      console.error("agent-pilot legacy task migration:", error);
+    }
+  }
   store.reconcileOnBoot();
 
   const runner = new AgentRunner(store);

@@ -10,6 +10,7 @@ import {
   assertSafeRelativePath,
   assertSafeRemoteName,
   assertWorktreeOnTaskBranch,
+  canonicalizeExistingPath,
   cleanupWorktree,
   commitWorktreeChanges,
   computeDiff,
@@ -23,11 +24,25 @@ import {
   isAncestorCommit,
   mergeWorktreeBranch,
   pushBranch,
+  resolveMainWorktreeRoot,
 } from "../src/git.js";
+import { deriveProjectId } from "../src/project.js";
 import type { ChangedFileStat, TaskRecord } from "../src/types.js";
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+function makeRepo(root: string, name: string): string {
+  const repo = path.join(root, name);
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, "init", "-b", "main");
+  git(repo, "config", "user.name", "Test User");
+  git(repo, "config", "user.email", "test@example.com");
+  fs.writeFileSync(path.join(repo, "index.ts"), "export const a = 1;\n", "utf8");
+  git(repo, "add", ".");
+  git(repo, "commit", "-m", "init");
+  return repo;
 }
 
 test("git helpers create worktree, compute diff + forbidden/whitelist checks, and clean up safely", () => {
@@ -72,6 +87,9 @@ test("git helpers create worktree, compute diff + forbidden/whitelist checks, an
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       cwd: repo,
+      projectId: deriveProjectId(info.repoRoot!),
+      projectName: "repo",
+      projectRoot: info.repoRoot!,
       worktree: true,
       worktreePath: wt.worktreePath,
       branch: wt.branch,
@@ -228,6 +246,9 @@ test("computeDiff fails closed when the diff cannot be inspected", () => {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       cwd: repo,
+      projectId: deriveProjectId(repo),
+      projectName: "repo",
+      projectRoot: repo,
       worktree: false,
       repoRoot: repo,
       isGitRepo: true,
@@ -286,6 +307,9 @@ test("computeDiff disables renames and reads untracked files safely", () => {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       cwd: repo,
+      projectId: deriveProjectId(repo),
+      projectName: "repo",
+      projectRoot: repo,
       worktree: false,
       repoRoot: repo,
       isGitRepo: true,
@@ -372,6 +396,9 @@ function makeLifecycleTask(overrides: Partial<TaskRecord>): TaskRecord {
     createdAt: now,
     updatedAt: now,
     cwd: "/tmp/repo",
+    projectId: "repo-000000000000",
+    projectName: "repo",
+    projectRoot: "/tmp/repo",
     worktree: true,
     worktreePath: "/tmp/worktree",
     branch: "agent-pilot/20261207-wt-lifecycle-0001",
@@ -708,6 +735,9 @@ test("computeDiff falls back cleanly to repoRoot history after worktree cleanup 
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       cwd: repo,
+      projectId: deriveProjectId(repo),
+      projectName: "repo",
+      projectRoot: repo,
       worktree: true,
       worktreePath: wt.worktreePath,
       branch: wt.branch,
@@ -772,6 +802,105 @@ test("computeDiff falls back cleanly to repoRoot history after worktree cleanup 
     });
     assert.equal(abandonedDiff.isGitRepo, true);
     assert.deepEqual(abandonedDiff.files, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("resolveMainWorktreeRoot and inspectRepo resolve the canonical main worktree root", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-git-mainroot-"));
+  try {
+    const repo = makeRepo(root, "repo");
+    const canonicalRepo = canonicalizeExistingPath(repo);
+    const info = inspectRepo(repo);
+    assert.equal(info.isGitRepo, true);
+    assert.equal(resolveMainWorktreeRoot(repo), canonicalRepo);
+    assert.equal(info.repoRoot, canonicalRepo);
+
+    // A subdirectory resolves to the same main worktree root.
+    const sub = path.join(repo, "src");
+    fs.mkdirSync(sub, { recursive: true });
+    assert.equal(resolveMainWorktreeRoot(sub), canonicalRepo);
+    assert.equal(inspectRepo(sub).repoRoot, canonicalRepo);
+
+    // A linked worktree root resolves to the MAIN worktree while HEAD and
+    // branch keep inspecting the linked worktree itself.
+    const baseCommit = git(repo, "rev-parse", "HEAD");
+    const wt = createWorktree(
+      canonicalRepo,
+      baseCommit,
+      "20261208-mainroot-01",
+      path.join(root, "_worktrees"),
+    );
+    assert.equal(resolveMainWorktreeRoot(wt.worktreePath), canonicalRepo);
+    const wtInfo = inspectRepo(wt.worktreePath);
+    assert.equal(wtInfo.repoRoot, canonicalRepo);
+    assert.equal(wtInfo.branch, "agent-pilot/20261208-mainroot-01");
+    assert.equal(wtInfo.headCommit, baseCommit);
+
+    // A non-git directory has no main worktree root.
+    const plain = path.join(root, "plain");
+    fs.mkdirSync(plain, { recursive: true });
+    assert.equal(resolveMainWorktreeRoot(plain), undefined);
+    assert.equal(inspectRepo(plain).isGitRepo, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("resolveMainWorktreeRoot fails closed on spoofed .git files and symlinks", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-git-spoof-"));
+  try {
+    const victim = makeRepo(root, "victim");
+    const victimHead = git(victim, "rev-parse", "HEAD");
+    const linked = createWorktree(
+      victim,
+      victimHead,
+      "20261208-spoof-01",
+      path.join(root, "_worktrees"),
+    );
+    const linkedAdminDir = path.join(victim, ".git", "worktrees", "20261208-spoof-01");
+    const canonicalVictim = canonicalizeExistingPath(victim);
+
+    const expectSpoofRefused = (name: string, setup: (dir: string) => void): void => {
+      const dir = path.join(root, name);
+      fs.mkdirSync(dir, { recursive: true });
+      setup(dir);
+      // A spoofed .git file/symlink binding another repo's metadata must be
+      // refused outright instead of adopting the victim's identity.
+      assert.throws(
+        () => resolveMainWorktreeRoot(dir),
+        /not a registered worktree/,
+        `${name} must fail closed`,
+      );
+      assert.throws(() => inspectRepo(dir), /not a registered worktree/, name);
+    };
+
+    expectSpoofRefused("spoof-file-main", (dir) => {
+      fs.writeFileSync(
+        path.join(dir, ".git"),
+        `gitdir: ${path.join(victim, ".git")}\n`,
+        "utf8",
+      );
+    });
+    expectSpoofRefused("spoof-file-worktree", (dir) => {
+      fs.writeFileSync(
+        path.join(dir, ".git"),
+        `gitdir: ${linkedAdminDir}\n`,
+        "utf8",
+      );
+    });
+    expectSpoofRefused("spoof-symlink", (dir) => {
+      fs.symlinkSync(path.join(victim, ".git"), path.join(dir, ".git"));
+    });
+
+    // Genuine layouts keep resolving to the canonical main worktree root.
+    assert.equal(resolveMainWorktreeRoot(victim), canonicalVictim);
+    const sub = path.join(victim, "nested", "deep");
+    fs.mkdirSync(sub, { recursive: true });
+    assert.equal(resolveMainWorktreeRoot(sub), canonicalVictim);
+    assert.equal(resolveMainWorktreeRoot(linked.worktreePath), canonicalVictim);
+    assert.equal(inspectRepo(linked.worktreePath).repoRoot, canonicalVictim);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -107,7 +107,7 @@ Goal: <goal>
 
 Trigger: <policy required | PMQA securitySurface: <reason> | diff whitelist: <reasons>>
 
-Review range: <baseCommit>..HEAD  (diff and patch attached / available via pilot_diff)
+Review range: <baseCommit>..HEAD  (diff and patch attached / available via `pilot_diff(taskId, cwd, includePatch: true)`)
 Stage 1 PMQA verdict: <verdict> (securitySurface: <true|false>, reason: <reason>)
 
 Rules:
@@ -131,8 +131,11 @@ Output:
 
 ## Recording the round
 
+**Project scoping**: `pilot_record_security` requires `cwd`; the task must belong to the project resolved from `cwd` (the canonical main worktree root of the repository), otherwise the call is rejected.
+
+
 **Pre-review commit gate**: before recording a `PASS` / `FAIL`, the controller must
-commit the worktree cleanly with `pilot_commit(taskId, message)` (Conventional Commit
+commit the worktree cleanly with `pilot_commit(taskId, cwd, message)` (Conventional Commit
 message) so `reviewedCommit` matches the audited snapshot; `pilot_record_security` rejects
 a `PASS` / `FAIL` while the worktree is dirty. After rework, commit the new snapshot again
 before the incremental re-review.
@@ -142,6 +145,7 @@ Record the verdict exactly once per round with `pilot_record_security`:
 ```json
 {
   "taskId": "<taskId>",
+  "cwd": "<project directory (required) - resolves the owning project>",
   "verdict": "FAIL",
   "summary": "Traced request body -> parseBody -> SQL sink in src/db/query.ts:88; string concat allows injection.",
   "reviewedCommit": "<HEAD sha of the reviewed range>",

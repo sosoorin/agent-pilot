@@ -4,8 +4,12 @@ import {
   ACTIVE_POLL_INTERVAL_MS,
   IDLE_POLL_INTERVAL_MS,
   getPollIntervalMs,
+  projectOptionLabel,
+  resolveSelectedProjectId,
   resolveSelectedTaskId,
+  sanitizePromptPath,
   shouldRefreshTaskDetail,
+  type PollProjectSummary,
   type PollTaskSummary,
 } from "../ui/src/polling.js";
 
@@ -211,4 +215,78 @@ test("shouldRefreshTaskDetail skips idle unchanged tasks in background polls and
       true,
     );
   }
+});
+
+function makeProject(overrides: Partial<PollProjectSummary> = {}): PollProjectSummary {
+  return {
+    projectId: "proj-a-000000000001",
+    projectName: "proj-a",
+    projectRoot: "/tmp/proj-a",
+    taskCount: 2,
+    runningCount: 0,
+    blockedCount: 0,
+    ...overrides,
+  };
+}
+
+test("resolveSelectedProjectId keeps the current project sticky and falls back cleanly", () => {
+  const projects = [makeProject(), makeProject({ projectId: "proj-b-000000000002", projectName: "proj-b" })];
+  // The cross-project "all" view always sticks.
+  assert.equal(resolveSelectedProjectId("all", projects, "proj-b-000000000002"), "all");
+  // An existing project selection is preserved across refreshes.
+  assert.equal(
+    resolveSelectedProjectId("proj-a-000000000001", projects, "proj-b-000000000002"),
+    "proj-a-000000000001",
+  );
+  // A project that vanished falls back to the server-reported active project.
+  assert.equal(resolveSelectedProjectId("gone", projects, "proj-b-000000000002"), "proj-b-000000000002");
+  // No prior selection takes the fallback.
+  assert.equal(resolveSelectedProjectId(undefined, projects, "proj-b-000000000002"), "proj-b-000000000002");
+});
+
+test("projectOptionLabel renders counts and running/blocked indicators", () => {
+  assert.equal(projectOptionLabel(makeProject()), "proj-a (2)");
+  assert.equal(
+    projectOptionLabel(makeProject({ runningCount: 1, blockedCount: 2 })),
+    "proj-a (2) · 1 running, 2 blocked",
+  );
+  assert.equal(projectOptionLabel(makeProject({ taskCount: 0 })), "proj-a (0)");
+});
+
+test("taskSummarySignature changes when the owning projectId changes", () => {
+  const base = makeTask({ taskId: "task-1" });
+  const moved = makeTask({ taskId: "task-1", projectId: "other-project" });
+  assert.notEqual(
+    shouldRefreshTaskDetail({
+      forceDetail: false,
+      inTasksView: true,
+      selectedId: "task-1",
+      prevTask: base,
+      nextTask: moved,
+      loadedDetailTaskId: "task-1",
+    }),
+    false,
+  );
+});
+
+test("sanitizePromptPath strips control and bidi characters and JSON-quotes the path", () => {
+  // Ordinary paths survive verbatim as a double-quoted JSON literal.
+  assert.equal(sanitizePromptPath("/tmp/repo"), '"/tmp/repo"');
+  // ASCII control characters and newlines are stripped, never embedded raw.
+  assert.equal(sanitizePromptPath("/tmp/re\u0007po\nx"), '"/tmp/repox"');
+  assert.equal(sanitizePromptPath("/tmp/re\u001b[31mpo"), '"/tmp/re[31mpo"');
+  // Unicode bidi overrides are stripped so the hint cannot be visually spoofed.
+  assert.equal(
+    sanitizePromptPath("/tmp/‪evil‬dir⁧x⁩"),
+    '"/tmp/evildirx"',
+  );
+  assert.equal(sanitizePromptPath("/tmp/‎x‏y؜z"), '"/tmp/xyz"');
+  // Quotes and backslashes stay inside one JSON literal.
+  assert.equal(sanitizePromptPath('/tmp/we"ird\\dir'), '"/tmp/we\\"ird\\\\dir"');
+  // Backticks are escaped as the JSON unicode escape for U+0060 so the hint
+  // can never terminate a markdown inline-code span.
+  assert.equal(sanitizePromptPath("/tmp/`id`/repo"), '"/tmp/\\u0060id\\u0060/repo"');
+  // Every output round-trips through JSON.parse to a bidi-free string.
+  const roundTripped = JSON.parse(sanitizePromptPath("/tmp/pa‪th")) as string;
+  assert.equal(roundTripped, "/tmp/path");
 });

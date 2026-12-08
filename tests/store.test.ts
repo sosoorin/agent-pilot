@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
+import { deriveProjectId, resolveProject } from "../src/project.js";
 import { TaskStore } from "../src/store.js";
 import type { TaskRecord } from "../src/types.js";
 
@@ -10,6 +12,7 @@ function makeSampleTask(
   taskId: string,
   sessionDir: string,
   status: TaskRecord["status"],
+  overrides: Partial<TaskRecord> = {},
 ): TaskRecord {
   const now = new Date().toISOString();
   return {
@@ -19,6 +22,9 @@ function makeSampleTask(
     createdAt: now,
     updatedAt: now,
     cwd: "/tmp/repo",
+    projectId: "",
+    projectName: "",
+    projectRoot: "",
     worktree: false,
     isGitRepo: true,
     engine: "claude",
@@ -48,6 +54,7 @@ function makeSampleTask(
       },
     ],
     reviews: [],
+    ...overrides,
   };
 }
 
@@ -86,7 +93,76 @@ test("TaskStore persists tasks, events, and reconciles stale running tasks on bo
   }
 });
 
-test("TaskStore defaults legacy persisted tasks without an engine to pi", () => {
+test("TaskStore creates tasks under projects/<projectId>/ and persists project.json", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-project-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-proj-src-"));
+  try {
+    fs.writeFileSync(path.join(projectRoot, "f.txt"), "x", "utf8");
+    const identity = resolveProject(projectRoot);
+
+    const store = new TaskStore(tmpDir);
+    const taskId = "20261208-project-aa11";
+    const task = makeSampleTask(taskId, "", "completed", {
+      cwd: projectRoot,
+      projectId: identity.projectId,
+      projectName: identity.projectName,
+      projectRoot: identity.projectRoot,
+      sessionDir: store.sessionsDir(taskId, identity.projectId),
+    });
+    store.createTask(task, "# Brief\nGoal");
+
+    // Physical isolation: the task lives under projects/<projectId>/tasks/.
+    const projectDir = store.projectDir(identity.projectId);
+    assert.equal(path.dirname(projectDir), store.projectsRoot);
+    const taskDir = store.taskDir(taskId, identity.projectId);
+    assert.equal(
+      taskDir,
+      path.join(store.projectsRoot, identity.projectId, "tasks", taskId),
+    );
+    assert.equal(fs.existsSync(path.join(taskDir, "task.json")), true);
+    assert.equal(fs.existsSync(path.join(taskDir, "brief.md")), true);
+    assert.equal(fs.existsSync(path.join(taskDir, "sessions")), true);
+    assert.equal(
+      fs.existsSync(path.join(store.projectsRoot, identity.projectId, "project.json")),
+      true,
+    );
+    const meta = JSON.parse(
+      fs.readFileSync(store.projectMetaPath(identity.projectId), "utf8"),
+    ) as { projectId: string; projectName: string; projectRoot: string };
+    assert.equal(meta.projectId, identity.projectId);
+    assert.equal(meta.projectRoot, identity.projectRoot);
+    assert.equal(fs.existsSync(store.projectWorktreesRoot(identity.projectId)), true);
+
+    // Strict project-scoped lookup only sees its own project and never
+    // resolves invalid project ids.
+    assert.equal(store.getTaskInProject(identity.projectId, taskId)?.taskId, taskId);
+    assert.equal(store.getTaskInProject("other-project-000000000001", taskId), null);
+    assert.equal(store.getTaskInProject("../escape", taskId), null);
+
+    // Project-scoped listing and store-wide aggregation agree here.
+    assert.deepEqual(
+      store.listTasks(identity.projectId).map((t) => t.taskId),
+      [taskId],
+    );
+    assert.equal(store.listTasks().length, 1);
+
+    // Reads and updates operate on the physical project directory.
+    assert.equal(store.readBrief(taskId, identity.projectId), "# Brief\nGoal");
+    const updated = store.updateTask(taskId, (t) => {
+      t.title = "Renamed";
+    }, identity.projectId);
+    assert.equal(updated.title, "Renamed");
+    assert.equal(
+      (JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf8")) as TaskRecord).title,
+      "Renamed",
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("TaskStore.getTask fills derived project identity in-memory without touching disk", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-legacy-"));
   try {
     const store = new TaskStore(tmpDir);
@@ -98,6 +174,9 @@ test("TaskStore defaults legacy persisted tasks without an engine to pi", () => 
     fs.mkdirSync(store.taskDir(task.taskId), { recursive: true });
     const legacy = { ...task } as Record<string, unknown>;
     delete legacy.engine;
+    delete legacy.projectId;
+    delete legacy.projectName;
+    delete legacy.projectRoot;
     fs.writeFileSync(
       path.join(store.taskDir(task.taskId), "task.json"),
       JSON.stringify(legacy, null, 2),
@@ -107,12 +186,18 @@ test("TaskStore defaults legacy persisted tasks without an engine to pi", () => 
     const loaded = store.getTask(task.taskId);
     assert.ok(loaded);
     assert.equal(loaded.engine, "pi");
+    // Project identity is normalized in-memory from the stored cwd.
+    assert.equal(loaded.projectId, deriveProjectId(path.resolve("/tmp/repo")));
+    assert.equal(loaded.projectName, "repo");
+    assert.equal(loaded.projectRoot, path.resolve("/tmp/repo"));
 
     // getTask only normalizes in-memory; the raw legacy file stays untouched.
-    assert.equal("engine" in JSON.parse(fs.readFileSync(
+    const raw = JSON.parse(fs.readFileSync(
       path.join(store.taskDir(task.taskId), "task.json"),
       "utf8",
-    )), false);
+    )) as Record<string, unknown>;
+    assert.equal("engine" in raw, false);
+    assert.equal("projectId" in raw, false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -230,5 +315,389 @@ test("TaskStore normalizes legacy maxReviewRounds to per-role limits in-memory",
     assert.equal(loadedDistinct?.maxSecurityRounds, 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("migrateLegacyTasks moves legacy tasks into projects, rewrites session paths, and is idempotent", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-migrate-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-migrate-repo-"));
+  try {
+    gitInit(projectRoot);
+    const identity = resolveProject(projectRoot);
+    const store = new TaskStore(tmpDir);
+
+    // Seed two legacy tasks: one complete, one with a symlinked task.json.
+    const keepId = "20261208-migrate-keep-01";
+    const legacyDir = path.join(store.legacyTasksRoot, keepId);
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, "sessions"), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "events.jsonl"), "", "utf8");
+    const legacyTask = makeSampleTask(keepId, "", "completed", {
+      cwd: projectRoot,
+      repoRoot: projectRoot,
+      isGitRepo: true,
+      sessionDir: path.join(legacyDir, "sessions"),
+      sessionFile: path.join(legacyDir, "sessions", "run.jsonl"),
+    });
+    legacyTask.runs[0].sessionFile = path.join(legacyDir, "sessions", "run0.jsonl");
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify(legacyTask, null, 2),
+      "utf8",
+    );
+
+    const linkId = "20261208-migrate-link-02";
+    fs.mkdirSync(path.join(store.legacyTasksRoot, linkId), { recursive: true });
+    fs.symlinkSync(
+      path.join(legacyDir, "task.json"),
+      path.join(store.legacyTasksRoot, linkId, "task.json"),
+    );
+
+    const result = store.migrateLegacyTasks();
+    assert.deepEqual(
+      { migrated: result.migrated, skipped: result.skipped, errors: result.errors },
+      { migrated: 1, skipped: 0, errors: [] },
+    );
+
+    // The task moved into the project directory with its payload.
+    const targetDir = store.taskDir(keepId, identity.projectId);
+    assert.equal(fs.existsSync(targetDir), true);
+    assert.equal(fs.existsSync(legacyDir), false);
+    assert.equal(fs.existsSync(path.join(targetDir, "events.jsonl")), true);
+    assert.equal(fs.existsSync(path.join(targetDir, "sessions", "run.jsonl")), false);
+
+    // task.json was rewritten with the project identity and in-task session paths.
+    const migrated = JSON.parse(
+      fs.readFileSync(path.join(targetDir, "task.json"), "utf8"),
+    ) as TaskRecord;
+    assert.equal(migrated.projectId, identity.projectId);
+    assert.equal(migrated.projectName, identity.projectName);
+    assert.equal(migrated.projectRoot, identity.projectRoot);
+    assert.equal(migrated.sessionDir, path.join(targetDir, "sessions"));
+    assert.equal(migrated.sessionFile, path.join(targetDir, "sessions", "run.jsonl"));
+    assert.equal(migrated.runs[0].sessionFile, path.join(targetDir, "sessions", "run0.jsonl"));
+
+    // The symlinked task.json entry was skipped, never followed.
+    assert.equal(fs.existsSync(path.join(store.legacyTasksRoot, linkId)), true);
+
+    // Empty legacy dir (minus the skipped entry) is preserved because a task remains.
+    assert.equal(fs.existsSync(store.legacyTasksRoot), true);
+
+    // Second run is idempotent: nothing left to migrate.
+    const second = store.migrateLegacyTasks();
+    assert.deepEqual(
+      { migrated: second.migrated, skipped: second.skipped, errors: second.errors },
+      { migrated: 0, skipped: 0, errors: [] },
+    );
+
+    // After migration, lookups and listings resolve through the project layout.
+    assert.equal(store.getTask(keepId)?.taskId, keepId);
+    assert.equal(store.getTaskInProject(identity.projectId, keepId)?.taskId, keepId);
+    assert.equal(store.listTasks(identity.projectId).length, 1);
+    assert.equal(store.listProjects().length, 1);
+    const summary = store.listProjects()[0];
+    assert.equal(summary.projectId, identity.projectId);
+    assert.equal(summary.taskCount, 1);
+    assert.equal(summary.isGitRepo, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("migrateLegacyTasks preserves existing git worktrees and never overwrites migrated targets", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-migrate-wt-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-migrate-wt-repo-"));
+  try {
+    gitInit(projectRoot);
+    const identity = resolveProject(projectRoot);
+    const store = new TaskStore(tmpDir);
+    const taskId = "20261208-migrate-wt-03";
+
+    // A legacy task that references a worktree OUTSIDE the store (git backlink
+    // stays intact because worktrees are never moved).
+    const legacyDir = path.join(store.legacyTasksRoot, taskId);
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const worktreePath = path.join(tmpDir, "worktrees", taskId);
+    fs.mkdirSync(worktreePath, { recursive: true });
+    fs.writeFileSync(path.join(worktreePath, "keep.txt"), "x", "utf8");
+    const legacyTask = makeSampleTask(taskId, "", "completed", {
+      cwd: projectRoot,
+      repoRoot: projectRoot,
+      isGitRepo: true,
+      worktree: true,
+      worktreePath,
+      sessionDir: path.join(legacyDir, "sessions"),
+    });
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify(legacyTask, null, 2),
+      "utf8",
+    );
+
+    const result = store.migrateLegacyTasks();
+    assert.equal(result.migrated, 1);
+    const targetDir = store.taskDir(taskId, identity.projectId);
+    assert.equal(fs.existsSync(worktreePath), true, "worktree must stay in place");
+    assert.equal(
+      (JSON.parse(fs.readFileSync(path.join(targetDir, "task.json"), "utf8")) as TaskRecord)
+        .worktreePath,
+      worktreePath,
+    );
+
+    // Re-creating the same legacy entry never overwrites the migrated target.
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify({ ...legacyTask, title: "SHOULD NOT OVERWRITE" }, null, 2),
+      "utf8",
+    );
+    const second = store.migrateLegacyTasks();
+    assert.equal(second.migrated, 0);
+    assert.equal(second.skipped, 1);
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(targetDir, "task.json"), "utf8"),
+    ) as TaskRecord;
+    assert.equal(persisted.title, "Sample Task");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("migrateLegacyTasks tolerates malformed entries and prunes an empty legacy directory", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-migrate-bad-"));
+  try {
+    const store = new TaskStore(tmpDir);
+    // Malformed task.json and a file entry are skipped with recorded errors.
+    const badId = "20261208-migrate-bad-04";
+    fs.mkdirSync(path.join(store.legacyTasksRoot, badId), { recursive: true });
+    fs.writeFileSync(path.join(store.legacyTasksRoot, badId, "task.json"), "{not json", "utf8");
+    fs.writeFileSync(path.join(store.legacyTasksRoot, "stray-file.txt"), "x", "utf8");
+
+    const result = store.migrateLegacyTasks();
+    assert.deepEqual(
+      { migrated: result.migrated, skipped: result.skipped, errors: result.errors.length },
+      { migrated: 0, skipped: 0, errors: 1 },
+    );
+
+    // A fully successful migration removes the emptied legacy directory.
+    fs.rmSync(store.legacyTasksRoot, { recursive: true, force: true });
+    const clean = store.migrateLegacyTasks();
+    assert.deepEqual(
+      { migrated: clean.migrated, skipped: clean.skipped, errors: clean.errors },
+      { migrated: 0, skipped: 0, errors: [] },
+    );
+    assert.equal(fs.existsSync(store.legacyTasksRoot), false);
+
+    // A symlinked legacy root is refused outright.
+    const symlinkRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-migrate-sym-"));
+    fs.symlinkSync(symlinkRoot, store.legacyTasksRoot);
+    const refused = store.migrateLegacyTasks();
+    assert.deepEqual(
+      { migrated: refused.migrated, skipped: refused.skipped, errors: refused.errors },
+      { migrated: 0, skipped: 0, errors: [] },
+    );
+    fs.unlinkSync(store.legacyTasksRoot);
+    fs.rmSync(symlinkRoot, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("listProjects aggregates counts and lastUpdatedAt per project", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-projects-"));
+  const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-list-a-"));
+  const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-list-b-"));
+  try {
+    const store = new TaskStore(tmpDir);
+    const idA = resolveProject(rootA);
+    const idB = resolveProject(rootB);
+
+    const mk = (taskId: string, identity: typeof idA, status: TaskRecord["status"], at: string) =>
+      store.createTask(
+        makeSampleTask(taskId, "", status, {
+          cwd: identity.projectRoot,
+          projectId: identity.projectId,
+          projectName: identity.projectName,
+          projectRoot: identity.projectRoot,
+          createdAt: at,
+          updatedAt: at,
+          sessionDir: store.sessionsDir(taskId, identity.projectId),
+        }),
+        "# brief\n",
+      );
+
+    mk("20261208-list-a1-01", idA, "running", "2026-12-08T01:00:00.000Z");
+    mk("20261208-list-a2-02", idA, "blocked", "2026-12-08T02:00:00.000Z");
+    mk("20261208-list-b1-03", idB, "completed", "2026-12-08T03:00:00.000Z");
+
+    const projects = store.listProjects();
+    assert.equal(projects.length, 2);
+    // Sorted by lastUpdatedAt descending.
+    assert.deepEqual(
+      projects.map((p) => p.projectId),
+      [idB.projectId, idA.projectId],
+    );
+    const summaryA = projects.find((p) => p.projectId === idA.projectId)!;
+    assert.equal(summaryA.taskCount, 2);
+    assert.equal(summaryA.runningCount, 1);
+    assert.equal(summaryA.blockedCount, 1);
+    assert.equal(summaryA.lastUpdatedAt, "2026-12-08T02:00:00.000Z");
+    const summaryB = projects.find((p) => p.projectId === idB.projectId)!;
+    assert.equal(summaryB.taskCount, 1);
+    assert.equal(summaryB.runningCount, 0);
+    assert.equal(summaryB.blockedCount, 0);
+
+    // Empty projects (never touched by a task) still appear, but always sort
+    // AFTER projects with a lastUpdatedAt, deterministically by name then id.
+    const rootC = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-list-c-"));
+    try {
+      const idC = resolveProject(rootC);
+      store.ensureProject(idC);
+      const withEmpty = store.listProjects();
+      assert.equal(withEmpty.length, 3);
+      assert.deepEqual(
+        withEmpty.map((p) => p.projectId),
+        [idB.projectId, idA.projectId, idC.projectId],
+      );
+      assert.equal(withEmpty[2].lastUpdatedAt, undefined);
+      assert.equal(withEmpty[2].taskCount, 0);
+    } finally {
+      fs.rmSync(rootC, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(rootA, { recursive: true, force: true });
+    fs.rmSync(rootB, { recursive: true, force: true });
+  }
+});
+
+function gitInit(repo: string): void {
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: repo });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "f.txt"), "x", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repo });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repo });
+}
+
+test("migrateLegacyTasks never overwrites a dangling symlink at the migration target", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-migrate-dangling-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-migrate-dangling-repo-"));
+  try {
+    gitInit(projectRoot);
+    const identity = resolveProject(projectRoot);
+    const store = new TaskStore(tmpDir);
+    const taskId = "20261208-migrate-dangle-05";
+
+    // Seed a migratable legacy task.
+    const legacyDir = path.join(store.legacyTasksRoot, taskId);
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacyTask = makeSampleTask(taskId, "", "completed", {
+      cwd: projectRoot,
+      repoRoot: projectRoot,
+      isGitRepo: true,
+      sessionDir: path.join(legacyDir, "sessions"),
+    });
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify(legacyTask, null, 2),
+      "utf8",
+    );
+
+    // Plant a dangling symlink exactly at the migration target.
+    const targetDir = store.taskDir(taskId, identity.projectId);
+    fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+    fs.symlinkSync(path.join(tmpDir, "vanished-target"), targetDir);
+
+    const result = store.migrateLegacyTasks();
+    assert.deepEqual(
+      { migrated: result.migrated, skipped: result.skipped, errors: result.errors },
+      { migrated: 0, skipped: 1, errors: [] },
+    );
+    // The dangling symlink was detected via lstat (no follow) and left intact;
+    // the legacy source was never moved "through" it.
+    assert.equal(fs.lstatSync(targetDir).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(legacyDir, "task.json")), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("getProject and getTaskInProject fail closed on tampered project metadata", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-tamper-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-tamper-repo-"));
+  try {
+    gitInit(projectRoot);
+    const identity = resolveProject(projectRoot);
+    const store = new TaskStore(tmpDir);
+    store.ensureProject(identity);
+
+    // A project.json missing projectName/projectRoot is rejected wholesale.
+    fs.writeFileSync(
+      store.projectMetaPath(identity.projectId),
+      JSON.stringify({ projectId: identity.projectId }),
+      "utf8",
+    );
+    assert.equal(store.getProject(identity.projectId), null);
+    // listProjects still surfaces the directory, falling back to the raw id.
+    const projects = store.listProjects();
+    const fallback = projects.find((p) => p.projectId === identity.projectId);
+    assert.ok(fallback);
+    assert.equal(fallback?.projectName, identity.projectId);
+
+    // A task.json whose persisted projectId disagrees with its containing
+    // project directory fails closed instead of trusting the tampered value.
+    const taskId = "20261208-tamper-06";
+    const tamperedDir = store.taskDir(taskId, identity.projectId);
+    fs.mkdirSync(tamperedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(tamperedDir, "task.json"),
+      JSON.stringify(
+        makeSampleTask(taskId, "", "completed", {
+          cwd: projectRoot,
+          repoRoot: projectRoot,
+          isGitRepo: true,
+          projectId: "other-project-000000000001",
+          projectName: "other",
+          projectRoot: projectRoot,
+          sessionDir: path.join(tamperedDir, "sessions"),
+        }),
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    assert.equal(store.getTaskInProject(identity.projectId, taskId), null);
+    // The global scan must not adopt the tampered record either.
+    assert.equal(store.getTask(taskId), null);
+    assert.equal(store.listTasks(identity.projectId).length, 0);
+
+    // Restoring a matching projectId makes the record readable again.
+    fs.writeFileSync(
+      path.join(tamperedDir, "task.json"),
+      JSON.stringify(
+        makeSampleTask(taskId, "", "completed", {
+          cwd: projectRoot,
+          repoRoot: projectRoot,
+          isGitRepo: true,
+          projectId: identity.projectId,
+          projectName: identity.projectName,
+          projectRoot: identity.projectRoot,
+          sessionDir: path.join(tamperedDir, "sessions"),
+        }),
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    assert.equal(store.getTaskInProject(identity.projectId, taskId)?.taskId, taskId);
+    assert.equal(store.getTask(taskId)?.taskId, taskId);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
   }
 });

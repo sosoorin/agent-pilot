@@ -13,6 +13,7 @@ import {
   requiredForCompletion,
   validateReviewRecord,
 } from "../src/review-gate.js";
+import { resolveProject } from "../src/project.js";
 import { AgentRunner, renderBriefMarkdown } from "../src/runner.js";
 import { TaskStore } from "../src/store.js";
 import type {
@@ -32,6 +33,9 @@ function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
     createdAt: now,
     updatedAt: now,
     cwd: "/tmp",
+    projectId: "repo-000000000000",
+    projectName: "repo",
+    projectRoot: "/tmp/repo",
     worktree: false,
     isGitRepo: false,
     engine: "pi",
@@ -2076,6 +2080,124 @@ test("commitTask, recordReview, and mergeTask fail closed when the worktree leav
     assert.equal(merged.mode, "merge");
     assert.ok(store.getTask(taskId)!.mergedAt);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dispatch places tasks and worktrees under projects/<projectId> and overlap checks stay project-scoped", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-dispatch-project-"));
+  // Fake engine binary that stays alive until stopped: keeps the tasks
+  // `running` long enough to exercise overlap detection without launching
+  // any real model.
+  const fakeBin = path.join(root, "bin", "claude");
+  fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
+  fs.writeFileSync(
+    fakeBin,
+    "#!/usr/bin/env node\nsetTimeout(() => process.exit(0), 30000);\n",
+    "utf8",
+  );
+  fs.chmodSync(fakeBin, 0o755);
+
+  const makeRepo = (name: string): string => {
+    const repo = path.join(root, name);
+    fs.mkdirSync(repo, { recursive: true });
+    git(repo, "init", "-b", "main");
+    git(repo, "config", "user.name", "Test User");
+    git(repo, "config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(repo, "index.ts"), "export const a = 1;\n", "utf8");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "init");
+    return repo;
+  };
+
+  const store = new TaskStore(path.join(root, "data"));
+  const runner = new AgentRunner(store);
+  const prevClaudeBin = process.env.CLAUDE_BIN;
+  process.env.CLAUDE_BIN = fakeBin;
+
+  const dispatched: string[] = [];
+  try {
+    const repoA = makeRepo("repo-a");
+    const repoB = makeRepo("repo-b");
+    const identityA = resolveProject(repoA);
+    const identityB = resolveProject(repoB);
+    assert.notEqual(identityA.projectId, identityB.projectId);
+
+    const t1 = await runner.dispatch({
+      title: "project a task one",
+      cwd: repoA,
+      engine: "claude",
+      model: "fake-model",
+      toolProfile: "code",
+      wait: false,
+      brief: { goal: "g", allowedFiles: ["src/**"] },
+    });
+    dispatched.push(t1.taskId);
+
+    // Physical placement lives under projects/<projectId>/, never the legacy
+    // flat layout.
+    assert.equal(t1.projectId, identityA.projectId);
+    assert.equal(t1.projectRoot, identityA.projectRoot);
+    assert.equal(
+      t1.worktreePath,
+      path.join(store.projectWorktreesRoot(identityA.projectId), t1.taskId),
+    );
+    assert.equal(fs.existsSync(t1.worktreePath!), true);
+    assert.equal(
+      fs.existsSync(path.join(store.taskDir(t1.taskId, identityA.projectId), "task.json")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(store.tasksRoot, t1.taskId)),
+      false,
+      "task data must not use the legacy flat layout",
+    );
+    assert.equal(fs.existsSync(path.join(store.worktreesRoot, t1.taskId)), false);
+    assert.equal(fs.existsSync(store.projectMetaPath(identityA.projectId)), true);
+
+    // Overlapping allowed files INSIDE the same project warn while t1 runs.
+    const t2 = await runner.dispatch({
+      title: "project a task two",
+      cwd: repoA,
+      engine: "claude",
+      model: "fake-model",
+      toolProfile: "code",
+      wait: false,
+      brief: { goal: "g", allowedFiles: ["src/overlapping.ts"] },
+    });
+    dispatched.push(t2.taskId);
+    assert.equal(t2.projectId, identityA.projectId);
+    assert.ok(
+      t2.overlapWarnings.some((warning) => warning.includes(t1.taskId)),
+      `expected an overlap warning against ${t1.taskId}, got: ${t2.overlapWarnings.join("; ")}`,
+    );
+
+    // The identical overlap in ANOTHER project must not warn: overlap checks
+    // are scoped to the owning project only.
+    const t3 = await runner.dispatch({
+      title: "project b task",
+      cwd: repoB,
+      engine: "claude",
+      model: "fake-model",
+      toolProfile: "code",
+      wait: false,
+      brief: { goal: "g", allowedFiles: ["src/**"] },
+    });
+    dispatched.push(t3.taskId);
+    assert.equal(t3.projectId, identityB.projectId);
+    assert.deepEqual(t3.overlapWarnings, []);
+    assert.equal(
+      t3.worktreePath,
+      path.join(store.projectWorktreesRoot(identityB.projectId), t3.taskId),
+    );
+
+    // Settle the fake workers so no child process outlives the temp directory.
+    for (const taskId of dispatched) {
+      await runner.stopTask(taskId);
+    }
+  } finally {
+    if (prevClaudeBin === undefined) delete process.env.CLAUDE_BIN;
+    else process.env.CLAUDE_BIN = prevClaudeBin;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

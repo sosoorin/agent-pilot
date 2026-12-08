@@ -5,6 +5,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
+import { canonicalizeExistingPath } from "../src/git.js";
+import { resolveProject } from "../src/project.js";
 
 test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot console resource", async () => {
   const projectRoot = path.resolve(import.meta.dirname, "..");
@@ -15,9 +17,14 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
   assert.equal(fs.existsSync(uiHtml), true, "dist/console.html must be built before smoke test");
 
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-mcp-smoke-"));
+  // A second plain directory forms a second project for cross-project checks.
+  const otherProjectDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-mcp-other-"));
+  const expectedIdentity = resolveProject(projectRoot);
+  const otherIdentity = resolveProject(otherProjectDir);
 
-  // Seed a deterministic task record so the review-gate tools can be exercised
-  // over the MCP stdio wire without dispatching any model-backed worker.
+  // Seed deterministic task records in the LEGACY flat layout so the boot
+  // migration has to move them into projects/<projectId>/tasks/ before the
+  // review-gate tools can be exercised over the MCP stdio wire.
   const seededTaskId = "20260101-mcp-gate-0001";
   const seededTask = {
     taskId: seededTaskId,
@@ -67,7 +74,16 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       detectedAt: "2026-01-01T00:00:00.000Z",
     },
   };
-  for (const task of [seededTask, unreviewedTask, blockedTask]) {
+  // Lives in a different project and must never leak into `cwd`-scoped views.
+  const crossTaskId = "20260101-mcp-gate-0004";
+  const crossTask = {
+    ...seededTask,
+    taskId: crossTaskId,
+    title: "Seeded other-project task",
+    cwd: otherProjectDir,
+    sessionDir: path.join(dataDir, "tasks", crossTaskId, "sessions"),
+  };
+  for (const task of [seededTask, unreviewedTask, blockedTask, crossTask]) {
     fs.mkdirSync(path.join(dataDir, "tasks", task.taskId), { recursive: true });
     fs.writeFileSync(
       path.join(dataDir, "tasks", task.taskId, "task.json"),
@@ -120,6 +136,33 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.equal(names.includes("pilot_record_review"), false);
     assert.equal(names.filter((n) => n.startsWith("app_")).length, 9);
 
+    // Every model-facing pilot_* task tool REQUIRES a non-empty cwd.
+    for (const [tool, args] of [
+      ["pilot_status", {}],
+      ["pilot_resume", { taskId: seededTaskId, message: "m" }],
+      ["pilot_wait", { taskIds: [seededTaskId] }],
+      ["pilot_stop", { taskId: seededTaskId }],
+      ["pilot_diff", { taskId: seededTaskId }],
+      ["pilot_record_pmqa", { taskId: seededTaskId, verdict: "PASS", summary: "s" }],
+      ["pilot_record_security", { taskId: seededTaskId, verdict: "PASS", summary: "s" }],
+      ["pilot_commit", { taskId: seededTaskId, message: "m" }],
+      ["pilot_merge", { taskId: seededTaskId }],
+      ["pilot_cleanup", { taskId: seededTaskId }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const res = await client.callTool({ name: tool, arguments: args });
+      assert.equal(res.isError, true, `${tool} must reject a missing cwd`);
+      const text = (res.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+      assert.match(text, /cwd/i, `${tool} error must mention cwd`);
+    }
+    // Global tools keep working without cwd.
+    const bareEngines = await client.callTool({ name: "pilot_list_engines", arguments: {} });
+    assert.equal(bareEngines.isError, undefined);
+    const bareConfig = await client.callTool({ name: "pilot_config_get", arguments: {} });
+    assert.equal(bareConfig.isError, undefined);
+    // The bare console entrypoint ({} from the sidebar/side-pane) still works.
+    const bareConsole = await client.callTool({ name: "pilot_console", arguments: {} });
+    assert.equal(bareConsole.isError, undefined);
+
     const consoleTool = toolsRes.tools.find((t) => t.name === "pilot_console");
     assert.ok(consoleTool?._meta);
     const meta = consoleTool._meta as Record<string, unknown>;
@@ -144,11 +187,85 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
 
     const consoleCall = await client.callTool({ name: "pilot_console", arguments: {} });
     assert.equal(consoleCall.isError, undefined);
-    assert.ok(consoleCall.structuredContent);
-    assert.ok(Array.isArray((consoleCall.structuredContent as { tasks?: unknown[] }).tasks));
-    const consoleText =
-      (consoleCall.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
-    assert.match(consoleText, /1 blocked/);
+    const consolePayload = consoleCall.structuredContent as {
+      tasks?: Array<{ taskId: string; projectName?: string }>;
+      projects?: Array<{ projectId: string; projectName: string; projectRoot: string; taskCount: number }>;
+      selectedProjectId?: string;
+      selectedTaskId?: string;
+    };
+    assert.ok(Array.isArray(consolePayload.tasks));
+    assert.ok(Array.isArray(consolePayload.projects));
+    assert.deepEqual(
+      consolePayload.projects?.map((p) => p.projectId).sort(),
+      [expectedIdentity.projectId, otherIdentity.projectId].sort(),
+    );
+    const repoProjectSummary = consolePayload.projects?.find(
+      (p) => p.projectId === expectedIdentity.projectId,
+    );
+    assert.equal(repoProjectSummary?.taskCount, 3);
+    assert.equal(repoProjectSummary?.projectName, expectedIdentity.projectName);
+    const otherProjectSummary = consolePayload.projects?.find(
+      (p) => p.projectId === otherIdentity.projectId,
+    );
+    assert.equal(otherProjectSummary?.taskCount, 1);
+    // Migration happened on boot: legacy tasks now physically live under projects/.
+    assert.ok(
+      consolePayload.projects?.every((p) => p.projectRoot.includes(path.sep)),
+      "project roots must be absolute paths",
+    );
+    // The default selection is projects[0] (most recently updated project).
+    assert.equal(consolePayload.selectedProjectId, consolePayload.projects?.[0]?.projectId);
+    assert.equal(
+      consolePayload.tasks?.length,
+      consolePayload.selectedProjectId === expectedIdentity.projectId ? 3 : 1,
+    );
+    assert.ok(consolePayload.selectedTaskId);
+
+    // Selecting the repo project via cwd scopes tasks and reports the project.
+    const consoleByCwd = await client.callTool({
+      name: "pilot_console",
+      arguments: { cwd: projectRoot },
+    });
+    const byCwdPayload = consoleByCwd.structuredContent as {
+      tasks?: Array<{ taskId: string }>;
+      selectedProjectId?: string;
+    };
+    assert.equal(byCwdPayload.selectedProjectId, expectedIdentity.projectId);
+    assert.equal(byCwdPayload.tasks?.length, 3);
+    assert.equal(byCwdPayload.tasks?.some((t) => t.taskId === crossTaskId), false);
+    const byCwdText =
+      (consoleByCwd.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+    assert.match(byCwdText, /3 task\(s\)/);
+    assert.match(byCwdText, /1 blocked/);
+
+    // Explicit "all" and per-project selection.
+    const consoleAll = await client.callTool({
+      name: "pilot_console",
+      arguments: { projectId: "all" },
+    });
+    assert.equal(
+      (consoleAll.structuredContent as { selectedProjectId?: string }).selectedProjectId,
+      "all",
+    );
+    const consoleByProjectId = await client.callTool({
+      name: "pilot_console",
+      arguments: { projectId: expectedIdentity.projectId },
+    });
+    const byProjectPayload = consoleByProjectId.structuredContent as {
+      tasks?: Array<{ taskId: string }>;
+      selectedProjectId?: string;
+    };
+    assert.equal(byProjectPayload.selectedProjectId, expectedIdentity.projectId);
+    assert.equal(byProjectPayload.tasks?.length, 3);
+    // Selecting a task focuses its owning project.
+    const consoleByTask = await client.callTool({
+      name: "pilot_console",
+      arguments: { selectedTaskId: crossTaskId },
+    });
+    assert.equal(
+      (consoleByTask.structuredContent as { selectedProjectId?: string }).selectedProjectId,
+      otherIdentity.projectId,
+    );
 
     // A blocked task's structured payload is serialized by every task surface.
     const expectedBlocked = {
@@ -161,41 +278,171 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     type BlockedWire = {
       status?: string;
       blocked?: typeof expectedBlocked;
+      sessionDir?: string;
     };
 
-    const statusListCall = await client.callTool({ name: "pilot_status", arguments: {} });
+    const statusListCall = await client.callTool({
+      name: "pilot_status",
+      arguments: { cwd: projectRoot },
+    });
     assert.equal(statusListCall.isError, undefined);
-    const listedTasks = (statusListCall.structuredContent as { tasks?: BlockedWire[] } | null)
-      ?.tasks;
-    const listedBlocked = listedTasks?.find((t) => t.status === "blocked");
+    const statusListPayload = statusListCall.structuredContent as
+      | { project?: { projectId: string }; tasks?: BlockedWire[]; total?: number }
+      | null;
+    assert.equal(statusListPayload?.project?.projectId, expectedIdentity.projectId);
+    assert.equal(statusListPayload?.total, 3);
+    const listedBlocked = statusListPayload?.tasks?.find((t) => t.status === "blocked");
     assert.deepEqual(listedBlocked?.blocked, expectedBlocked);
 
     const blockedDetailCall = await client.callTool({
       name: "pilot_status",
-      arguments: { taskId: blockedTaskId },
+      arguments: { taskId: blockedTaskId, cwd: projectRoot },
     });
     assert.equal(blockedDetailCall.isError, undefined);
-    const blockedDetail = (
-      blockedDetailCall.structuredContent as { task?: BlockedWire } | null
-    )?.task;
-    assert.equal(blockedDetail?.status, "blocked");
-    assert.deepEqual(blockedDetail?.blocked, expectedBlocked);
+    const blockedDetailPayload = blockedDetailCall.structuredContent as
+      | { project?: { projectId: string }; task?: BlockedWire; events?: unknown[]; stderrTail?: string; gitState?: unknown; reviewGate?: unknown }
+      | null;
+    assert.equal(blockedDetailPayload?.project?.projectId, expectedIdentity.projectId);
+    assert.equal(blockedDetailPayload?.task?.status, "blocked");
+    assert.deepEqual(blockedDetailPayload?.task?.blocked, expectedBlocked);
+    // The boot migration rewrote the persisted sessionDir into the project layout.
+    assert.ok(blockedDetailPayload?.task?.sessionDir?.includes(`${path.sep}projects${path.sep}`));
+    assert.ok(Array.isArray(blockedDetailPayload?.events));
+    assert.equal(typeof blockedDetailPayload?.stderrTail, "string");
+
+    // Cross-project access is rejected without leaking the other project.
+    const crossStatus = await client.callTool({
+      name: "pilot_status",
+      arguments: { taskId: crossTaskId, cwd: projectRoot },
+    });
+    assert.equal(crossStatus.isError, true);
+    const crossText =
+      (crossStatus.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+    assert.match(crossText, /does not belong to project/);
+    assert.equal(crossText.includes(otherProjectDir), false);
+    assert.equal(crossText.includes(otherIdentity.projectName), false);
+    assert.equal(crossText.includes(otherIdentity.projectRoot), false);
+
+    // A totally unknown task still reports a plain not-found error.
+    const unknownTask = await client.callTool({
+      name: "pilot_status",
+      arguments: { taskId: "20260101-missing-9999", cwd: projectRoot },
+    });
+    assert.equal(unknownTask.isError, true);
+    assert.match(
+      (unknownTask.content as Array<{ type: string; text?: string }>)[0]?.text ?? "",
+      /Task not found/,
+    );
+
+    // pilot_wait rejects a cross-project id BEFORE waiting on anything.
+    const crossWait = await client.callTool({
+      name: "pilot_wait",
+      arguments: { cwd: projectRoot, taskIds: [seededTaskId, crossTaskId], timeoutSeconds: 1 },
+    });
+    assert.equal(crossWait.isError, true);
+    assert.match(
+      (crossWait.content as Array<{ type: string; text?: string }>)[0]?.text ?? "",
+      /does not belong to project/,
+    );
+
+    // A same-project wait with no active run settles immediately.
+    const waitCall = await client.callTool({
+      name: "pilot_wait",
+      arguments: { cwd: projectRoot, taskIds: [seededTaskId], timeoutSeconds: 1 },
+    });
+    assert.equal(waitCall.isError, undefined);
+    assert.equal((waitCall.structuredContent as { timedOut?: boolean }).timedOut, false);
+
+    // Every remaining pilot_* task tool rejects a cross-project taskId without
+    // leaking the other project's metadata, and app_list_tasks honors cwd.
+    const crossTaskArgs: Array<[string, Record<string, unknown>]> = [
+      ["pilot_resume", { taskId: crossTaskId, message: "m", cwd: projectRoot }],
+      ["pilot_stop", { taskId: crossTaskId, cwd: projectRoot }],
+      ["pilot_diff", { taskId: crossTaskId, cwd: projectRoot }],
+      ["pilot_record_pmqa", { taskId: crossTaskId, verdict: "PASS", summary: "s", cwd: projectRoot }],
+      [
+        "pilot_record_security",
+        { taskId: crossTaskId, verdict: "PASS", summary: "s", cwd: projectRoot },
+      ],
+      ["pilot_commit", { taskId: crossTaskId, message: "m", cwd: projectRoot }],
+      ["pilot_merge", { taskId: crossTaskId, cwd: projectRoot }],
+      ["pilot_cleanup", { taskId: crossTaskId, cwd: projectRoot }],
+    ];
+    for (const [tool, args] of crossTaskArgs) {
+      const res = await client.callTool({ name: tool, arguments: args });
+      assert.equal(res.isError, true, `${tool} must reject a cross-project taskId`);
+      const text = (res.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+      assert.match(text, /does not belong to project/, `${tool} error must name the mismatch`);
+      assert.equal(text.includes(otherProjectDir), false, `${tool} must not leak the other root`);
+      assert.equal(text.includes(otherIdentity.projectName), false, `${tool} must not leak the name`);
+    }
+    const appStopCross = await client.callTool({
+      name: "app_stop_task",
+      arguments: { taskId: seededTaskId, projectId: otherIdentity.projectId },
+    });
+    assert.equal(appStopCross.isError, true);
+    assert.match(
+      (appStopCross.content as Array<{ type: string; text?: string }>)[0]?.text ?? "",
+      /does not belong to project/,
+    );
+
+    const appListByCwd = await client.callTool({
+      name: "app_list_tasks",
+      arguments: { cwd: projectRoot },
+    });
+    assert.equal(appListByCwd.isError, undefined);
+    const byCwdList = appListByCwd.structuredContent as {
+      tasks?: Array<{ taskId: string }>;
+      activeProjectId?: string;
+    };
+    assert.equal(byCwdList.activeProjectId, expectedIdentity.projectId);
+    assert.equal(byCwdList.tasks?.length, 3);
+    assert.equal(byCwdList.tasks?.some((t) => t.taskId === crossTaskId), false);
 
     const appListCall = await client.callTool({ name: "app_list_tasks", arguments: {} });
     assert.equal(appListCall.isError, undefined);
-    const appListedTasks = (appListCall.structuredContent as { tasks?: BlockedWire[] } | null)
-      ?.tasks;
+    const appListPayload = appListCall.structuredContent as
+      | { tasks?: BlockedWire[]; projects?: unknown[]; activeProjectId?: string }
+      | null;
+    const appListedTasks = appListPayload?.tasks;
+    assert.equal(appListedTasks?.length, 4);
+    assert.equal(appListPayload?.activeProjectId, "all");
+    assert.ok(Array.isArray(appListPayload?.projects));
     const appListedBlocked = appListedTasks?.find((t) => t.status === "blocked");
     assert.deepEqual(appListedBlocked?.blocked, expectedBlocked);
 
+    const appListByProject = await client.callTool({
+      name: "app_list_tasks",
+      arguments: { projectId: expectedIdentity.projectId },
+    });
+    assert.equal(appListByProject.isError, undefined);
+    const byProjectList = appListByProject.structuredContent as {
+      tasks?: Array<{ taskId: string }>;
+      activeProjectId?: string;
+    };
+    assert.equal(byProjectList.activeProjectId, expectedIdentity.projectId);
+    assert.equal(byProjectList.tasks?.length, 3);
+    assert.equal(byProjectList.tasks?.some((t) => t.taskId === crossTaskId), false);
+
     const appDetailCall = await client.callTool({
       name: "app_get_task_detail",
-      arguments: { taskId: blockedTaskId },
+      arguments: { taskId: blockedTaskId, projectId: expectedIdentity.projectId },
     });
     assert.equal(appDetailCall.isError, undefined);
     const appDetail = (appDetailCall.structuredContent as { task?: BlockedWire } | null)?.task;
     assert.equal(appDetail?.status, "blocked");
     assert.deepEqual(appDetail?.blocked, expectedBlocked);
+
+    // app_get_task_detail honors the projectId ownership guard too.
+    const appCrossDetail = await client.callTool({
+      name: "app_get_task_detail",
+      arguments: { taskId: crossTaskId, projectId: expectedIdentity.projectId },
+    });
+    assert.equal(appCrossDetail.isError, true);
+    assert.match(
+      (appCrossDetail.content as Array<{ type: string; text?: string }>)[0]?.text ?? "",
+      /does not belong to project/,
+    );
 
     const enginesCall = await client.callTool({ name: "pilot_list_engines", arguments: {} });
     assert.equal(enginesCall.isError, undefined);
@@ -306,6 +553,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       name: "pilot_record_pmqa",
       arguments: {
         taskId: seededTaskId,
+        cwd: projectRoot,
         verdict: "PASS",
         summary: "Stage 1 clean",
       },
@@ -352,7 +600,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     // pilot_status (detail) and pilot_diff also serialize the gate.
     const statusDetail = await client.callTool({
       name: "pilot_status",
-      arguments: { taskId: seededTaskId },
+      arguments: { taskId: seededTaskId, cwd: projectRoot },
     });
     assert.equal(statusDetail.isError, undefined);
     const statusGate = (
@@ -364,7 +612,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
 
     const diffDetail = await client.callTool({
       name: "pilot_diff",
-      arguments: { taskId: seededTaskId },
+      arguments: { taskId: seededTaskId, cwd: projectRoot },
     });
     assert.equal(diffDetail.isError, undefined);
     const diffPayload = diffDetail.structuredContent as
@@ -383,6 +631,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       name: "pilot_record_security",
       arguments: {
         taskId: seededTaskId,
+        cwd: projectRoot,
         verdict: "N/A",
         summary: "seeded chore touches no security-sensitive surface",
       },
@@ -413,6 +662,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       name: "pilot_record_pmqa",
       arguments: {
         taskId: seededTaskId,
+        cwd: projectRoot,
         verdict: "N/A",
         summary: "no code changed",
       },
@@ -432,6 +682,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       name: "pilot_record_security",
       arguments: {
         taskId: unreviewedTaskId,
+        cwd: projectRoot,
         verdict: "N/A",
         summary: "nothing to review yet",
       },
@@ -444,6 +695,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       name: "pilot_record_pmqa",
       arguments: {
         taskId: unreviewedTaskId,
+        cwd: projectRoot,
         verdict: "PASS",
         summary: "looks fine",
         nonBlocking: [
@@ -463,6 +715,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       name: "pilot_record_pmqa",
       arguments: {
         taskId: unreviewedTaskId,
+        cwd: projectRoot,
         verdict: "PASS",
         summary: "   ",
       },
@@ -474,6 +727,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       name: "pilot_record_pmqa",
       arguments: {
         taskId: unreviewedTaskId,
+        cwd: projectRoot,
         verdict: "PASS",
         summary: "x".repeat(4001),
       },
@@ -485,6 +739,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       name: "pilot_record_pmqa",
       arguments: {
         taskId: unreviewedTaskId,
+        cwd: projectRoot,
         verdict: "PASS",
         summary: "passed with open findings",
         findings: [
@@ -503,7 +758,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     // The unreviewed task still has no rounds after all rejected attempts.
     const unreviewedStatus = await client.callTool({
       name: "pilot_status",
-      arguments: { taskId: unreviewedTaskId },
+      arguments: { taskId: unreviewedTaskId, cwd: projectRoot },
     });
     const unreviewedPayload = unreviewedStatus.structuredContent as
       | { task?: { reviews?: unknown[] }; reviewGate?: { closed?: boolean; nextAction?: string } }
@@ -627,5 +882,6 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
   } finally {
     await client.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(otherProjectDir, { recursive: true, force: true });
   }
 });

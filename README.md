@@ -1,6 +1,6 @@
 # Agent Pilot
 
-**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs into observable, structured sub-agents — and lets you route every workflow stage to a different engine. It orchestrates **`pi`**, **`claude`**, and **`codex`** CLI workers plus the native Antigravity **`agy`** subagent, with per-stage engine/model routing, mandatory Git worktree isolation for write tasks, an interactive MCP App desktop console, and a Kander-inspired **two-stage `PMQA` + `Security` evidence gate**.
+**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs into observable, structured sub-agents — and lets you route every workflow stage to a different engine. It orchestrates **`pi`**, **`claude`**, and **`codex`** CLI workers plus the native Antigravity **`agy`** subagent, with per-stage engine/model routing, **Git-repository (project) level task isolation**, mandatory Git worktree isolation for write tasks, an interactive MCP App desktop console, and a Kander-inspired **two-stage `PMQA` + `Security` evidence gate**.
 
 ## Supported Engines
 
@@ -17,10 +17,11 @@ Missing or uninstalled CLIs are reported by `pilot_list_engines` and shown as `n
 
 - **Multi-CLI process orchestration**: Spawns each engine via `argv` arrays (no shell interpolation), isolates user-level extensions/context by default, and verifies true completion semantics per engine instead of trusting exit code `0`.
 - **Per-stage engine routing**: Route `plan`, `tiers.small`, `tiers.large`, `tiers.research`, `review.pmqa`, and `review.security` to any of the four engines, each with its own model/effort/tier controls.
+- **Project-level task isolation (Kander-style)**: Every task belongs to one **project** — the Git repository (or plain directory) resolved from a required `cwd`, identified by the canonical **main worktree root** (`git worktree list --porcelain` first entry). Tasks, sessions, and worktrees are stored physically separated per project under `<dataDir>/projects/<projectId>/`, legacy flat layouts migrate automatically on boot, and all model-facing `pilot_*` task tools require `cwd` and strictly reject cross-project task IDs (see [Project Isolation & Storage](#project-isolation--storage)).
 - **Mandatory Git worktree isolation**: Every write-capable task (`code` / `custom` tool profile) runs on an isolated `agent-pilot/<taskId>` worktree branched from the repo's current branch; `worktree: false` is rejected. Read-only tasks (`read_only`) run in-place by default. Includes active-task overlap warnings, frozen `baseCommit` diffs, a pre-review `pilot_commit` gate, a review-gated `pilot_merge` (local merge/squash/ff-only + cleanup), and strictly opt-in push / GitHub PR creation that never force-pushes.
 - **Cross-engine independent review**: The reviewer runs on the stage's configured engine — a fresh read-only CLI worker for `pi`/`claude`/`codex`, or a fresh `agy` `research` subagent — always isolated from the coding session. Every round records `reviewerEngine` and `reviewerModel`.
 - **Two-stage review gate (Kander-inspired)**: `PMQA` (Stage 1: contract, architecture, correctness, regressions, tests) and `Security` (Stage 2: trust boundaries and end-to-end exploit chains) are tracked as **independent per-role gates** with `auto` / `required` / `skip` policies, a per-role `requiredForCompletion` flag, explicit `N/A` accounting, a PMQA-emitted `securitySurface` trigger, per-role rounds, a `reviewGate.nextAction` state machine, and mandatory unresolved-items reporting.
-- **Interactive Desktop Console (MCP App)**: Opens in Antigravity's side pane (`aux_pane`) and left sidebar (`global`) with live auto-refresh, engine badges, `Timeline / Diff / Brief / Review` tabs, clickable changed files, stop/resume controls (including tier escalation), worktree cleanup, one-click `Send to Chat`, and a **Config** view with a detected-engine strip and per-stage routing. The **Review** tab splits into independent `PMQA | Security` panels, each with its own gate card, unresolved items, and rounds.
+- **Interactive Desktop Console (MCP App)**: Opens in Antigravity's side pane (`aux_pane`) and left sidebar (`global`) with live auto-refresh, a **Project Switcher** (`All Projects` view plus per-project task counts, running/blocked indicators, and the project root path), engine badges, `Timeline / Diff / Brief / Review` tabs, clickable changed files, stop/resume controls (including tier escalation), worktree cleanup, one-click `Send to Chat` (including the required `cwd` in the generated hints), and a **Config** view with a detected-engine strip and per-stage routing. The **Review** tab splits into independent `PMQA | Security` panels, each with its own gate card, unresolved items, and rounds.
 - **Workflow Skills**: Ship an English `agent-pilot` orchestration `SKILL.md` (engine discovery, stage routing, AGY compliance, self-checks, forbidden-file checks, review trigger whitelists, closure gate, incremental re-reviews, and a 2–3 round circuit breaker) plus dedicated `agent-pilot-pmqa` and `agent-pilot-security` reviewer skills carrying the full per-role rubrics and reviewer prompt templates.
 
 ## Prerequisites
@@ -68,23 +69,47 @@ Once installed:
 
 ## MCP Tools
 
+All `pilot_*` **task** tools below require a non-empty `cwd` and are strictly project-scoped: the task must belong to the project resolved from `cwd`, and cross-project attempts fail without leaking the other project's metadata. `pilot_list_engines`, `pilot_config_get`, and `pilot_config_set` keep `cwd` optional (global tools), and `pilot_console` / `app_*` keep `cwd` / `projectId` optional so the bare sidebar entrypoint works.
+
 | Tool | Purpose |
 | --- | --- |
 | `pilot_list_engines` | Inspect `pi`, `claude`, `codex`, and `agy`: install state, version, capabilities, models/tiers |
 | `pilot_dispatch` | Freeze baseline, render a structured brief, and spawn a CLI worker (`pi` / `claude` / `codex`) |
-| `pilot_resume` | Resume an existing CLI task in-place via its persisted session |
-| `pilot_status` | List all tasks or inspect one task's timeline and stderr tail |
-| `pilot_wait` | Block until asynchronous workers settle or the timeout elapses |
-| `pilot_stop` | Stop a running worker cleanly (`SIGTERM` → `SIGKILL` fallback) |
-| `pilot_diff` | Compute changes since `baseCommit`, check forbidden files, and evaluate the review whitelist |
-| `pilot_commit` | Commit worktree changes cleanly on the `agent-pilot/<taskId>` branch before recording a review |
-| `pilot_merge` | Review-gated integration: local merge/squash/ff-only with cleanup, or opt-in push + GitHub PR |
-| `pilot_record_pmqa` | Record a Stage 1 `PMQA` round (`PASS` / `FAIL` / `N/A`) with `securitySurface` / `securitySurfaceReason`, `reviewerEngine` / `reviewerModel`, findings and dispositions; returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.pmqa` |
-| `pilot_record_security` | Record a Stage 2 `Security` round (`PASS` / `FAIL` / `N/A`) with `reviewerEngine` / `reviewerModel`, findings and dispositions; returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.security` |
-| `pilot_cleanup` | Remove an isolated Git worktree (and optionally its branch) |
+| `pilot_resume(cwd, ...)` | Resume an existing CLI task in-place via its persisted session (must belong to `cwd`'s project) |
+| `pilot_status(cwd, taskId?)` | List the project's tasks, or inspect one task's timeline and stderr tail |
+| `pilot_wait(cwd, taskIds, ...)` | Block until asynchronous workers settle or the timeout elapses; every `taskId` is ownership-checked before waiting |
+| `pilot_stop(cwd, taskId)` | Stop a running worker cleanly (`SIGTERM` → `SIGKILL` fallback) |
+| `pilot_diff(cwd, taskId, ...)` | Compute changes since `baseCommit`, check forbidden files, and evaluate the review whitelist |
+| `pilot_commit(cwd, taskId, ...)` | Commit worktree changes cleanly on the `agent-pilot/<taskId>` branch before recording a review |
+| `pilot_merge(cwd, taskId, ...)` | Review-gated integration: local merge/squash/ff-only with cleanup, or opt-in push + GitHub PR |
+| `pilot_record_pmqa(cwd, taskId, ...)` | Record a Stage 1 `PMQA` round (`PASS` / `FAIL` / `N/A`) with `securitySurface` / `securitySurfaceReason`, `reviewerEngine` / `reviewerModel`, findings and dispositions; returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.pmqa` |
+| `pilot_record_security(cwd, taskId, ...)` | Record a Stage 2 `Security` round (`PASS` / `FAIL` / `N/A`) with `reviewerEngine` / `reviewerModel`, findings and dispositions; returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.security` |
+| `pilot_cleanup(cwd, taskId, ...)` | Remove an isolated Git worktree (and optionally its branch) |
 | `pilot_config_get` | Inspect effective per-stage routing (global + project overlay) and available engines/models |
 | `pilot_config_set` | Update and persist global stage routing, models, effort, and execution defaults |
-| `pilot_console` | Open the interactive Agent Pilot desktop console (with **Config** view) |
+| `pilot_console` | Open the interactive Agent Pilot desktop console (Project Switcher, `All Projects` view, **Config** view) |
+
+## Project Isolation & Storage
+
+Every task is bound to exactly one **project** — the Git repository (or plain directory) containing the required `cwd`:
+
+- **Main worktree resolution**: a project is identified by the canonical main worktree root — the first `worktree <path>` entry of `git worktree list --porcelain` (falling back to `git rev-parse --show-toplevel`), canonicalized with `fs.realpathSync`. Dispatching from a repository subdirectory or a **linked Git worktree** therefore lands in the same project as the main checkout, while `headCommit` / `branch` / `dirty` still accurately inspect the actual `cwd`.
+- **Stable project id**: `projectId` is `<basename-slug>-<12-hex sha256 of the canonical project root>` (e.g. `pi-pilot-8ac1e04b2f19`), so identical roots always map to one project and sibling directories never collide.
+- **Physical layout** under `${PLUGIN_DATA}`:
+
+  ```
+  <dataDir>/
+  ├── projects/
+  │   └── <projectId>/
+  │       ├── project.json                 # { projectId, projectName, projectRoot, isGitRepo }
+  │       ├── tasks/<taskId>/              # task.json, brief.md, events.jsonl, stderr.log, sessions/
+  │       └── worktrees/<taskId>/          # isolated agent-pilot/<taskId> Git worktrees
+  ├── config.json
+  └── tasks/                               # legacy flat layout (auto-migrated on boot)
+  ```
+
+- **Boot migration**: on server start, `migrateLegacyTasks()` runs **before** worktree reconciliation and idempotently moves any legacy `<dataDir>/tasks/<taskId>` directories into `projects/<projectId>/tasks/<taskId>` — rewriting `sessionDir` / `sessionFile` paths that lived under the legacy task directory, never moving existing Git worktrees (their backlinks stay intact), skipping symlinks and malformed entries safely, and never overwriting an already-migrated target. Boot never crashes on a single malformed legacy entry; errors are logged instead.
+- **Strict tool scoping**: `pilot_status` / `pilot_diff` / review tools resolve `cwd` to the canonical project and reject tasks from other projects (the error never names the other project). `pilot_console` and `app_list_tasks` return `projects[]` summaries (task counts, running/blocked indicators, `projectRoot`) and filter tasks by the selected project or the `All Projects` view.
 
 ## Configuration
 
@@ -124,8 +149,8 @@ Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optional
 
 Write-capable tasks run on a mandatory isolated worktree with a full branch → commit → review → merge lifecycle:
 
-1. **Dispatch** — `pilot_dispatch` branches `agent-pilot/<taskId>` from the repo's current branch and records `baseBranch` on the task.
-2. **Commit** — the worker leaves changes on its branch; the controller runs `pilot_commit(taskId, message)` to produce a clean, auditable snapshot before review.
+1. **Dispatch** — `pilot_dispatch` branches `agent-pilot/<taskId>` from the repo's current branch and records `baseBranch` on the task. The worktree is created inside the owning project's `projects/<projectId>/worktrees/<taskId>/` directory.
+2. **Commit** — the worker leaves changes on its branch; the controller runs `pilot_commit(taskId, cwd, message)` to produce a clean, auditable snapshot before review.
 3. **Review** — `pilot_record_pmqa` / `pilot_record_security` (`PASS` / `FAIL`) refuse to run on a dirty worktree and auto-record `reviewedCommit` from the branch HEAD.
 4. **Merge** — after `reviewGate.closed === true`, `pilot_merge` integrates the branch: local `merge` / `squash` / `ff-only` into the target branch with worktree + branch cleanup (default), or opt-in `push: true` / `createPr: true` (requires `push: true`) for remote push / GitHub PR.
 5. **Push / PR** are strictly opt-in and never force-push.

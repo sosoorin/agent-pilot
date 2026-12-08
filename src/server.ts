@@ -13,6 +13,7 @@ import {
   MaxReviewRoundsSchema,
   ModelTierSchema,
 } from "./config.js";
+import { assertSafeProjectId } from "./project.js";
 import type { AgentRunner } from "./runner.js";
 import type {
   ExecutionEngine,
@@ -31,6 +32,24 @@ export interface ServerOptions {
   uiHtmlPath: string;
 }
 
+/** Required project cwd shared by every model-facing pilot_* task tool. */
+const REQUIRED_CWD_FIELD = z
+  .string()
+  .trim()
+  .min(1)
+  .describe(
+    "Required absolute path inside the project (Git repository) that owns the task. Resolved to the canonical project identity for strict task-ownership checks.",
+  );
+
+const OPTIONAL_PROJECT_ID_FIELD = z
+  .string()
+  .trim()
+  .max(128)
+  .optional()
+  .describe(
+    "Optional owning projectId. When provided, the task must belong to this project.",
+  );
+
 function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
   const lastRun = task.runs[task.runs.length - 1];
   const lastReview = task.reviews[task.reviews.length - 1];
@@ -47,6 +66,10 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
     thinking: task.thinking,
     taskKind: task.taskKind,
     cwd: task.cwd,
+    projectId: task.projectId,
+    projectName: task.projectName,
+    projectRoot: task.projectRoot,
+    repoRoot: task.repoRoot,
     workdir: task.worktreePath ?? task.cwd,
     worktree: task.worktree,
     worktreePath: task.worktreePath,
@@ -196,6 +219,7 @@ const securitySurfaceInputFields: Record<string, z.ZodTypeAny> = {
 /** Input shape accepted by the PMQA record tool (Stage 1 owns the surface flag). */
 const PMQA_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
   taskId: sharedReviewInputFields.taskId,
+  cwd: REQUIRED_CWD_FIELD,
   verdict: sharedReviewInputFields.verdict,
   reviewedCommit: sharedReviewInputFields.reviewedCommit,
   summary: sharedReviewInputFields.summary,
@@ -210,6 +234,7 @@ const PMQA_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
 /** Input shape accepted by the Security record tool (no surface flag of its own). */
 const SECURITY_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
   taskId: sharedReviewInputFields.taskId,
+  cwd: REQUIRED_CWD_FIELD,
   verdict: sharedReviewInputFields.verdict,
   reviewedCommit: sharedReviewInputFields.reviewedCommit,
   summary: sharedReviewInputFields.summary,
@@ -223,6 +248,7 @@ const SECURITY_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
 /** Wire shape of a `pilot_record_*` tool call, minus the fixed role. */
 interface ReviewToolArgs {
   taskId: string;
+  cwd: string;
   verdict: ReviewVerdict;
   reviewedCommit?: string;
   summary: string;
@@ -342,7 +368,7 @@ export function createAgentPilotServer(
         "Dispatch a scoped coding or read-only research task to an isolated local CLI worker (pi, claude, or codex) with a frozen Git baseline, mandatory Git worktree isolation for all write-capable tasks, a structured brief, and live JSON event tracking. Write-capable tasks (toolProfile 'code' or 'custom') always run on an isolated agent-pilot/<taskId> worktree; toolProfile 'read_only' runs in-place by default.",
       inputSchema: {
         title: z.string().min(1).describe("Short imperative task title."),
-        cwd: z.string().min(1).describe("Absolute path to the target project directory."),
+        cwd: z.string().trim().min(1).describe("Absolute path to the target project directory."),
         engine: ExecutionEngineSchema.optional().describe(
           "Execution engine override ('pi' | 'claude' | 'codex' | 'agy'). 'agy' stages must be executed natively via Antigravity invoke_subagent, not through this server.",
         ),
@@ -494,9 +520,10 @@ export function createAgentPilotServer(
     {
       title: "Resume CLI Worker Session",
       description:
-        "Resume an existing worker task in-place on the same engine using its persisted session for targeted rework or follow-up instructions. Also use this to answer a `blocked` task's question and resume it in-place. Rejects if the task is still running.",
+        "Resume an existing worker task in-place on the same engine using its persisted session for targeted rework or follow-up instructions. Also use this to answer a `blocked` task's question and resume it in-place. Rejects if the task is still running. The task must belong to the project resolved from the required `cwd`.",
       inputSchema: {
         taskId: z.string().min(1).describe("Existing Agent Pilot task ID."),
+        cwd: REQUIRED_CWD_FIELD,
         message: z
           .string()
           .min(1)
@@ -537,9 +564,10 @@ export function createAgentPilotServer(
     {
       title: "Get CLI Worker Status",
       description:
-        "Inspect one task in detail (with recent tool timeline and stderr tail) or list all tasks.",
+        "Inspect one task in detail (with recent tool timeline and stderr tail) or list every task of the project resolved from the required `cwd`. Strictly project-scoped: tasks from other projects are never returned.",
       inputSchema: {
-        taskId: z.string().optional().describe("Omit to list all tasks."),
+        cwd: REQUIRED_CWD_FIELD,
+        taskId: z.string().optional().describe("Omit to list all tasks of `cwd`'s project."),
         eventLimit: z
           .number()
           .int()
@@ -551,19 +579,20 @@ export function createAgentPilotServer(
     },
     async (args) => {
       try {
+        const project = runner.resolveProjectScope(args.cwd);
         if (!args.taskId) {
-          const tasks = runner.store.listTasks().map((t) => summarizeTask(t, runner.getReviewGate(t)));
-          return jsonTextResult({ tasks, total: tasks.length });
+          const tasks = runner.store
+            .listTasks(project.projectId)
+            .map((t) => summarizeTask(t, runner.getReviewGate(t)));
+          return jsonTextResult({ project, tasks, total: tasks.length });
         }
-        const task = runner.store.getTask(args.taskId);
-        if (!task) {
-          return errorResult(new Error(`Task not found: ${args.taskId}`));
-        }
-        const events = runner.store.readEvents(args.taskId, args.eventLimit ?? 60);
-        const stderrTail = runner.store.readStderrTail(args.taskId, 4096);
-        const diff = runner.getDiff(args.taskId);
-        const gitState = runner.getGitState(args.taskId);
+        const task = runner.assertTaskInProject(args.taskId, { cwd: args.cwd });
+        const events = runner.store.readEvents(args.taskId, args.eventLimit ?? 60, project.projectId);
+        const stderrTail = runner.store.readStderrTail(args.taskId, 4096, project.projectId);
+        const diff = runner.getDiff(args.taskId, false, { projectId: project.projectId });
+        const gitState = runner.getGitState(args.taskId, { projectId: project.projectId });
         return jsonTextResult({
+          project,
           task,
           events,
           stderrTail,
@@ -582,8 +611,9 @@ export function createAgentPilotServer(
     {
       title: "Wait for CLI Workers",
       description:
-        "Block until one or more asynchronously dispatched tasks settle or timeoutSeconds elapses. A `blocked` task has settled awaiting input; answer it with `pilot_resume`.",
+        "Block until one or more asynchronously dispatched tasks settle or timeoutSeconds elapses. A `blocked` task has settled awaiting input; answer it with `pilot_resume`. Every `taskId` must belong to the project resolved from the required `cwd`; ownership is verified before waiting.",
       inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
         taskIds: z.array(z.string().min(1)).min(1).describe("Task IDs to wait for."),
         timeoutSeconds: z
           .number()
@@ -596,7 +626,13 @@ export function createAgentPilotServer(
     },
     async (args) => {
       try {
-        const res = await runner.waitForTasks(args.taskIds, args.timeoutSeconds ?? 300);
+        const project = runner.resolveProjectScope(args.cwd);
+        for (const taskId of args.taskIds) {
+          runner.assertTaskInProject(taskId, { cwd: args.cwd });
+        }
+        const res = await runner.waitForTasks(args.taskIds, args.timeoutSeconds ?? 300, {
+          projectId: project.projectId,
+        });
         return jsonTextResult({
           timedOut: res.timedOut,
           tasks: res.tasks.map((t) => summarizeTask(t, runner.getReviewGate(t))),
@@ -612,14 +648,16 @@ export function createAgentPilotServer(
     "pilot_stop",
     {
       title: "Stop CLI Worker",
-      description: "Stop a running worker process cleanly (SIGTERM then SIGKILL fallback).",
+      description:
+        "Stop a running worker process cleanly (SIGTERM then SIGKILL fallback). The task must belong to the project resolved from the required `cwd`.",
       inputSchema: {
         taskId: z.string().min(1).describe("Task ID to stop."),
+        cwd: REQUIRED_CWD_FIELD,
       },
     },
     async (args) => {
       try {
-        const task = await runner.stopTask(args.taskId);
+        const task = await runner.stopTask(args.taskId, { cwd: args.cwd });
         return jsonTextResult({ task: summarizeTask(task, runner.getReviewGate(task)) });
       } catch (err) {
         return errorResult(err);
@@ -633,9 +671,10 @@ export function createAgentPilotServer(
     {
       title: "Inspect Task Diff & Review Whitelist",
       description:
-        "Compute changed files since the frozen baseCommit, flag forbidden-file violations, and evaluate the review trigger whitelist.",
+        "Compute changed files since the frozen baseCommit, flag forbidden-file violations, and evaluate the review trigger whitelist. The task must belong to the project resolved from the required `cwd`.",
       inputSchema: {
         taskId: z.string().min(1).describe("Task ID."),
+        cwd: REQUIRED_CWD_FIELD,
         includePatch: z
           .boolean()
           .optional()
@@ -644,12 +683,13 @@ export function createAgentPilotServer(
     },
     async (args) => {
       try {
-        const diff = runner.getDiff(args.taskId, Boolean(args.includePatch));
-        const task = runner.store.getTask(args.taskId);
-        if (!task) return errorResult(new Error(`Task not found: ${args.taskId}`));
+        const task = runner.assertTaskInProject(args.taskId, { cwd: args.cwd });
+        const diff = runner.getDiff(args.taskId, Boolean(args.includePatch), {
+          projectId: task.projectId,
+        });
         return jsonTextResult({
           ...diff,
-          gitState: runner.getGitState(args.taskId),
+          gitState: runner.getGitState(args.taskId, { projectId: task.projectId }),
           reviewGate: runner.getReviewGate(task, diff.reviewWhitelist),
         });
       } catch (err) {
@@ -676,7 +716,9 @@ export function createAgentPilotServer(
       async (args) => {
         try {
           const input = args as unknown as ReviewToolArgs;
-          const res = runner.recordReview(input.taskId, toReviewRoundInput(spec.role, input));
+          const res = runner.recordReview(input.taskId, toReviewRoundInput(spec.role, input), {
+            cwd: input.cwd,
+          });
           return jsonTextResult({
             task: summarizeTask(res.task, res.reviewGate),
             circuitBreakerHit: res.circuitBreakerHit,
@@ -715,9 +757,10 @@ export function createAgentPilotServer(
     {
       title: "Cleanup Task Worktree",
       description:
-        "Remove an isolated Git worktree (and optionally its agent-pilot/<taskId> branch) after verification and merge.",
+        "Remove an isolated Git worktree (and optionally its agent-pilot/<taskId> branch) after verification and merge. The task must belong to the project resolved from the required `cwd`.",
       inputSchema: {
         taskId: z.string().min(1),
+        cwd: REQUIRED_CWD_FIELD,
         deleteBranch: z.boolean().optional().describe("Delete agent-pilot/<taskId> branch too."),
         force: z
           .boolean()
@@ -727,10 +770,14 @@ export function createAgentPilotServer(
     },
     async (args) => {
       try {
-        const res = runner.cleanupTask(args.taskId, {
-          deleteBranch: args.deleteBranch,
-          force: args.force,
-        });
+        const res = runner.cleanupTask(
+          args.taskId,
+          {
+            deleteBranch: args.deleteBranch,
+            force: args.force,
+          },
+          { cwd: args.cwd },
+        );
         return jsonTextResult({
           task: summarizeTask(res.task, runner.getReviewGate(res.task)),
           removedWorktree: res.removedWorktree,
@@ -799,16 +846,21 @@ export function createAgentPilotServer(
     {
       title: "Commit Worktree Changes",
       description:
-        "Commit the worktree changes of a worktree-backed task cleanly on its agent-pilot/<taskId> branch (Conventional Commit message, optional path allowlist) before recording a review, so reviewedCommit matches the audited snapshot.",
+        "Commit the worktree changes of a worktree-backed task cleanly on its agent-pilot/<taskId> branch (Conventional Commit message, optional path allowlist) before recording a review, so reviewedCommit matches the audited snapshot. The task must belong to the project resolved from the required `cwd`.",
       inputSchema: {
         taskId: z.string().trim().min(1).max(512),
+        cwd: REQUIRED_CWD_FIELD,
         message: z.string().trim().min(1).max(4000),
         paths: z.array(z.string()).max(500).optional().describe("Optional relative paths to stage; omit to stage all changes."),
       },
     },
     async (args) => {
       try {
-        const res = runner.commitTask(args.taskId, { message: args.message, paths: args.paths });
+        const res = runner.commitTask(
+          args.taskId,
+          { message: args.message, paths: args.paths },
+          { cwd: args.cwd },
+        );
         return jsonTextResult({
           task: summarizeTask(res.task, runner.getReviewGate(res.task)),
           commitSha: res.commitSha,
@@ -828,9 +880,10 @@ export function createAgentPilotServer(
     {
       title: "Merge Task Branch",
       description:
-        "Integrate a worktree-backed task branch after the review gate closes: local merge/squash/ff-only into a target branch with optional worktree+branch cleanup, or an opt-in push + GitHub PR creation (createPr=true requires push=true). Never force-pushes.",
+        "Integrate a worktree-backed task branch after the review gate closes: local merge/squash/ff-only into a target branch with optional worktree+branch cleanup, or an opt-in push + GitHub PR creation (createPr=true requires push=true). Never force-pushes. The task must belong to the project resolved from the required `cwd`.",
       inputSchema: {
         taskId: z.string().trim().min(1).max(512),
+        cwd: REQUIRED_CWD_FIELD,
         targetBranch: z.string().trim().min(1).max(256).optional().describe("Branch to merge into (defaults to the task's baseBranch or repo HEAD branch)."),
         strategy: z.enum(["merge", "squash", "ff-only"]).optional().describe("Merge strategy (default 'merge')."),
         commitMessage: z.string().trim().max(4000).optional().describe("Merge/squash commit message."),
@@ -846,7 +899,7 @@ export function createAgentPilotServer(
     },
     async (args) => {
       try {
-        const res = runner.mergeTask(args.taskId, args);
+        const res = runner.mergeTask(args.taskId, args, { cwd: args.cwd });
         return jsonTextResult({
           task: summarizeTask(res.task, res.reviewGate),
           mode: res.mode,
@@ -874,8 +927,20 @@ export function createAgentPilotServer(
     {
       title: "Agent Pilot",
       description:
-        "Open the interactive Agent Pilot desktop console to monitor live CLI workers across engines, inspect tool timelines and diffs, open changed files, stop/resume tasks, and track reviews.",
+        "Open the interactive Agent Pilot desktop console to monitor live CLI workers across engines and projects, inspect tool timelines and diffs, open changed files, stop/resume tasks, and track reviews. `cwd`, `projectId`, and `selectedTaskId` are all optional so the bare entrypoint always works.",
       inputSchema: {
+        cwd: z
+          .string()
+          .trim()
+          .max(4096)
+          .optional()
+          .describe("Optional project directory whose project is preselected in the switcher."),
+        projectId: z
+          .string()
+          .trim()
+          .max(128)
+          .optional()
+          .describe("Optional project to select ('all' for the cross-project view)."),
         selectedTaskId: z.string().optional().describe("Optional task ID to focus initially."),
       },
       _meta: {
@@ -892,17 +957,46 @@ export function createAgentPilotServer(
     },
     async (args) => {
       try {
-        const tasks = runner.store.listTasks().map((t) => summarizeTask(t, runner.getReviewGate(t)));
+        const projects = runner.store.listProjects();
+        let selectedProjectId: string;
+        if (typeof args.cwd === "string" && args.cwd.trim().length > 0) {
+          const project = runner.resolveProjectScope(args.cwd);
+          if (!projects.some((p) => p.projectId === project.projectId)) {
+            projects.unshift({ ...project, taskCount: 0, runningCount: 0, blockedCount: 0 });
+          }
+          selectedProjectId = project.projectId;
+        } else if (args.projectId !== undefined && args.projectId !== "") {
+          if (args.projectId === "all") {
+            selectedProjectId = "all";
+          } else {
+            assertSafeProjectId(args.projectId);
+            selectedProjectId = args.projectId;
+          }
+        } else if (args.selectedTaskId) {
+          const task = runner.store.getTask(args.selectedTaskId);
+          selectedProjectId = task?.projectId ?? projects[0]?.projectId ?? "all";
+        } else {
+          selectedProjectId = projects[0]?.projectId ?? "all";
+        }
+        const tasks = (
+          selectedProjectId === "all"
+            ? runner.store.listTasks()
+            : runner.store.listTasks(selectedProjectId)
+        ).map((t) => summarizeTask(t, runner.getReviewGate(t)));
         const runningCount = tasks.filter((t) => t.status === "running").length;
         const blockedCount = tasks.filter((t) => t.status === "blocked").length;
         const selectedTaskId = args.selectedTaskId ?? tasks[0]?.taskId;
         return jsonTextResult(
           {
             tasks,
+            projects,
+            selectedProjectId,
             selectedTaskId,
             generatedAt: new Date().toISOString(),
           },
-          `Agent Pilot Console: ${tasks.length} task(s) (${runningCount} running${blockedCount > 0 ? `, ${blockedCount} blocked` : ""}).`,
+          `Agent Pilot Console: ${tasks.length} task(s) (${runningCount} running${
+            blockedCount > 0 ? `, ${blockedCount} blocked` : ""
+          }).`,
         );
       } catch (err) {
         return errorResult(err);
@@ -915,14 +1009,39 @@ export function createAgentPilotServer(
     "app_list_tasks",
     {
       title: "App List Tasks",
-      description: "Internal UI tool: list all Agent Pilot tasks.",
-      inputSchema: {},
+      description: "Internal UI tool: list Agent Pilot tasks plus every project summary.",
+      inputSchema: {
+        projectId: z
+          .string()
+          .trim()
+          .max(128)
+          .optional()
+          .describe("Filter by projectId ('all' or omitted returns every task)."),
+        cwd: z
+          .string()
+          .trim()
+          .max(4096)
+          .optional()
+          .describe("Optional project directory overriding projectId filtering."),
+      },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async () => {
+    async (args) => {
       try {
-        const tasks = runner.store.listTasks().map((t) => summarizeTask(t, runner.getReviewGate(t)));
-        return jsonTextResult({ tasks, generatedAt: new Date().toISOString() });
+        const projects = runner.store.listProjects();
+        let activeProjectId = "all";
+        if (typeof args.cwd === "string" && args.cwd.trim().length > 0) {
+          activeProjectId = runner.resolveProjectScope(args.cwd).projectId;
+        } else if (args.projectId !== undefined && args.projectId !== "" && args.projectId !== "all") {
+          assertSafeProjectId(args.projectId);
+          activeProjectId = args.projectId;
+        }
+        const tasks = (
+          activeProjectId === "all"
+            ? runner.store.listTasks()
+            : runner.store.listTasks(activeProjectId)
+        ).map((t) => summarizeTask(t, runner.getReviewGate(t)));
+        return jsonTextResult({ tasks, projects, activeProjectId, generatedAt: new Date().toISOString() });
       } catch (err) {
         return errorResult(err);
       }
@@ -937,17 +1056,20 @@ export function createAgentPilotServer(
       inputSchema: {
         taskId: z.string().min(1),
         includePatch: z.boolean().optional(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
       },
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
-        const task = runner.store.getTask(args.taskId);
-        if (!task) return errorResult(new Error(`Task not found: ${args.taskId}`));
-        const events = runner.store.readEvents(args.taskId, 150);
-        const brief = runner.store.readBrief(args.taskId);
-        const stderrTail = runner.store.readStderrTail(args.taskId, 8192);
-        const diff = runner.getDiff(args.taskId, Boolean(args.includePatch));
+        const scope = args.projectId ? { projectId: args.projectId } : {};
+        const task = runner.assertTaskInProject(args.taskId, scope);
+        const events = runner.store.readEvents(args.taskId, 150, task.projectId);
+        const brief = runner.store.readBrief(args.taskId, task.projectId);
+        const stderrTail = runner.store.readStderrTail(args.taskId, 8192, task.projectId);
+        const diff = runner.getDiff(args.taskId, Boolean(args.includePatch), {
+          projectId: task.projectId,
+        });
         // Enrich files with absolute paths for com.google.antigravity/toggle-aux-pane.
         // Use `diff.workdir` so cleaned-up worktrees resolve files inside `repoRoot`.
         const filesWithAbs = diff.files.map((f) => ({
@@ -960,7 +1082,7 @@ export function createAgentPilotServer(
           brief,
           stderrTail,
           diff: { ...diff, files: filesWithAbs },
-          gitState: runner.getGitState(args.taskId),
+          gitState: runner.getGitState(args.taskId, { projectId: task.projectId }),
           reviewGate: runner.getReviewGate(task, diff.reviewWhitelist),
         });
       } catch (err) {
@@ -974,12 +1096,15 @@ export function createAgentPilotServer(
     {
       title: "App Stop Task",
       description: "Internal UI tool: stop a running CLI worker.",
-      inputSchema: { taskId: z.string().min(1) },
+      inputSchema: { taskId: z.string().min(1), projectId: OPTIONAL_PROJECT_ID_FIELD },
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
-        const task = await runner.stopTask(args.taskId);
+        const task = await runner.stopTask(
+          args.taskId,
+          args.projectId ? { projectId: args.projectId } : {},
+        );
         return jsonTextResult({ task: summarizeTask(task, runner.getReviewGate(task)) });
       } catch (err) {
         return errorResult(err);
@@ -996,6 +1121,7 @@ export function createAgentPilotServer(
         taskId: z.string().min(1),
         message: z.string().min(1),
         tier: ModelTierSchema.optional(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
       },
       _meta: { ui: { visibility: ["app"] } },
     },
@@ -1006,6 +1132,7 @@ export function createAgentPilotServer(
           message: args.message,
           tier: args.tier,
           wait: false,
+          ...(args.projectId ? { projectId: args.projectId } : {}),
         });
         return jsonTextResult({ task: summarizeTask(task, runner.getReviewGate(task)) });
       } catch (err) {
@@ -1064,15 +1191,20 @@ export function createAgentPilotServer(
         taskId: z.string().min(1),
         deleteBranch: z.boolean().optional(),
         force: z.boolean().optional(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
       },
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
-        const res = runner.cleanupTask(args.taskId, {
-          deleteBranch: args.deleteBranch,
-          force: args.force,
-        });
+        const res = runner.cleanupTask(
+          args.taskId,
+          {
+            deleteBranch: args.deleteBranch,
+            force: args.force,
+          },
+          args.projectId ? { projectId: args.projectId } : {},
+        );
         return jsonTextResult({
           task: summarizeTask(res.task, runner.getReviewGate(res.task)),
           removedWorktree: res.removedWorktree,
@@ -1092,12 +1224,17 @@ export function createAgentPilotServer(
       inputSchema: {
         taskId: z.string().min(1),
         message: z.string().min(1).max(4000),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
       },
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
-        const res = runner.commitTask(args.taskId, { message: args.message });
+        const res = runner.commitTask(
+          args.taskId,
+          { message: args.message },
+          args.projectId ? { projectId: args.projectId } : {},
+        );
         return jsonTextResult({
           task: summarizeTask(res.task, runner.getReviewGate(res.task)),
           commitSha: res.commitSha,
@@ -1122,19 +1259,24 @@ export function createAgentPilotServer(
         strategy: z.enum(["merge", "squash", "ff-only"]).optional(),
         commitMessage: z.string().trim().max(4000).optional(),
         cleanup: z.boolean().optional(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
       },
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
-        const res = runner.mergeTask(args.taskId, {
-          targetBranch: args.targetBranch,
-          strategy: args.strategy,
-          commitMessage: args.commitMessage,
-          cleanup: args.cleanup,
-          push: false,
-          createPr: false,
-        });
+        const res = runner.mergeTask(
+          args.taskId,
+          {
+            targetBranch: args.targetBranch,
+            strategy: args.strategy,
+            commitMessage: args.commitMessage,
+            cleanup: args.cleanup,
+            push: false,
+            createPr: false,
+          },
+          args.projectId ? { projectId: args.projectId } : {},
+        );
         return jsonTextResult({
           task: summarizeTask(res.task, res.reviewGate),
           mode: res.mode,

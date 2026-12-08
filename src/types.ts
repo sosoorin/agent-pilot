@@ -178,6 +178,26 @@ export interface BriefInput {
   taskKind?: "feature" | "bug" | "refactor" | "chore" | "research";
 }
 
+/**
+ * Canonical identity of a Kander-style project: one Git repository (or plain
+ * directory) resolved from a required `cwd`. `projectId` is a stable slug +
+ * content hash of the canonical `projectRoot`.
+ */
+export interface ProjectIdentity {
+  projectId: string;
+  projectName: string;
+  projectRoot: string;
+  isGitRepo: boolean;
+}
+
+/** Aggregated per-project view used by the console project switcher. */
+export interface ProjectSummary extends ProjectIdentity {
+  taskCount: number;
+  runningCount: number;
+  blockedCount: number;
+  lastUpdatedAt?: string;
+}
+
 export interface TaskRecord {
   taskId: string;
   title: string;
@@ -185,6 +205,10 @@ export interface TaskRecord {
   createdAt: string;
   updatedAt: string;
   cwd: string;
+  /** Owning project (Git repository or plain directory) derived from `cwd`. */
+  projectId: string;
+  projectName: string;
+  projectRoot: string;
   worktree: boolean;
   worktreePath?: string;
   branch?: string;

@@ -18,6 +18,8 @@ description: >
 
 **Core Principle**: The Antigravity controller owns planning, baseline freezing, delivery self-check, and independent review. CLI workers (`pi`, `claude`, `codex`) or native `agy` subagents execute inside isolated sessions. Independent review is a two-key evidence gate: `PMQA` verifies the contract and engineering quality, `Security` verifies trust boundaries, and neither key may substitute for the other. Reviewers must be fresh, read-only, and ideally on a *different* engine than the coding worker. Never let a worker mark its own task as accepted.
 
+**Project Isolation (required `cwd`)**: every task belongs to exactly one project — the Git repository (or plain directory) resolved from the required `cwd`. All model-facing `pilot_*` task tools (`pilot_status`, `pilot_resume`, `pilot_wait`, `pilot_stop`, `pilot_diff`, `pilot_record_pmqa`, `pilot_record_security`, `pilot_commit`, `pilot_merge`, `pilot_cleanup`) **require a non-empty `cwd`** and strictly reject tasks from other projects (without leaking their metadata). Tasks, session data, and worktrees are stored per project under `<dataDir>/projects/<projectId>/`; a Git repository is identified by its canonical **main worktree root** (first entry of `git worktree list --porcelain`), so dispatching from a subdirectory or a linked worktree still lands in the same project. Only `pilot_console` and the `app_*` console tools accept optional `cwd`/`projectId` (the bare `pilot_console` entrypoint works and offers an "All Projects" view).
+
 **Language Rule**: Always reply to the user in their language. Write all `pilot_dispatch` briefs, `pilot_resume` rework instructions, and review prompts in crisp **English** for maximum precision.
 
 ## Execution Engines
@@ -49,7 +51,7 @@ description: >
    - `tiers.small`, `tiers.large`, `tiers.research` — worker tiers
    - `review.pmqa`, `review.security` — independent review stages
    Each stage is a `{ engine, model?, thinking?, agyModel? }` entry. A stage may be routed to `pi`, `claude`, `codex`, or `agy`. The two review stages also carry a `policy`: `auto` (run when triggered), `required` (never `N/A`), or `skip` (explicit `N/A` allowed), `requiredForCompletion` (default `true`; setting `false` makes that role advisory without blocking completion, while at least one role must stay required), and `maxRounds` (`1`–`5`, default `3` — the independent per-role failed-round circuit-breaker limit).
-4. Call `pilot_status` to check active tasks in the same repository before dispatching.
+4. Call `pilot_status(cwd: "<project dir>")` to check active tasks of the same project before dispatching. Tasks from other projects are never returned.
 5. If routing is missing or wrong, update it with `pilot_config_set` (global) or edit the project `.agent-pilot.json`. Do not silently override configured engines.
 
 ### Step 2: Plan & Dispatch
@@ -65,25 +67,25 @@ description: >
 5. Optionally open `pilot_console` so the user can watch live tool calls and engine badges.
 
 ### Step 3: Monitor & Wait
-- For async fan-out (`wait: false`), block with `pilot_wait(taskIds, timeoutSeconds)` instead of polling in a tight loop.
-- Never trust exit status alone: the runner validates each engine's completion semantics (e.g. pi `stopReason === "stop"` and `agent_settled.aborted === false`). If `status` is `"failed"` or `"stopped"`, inspect `pilot_status(taskId)` (timeline `events` + `stderrTail`) before deciding to resume or abort.
+- For async fan-out (`wait: false`), block with `pilot_wait(cwd, taskIds, timeoutSeconds)` instead of polling in a tight loop.
+- Never trust exit status alone: the runner validates each engine's completion semantics (e.g. pi `stopReason === "stop"` and `agent_settled.aborted === false`). If `status` is `"failed"` or `"stopped"`, inspect `pilot_status(cwd, taskId)` (timeline `events` + `stderrTail`) before deciding to resume or abort.
 - **Handle `status === "blocked"` (needs input)**:
   - Never treat `"blocked"` as completed, and never proceed to Step 4 self-check or review while a task is blocked.
   - Immediately surface `task.blocked` to the user: `reason`, `question`, `options`, and `affectedFiles`. Prefer `ask_question` when the block provides clear discrete `options`.
-  - Resume the **same** worker session with `pilot_resume(taskId, message: "<user's decision>")` — do not dispatch a fresh task, and do not answer on the user's behalf.
+  - Resume the **same** worker session with `pilot_resume(taskId, cwd, message: "<user's decision>")` — do not dispatch a fresh task, and do not answer on the user's behalf.
 - `pilot_stop` cleanly terminates a runaway worker (`SIGTERM`, then `SIGKILL` fallback).
 
 ### Step 4: Controller Self-Check (Before Review)
 Never forward sloppy output into independent review:
-1. Call `pilot_diff(taskId, includePatch: true)` and check:
+1. Call `pilot_diff(taskId, cwd, includePatch: true)` and check:
    - `forbiddenViolations` MUST be empty;
    - all changed files match the intended scope.
 2. Run the project's `verificationCommand` (build / typecheck / tests) yourself in the task's `workdir` **after** the final edit. Previous test output is stale.
-3. Commit changes cleanly on the `agent-pilot/<taskId>` branch via `pilot_commit(taskId, message)` before recording any review; never leave stray uncommitted or untracked files for the review gate to consume.
+3. Commit changes cleanly on the `agent-pilot/<taskId>` branch via `pilot_commit(taskId, cwd, message)` before recording any review; never leave stray uncommitted or untracked files for the review gate to consume.
 
 ### Step 5: Two-Stage Review Evidence Gate (Kander-inspired)
 
-**Pre-review commit gate**: for worktree-backed tasks, `pilot_record_pmqa` / `pilot_record_security` (`PASS` / `FAIL`) refuse to run while the worktree is dirty. Commit the exact snapshot via `pilot_commit(taskId, message)` first so each round's `reviewedCommit` matches the audited commit; after rework, commit the new snapshot again before the incremental re-review.
+**Pre-review commit gate**: for worktree-backed tasks, `pilot_record_pmqa` / `pilot_record_security` (`PASS` / `FAIL`) refuse to run while the worktree is dirty. Commit the exact snapshot via `pilot_commit(taskId, cwd, message)` first so each round's `reviewedCommit` matches the audited commit; after rework, commit the new snapshot again before the incremental re-review.
 
 Independent review is a **two-key evidence gate**, not a single pass/fail opinion. `PMQA` (Stage 1) and `Security` (Stage 2) are separately accounted for, and neither may ever be silently skipped.
 
@@ -118,7 +120,7 @@ or whenever the user requests it. The Security reviewer traces untrusted inputs 
 
 #### Two-Key Explicit Accounting
 Neither role may disappear from the record:
-- If a role is genuinely not triggered/applicable **and not required**, record it explicitly with its own tool: `pilot_record_pmqa(taskId, verdict: "N/A", summary: "N/A: <concrete reason>")` or `pilot_record_security(taskId, verdict: "N/A", summary: "N/A: <concrete reason>")`.
+- If a role is genuinely not triggered/applicable **and not required**, record it explicitly with its own tool: `pilot_record_pmqa(taskId, cwd, verdict: "N/A", summary: "N/A: <concrete reason>")` or `pilot_record_security(taskId, cwd, verdict: "N/A", summary: "N/A: <concrete reason>")`.
 - `N/A` requires a non-empty reason and cannot carry `findings` or `nonBlocking` items.
 - The backend rejects `Security: N/A` when `securityTriggered === true` or `review.security.policy === "required"`, and when the Security `N/A` predates a required PMQA round — do not attempt to bypass this; run the Security stage instead.
 
@@ -154,12 +156,12 @@ The final report to the user MUST list every entry in `reviewGate.unresolvedItem
 1. If a role's latest verdict is `FAIL`, rework only that role's Must-fix items first:
    - If **all** Must-fix items are purely mechanical (`documentation`, `dead-code`, or `redundant-test`), fix them directly (or have the original worker fix them), verify the mechanical evidence yourself, and record a fresh round without re-running the full reviewer.
    - Otherwise rework on the engine that wrote the code:
-     - **CLI-authored task** → `pilot_resume(taskId, message: ...)` with exact `[ID] file:line`, trigger condition, and expected fix, plus a requirement to re-run `verificationCommand` (optionally `tier: "large"` to escalate complex rework).
+     - **CLI-authored task** → `pilot_resume(taskId, cwd, message: ...)` with exact `[ID] file:line`, trigger condition, and expected fix, plus a requirement to re-run `verificationCommand` (optionally `tier: "large"` to escalate complex rework).
      - **AGY-authored task** → fix natively in a fresh `agy` subagent on the same configured `Model`; do not hand AGY code to a CLI worker silently.
    - Re-run Step 4 self-check, then run an **incremental re-review** on `lastReviewedCommit..HEAD` of the failing role only (PMQA re-review for PMQA findings via `pilot_record_pmqa`, Security re-review for Security findings via `pilot_record_security`). Never re-audit untouched code, never reopen a passed role for another role's fixes, and never let Security-only fixes reopen a passed PMQA. Record the new round with the same role-specific tool, then re-read `reviewGate`.
 2. **Circuit Breaker (per role, configurable 1–5 rounds)**: If `reviewGate.circuitBreakerHit` is true (a role reached its `maxRounds` limit — `maxPmqaRounds` for PMQA or `maxSecurityRounds` for Security, configured via `review.pmqa.maxRounds` / `review.security.maxRounds`), stop immediately and ask the user whether to: escalate to a stronger engine/model (e.g. switch the tier to `large` on `claude` or `codex`), accept with documented risk, or take over manually. Documented acceptance is the only path that may close the gate with an unresolved risk.
 3. **Hard closure check before wrap-up**: re-read `reviewGate` from `pilot_status` / `pilot_diff`. Proceed only when `reviewGate.closed === true` (i.e. every role in `reviewGate.requiredRoles` is closed); otherwise follow `reviewGate.nextAction`, and if a role is genuinely not applicable record the explicit `N/A` first. An advisory role (`requiredForCompletion: false`) is reported but does not block closure.
 4. **Integrate & cleanup**: once `reviewGate.closed === true`, integrate the branch with `pilot_merge`:
-   - **Local integration (default)**: `pilot_merge(taskId, strategy: "merge" | "squash" | "ff-only", cleanup: true)` merges the task branch into the target branch and removes the worktree + `agent-pilot/<taskId>` branch.
-   - **Opt-in remote**: `pilot_merge(taskId, push: true)` pushes the target branch; `pilot_merge(taskId, createPr: true, push: true)` opens a GitHub PR. Push / PR creation are strictly opt-in and **never force-push**.
+   - **Local integration (default)**: `pilot_merge(taskId, cwd, strategy: "merge" | "squash" | "ff-only", cleanup: true)` merges the task branch into the target branch and removes the worktree + `agent-pilot/<taskId>` branch.
+   - **Opt-in remote**: `pilot_merge(taskId, cwd, push: true)` pushes the target branch; `pilot_merge(taskId, cwd, createPr: true, push: true)` opens a GitHub PR. Push / PR creation are strictly opt-in and **never force-push**.
    Then report final changed files, the exact verification commands with exit codes and test counts, reviewer engine/model per role and round, the independent per-role verdicts (`PMQA` + `Security`), and every entry from `reviewGate.unresolvedItems` — including findings from advisory roles.

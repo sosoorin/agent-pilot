@@ -13,6 +13,7 @@ import {
 } from "./config.js";
 import {
   assertWorktreeOnTaskBranch,
+  canonicalizeExistingPath,
   cleanupWorktree,
   commitWorktreeChanges,
   computeDiff,
@@ -25,6 +26,7 @@ import {
   mergeWorktreeBranch,
   pushBranch,
 } from "./git.js";
+import { assertSafeProjectId, resolveProject } from "./project.js";
 import { getCliAdapter, listAllEngines, type CliAdapter } from "./adapters/registry.js";
 import { BLOCKED_SENTINEL, parseBlockedResponse } from "./blocked.js";
 import type { EngineInfo } from "./adapters/types.js";
@@ -38,6 +40,7 @@ import type {
   ExecutionEngine,
   MergeStrategy,
   ModelTier,
+  ProjectIdentity,
   ReviewGateSummary,
   ReviewRound,
   ReviewWhitelistResult,
@@ -70,7 +73,17 @@ export interface DispatchParams {
   brief: BriefInput;
 }
 
-export interface ResumeParams {
+/**
+ * Optional project-ownership guard for task-scoped operations: pass `cwd`
+ * (resolved to a canonical project) or `projectId`; omit both for legacy
+ * unscoped lookups.
+ */
+export interface TaskScope {
+  cwd?: string;
+  projectId?: string;
+}
+
+export interface ResumeParams extends TaskScope {
   taskId: string;
   message: string;
   tier?: ModelTier;
@@ -231,8 +244,12 @@ export class AgentRunner {
     this.store = store;
   }
 
-  isRunning(taskId: string): boolean {
-    return this.active.has(taskId);
+  /**
+   * Active-process handles are keyed by `projectId:taskId` so two projects can
+   * never collide on an active run of the same task id.
+   */
+  private activeKey(projectId: string, taskId: string): string {
+    return `${projectId}:${taskId}`;
   }
 
   /** Adapter for a CLI engine (throws for the host-only `agy` engine). */
@@ -264,16 +281,55 @@ export class AgentRunner {
     return { config, globalPath: effective.globalPath };
   }
 
+  /** Resolves the canonical Kander-style project identity for a `cwd`. */
+  resolveProjectScope(cwd: string): ProjectIdentity {
+    return resolveProject(cwd);
+  }
+
+  /**
+   * Strict Kander-style project-ownership guard: when `scope.cwd` is given the
+   * task must live in `cwd`'s project; when only `scope.projectId` is given
+   * the task must live in that project. Cross-project hits are reported
+   * without leaking the other project's name or path.
+   */
+  assertTaskInProject(taskId: string, scope: TaskScope = {}): TaskRecord {
+    if (typeof scope.cwd === "string" && scope.cwd.trim().length > 0) {
+      const project = resolveProject(scope.cwd);
+      const task = this.store.getTaskInProject(project.projectId, taskId);
+      if (task) return task;
+      if (this.store.getTask(taskId)) {
+        throw new Error(
+          `Task "${taskId}" does not belong to project "${project.projectName}" (${project.projectRoot}).`,
+        );
+      }
+      throw new Error(`Task not found: ${taskId}`);
+    }
+    if (typeof scope.projectId === "string" && scope.projectId.length > 0) {
+      assertSafeProjectId(scope.projectId);
+      const task = this.store.getTaskInProject(scope.projectId, taskId);
+      if (task) return task;
+      if (this.store.getTask(taskId)) {
+        const meta = this.store.getProject(scope.projectId);
+        throw new Error(
+          `Task "${taskId}" does not belong to project "${
+            meta?.projectName ?? scope.projectId
+          }" (${meta?.projectRoot ?? "unknown project root"}).`,
+        );
+      }
+      throw new Error(`Task not found: ${taskId}`);
+    }
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    return task;
+  }
+
   private fallbackAutoModel(engine: CliEngine): string {
     return getCliAdapter(engine).fallbackAutoModel();
   }
 
   async dispatch(params: DispatchParams): Promise<TaskRecord> {
-    const cwd = path.resolve(params.cwd);
-    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-      throw new Error(`Working directory does not exist: ${cwd}`);
-    }
-
+    const cwd = canonicalizeExistingPath(path.resolve(params.cwd));
+    const project = resolveProject(cwd);
     const taskId = makeTaskId(params.title);
     const repo = inspectRepo(cwd);
     const effective = loadEffectiveConfig(this.store.dataDir, repo.repoRoot);
@@ -319,7 +375,7 @@ export class AgentRunner {
     const allowedFiles = params.brief.allowedFiles ?? [];
     const forbiddenFiles = params.brief.forbiddenFiles ?? [];
     const overlapWarnings = findOverlappingActiveTasks(
-      this.store.listTasks(),
+      this.store.listTasks(project.projectId),
       repo.repoRoot,
       cwd,
       allowedFiles,
@@ -329,7 +385,12 @@ export class AgentRunner {
     let worktreePath: string | undefined;
     let branch: string | undefined;
     if (useWorktree && repo.repoRoot && repo.headCommit) {
-      const wt = createWorktree(repo.repoRoot, repo.headCommit, taskId, this.store.worktreesRoot);
+      const wt = createWorktree(
+        repo.repoRoot,
+        repo.headCommit,
+        taskId,
+        this.store.projectWorktreesRoot(project.projectId),
+      );
       worktreePath = wt.worktreePath;
       branch = wt.branch;
     }
@@ -348,6 +409,9 @@ export class AgentRunner {
       createdAt: now,
       updatedAt: now,
       cwd,
+      projectId: project.projectId,
+      projectName: project.projectName,
+      projectRoot: project.projectRoot,
       worktree: useWorktree,
       worktreePath,
       branch,
@@ -364,7 +428,7 @@ export class AgentRunner {
       thinking: target.thinking,
       isolateContext,
       keepProjectContext,
-      sessionDir: this.store.sessionsDir(taskId),
+      sessionDir: this.store.sessionsDir(taskId, project.projectId),
       taskKind: params.brief.taskKind ?? "feature",
       allowedFiles,
       forbiddenFiles,
@@ -410,22 +474,24 @@ export class AgentRunner {
     );
 
     if (params.wait === false) {
-      return this.store.getTask(taskId)!;
+      return this.store.getTask(taskId, project.projectId)!;
     }
-    return this.awaitWithTimeout(taskId, proc.completionPromise, params.waitTimeoutSeconds ?? 300);
+    return this.awaitWithTimeout(
+      taskId,
+      proc.completionPromise,
+      params.waitTimeoutSeconds ?? 300,
+      project.projectId,
+    );
   }
 
   async resume(params: ResumeParams): Promise<TaskRecord> {
-    if (this.active.has(params.taskId)) {
+    const task = this.assertTaskInProject(params.taskId, params);
+    if (this.active.has(this.activeKey(task.projectId, params.taskId))) {
       throw new Error(
         `Task "${params.taskId}" is currently running. Stop it or wait for it to finish before resuming.`,
       );
     }
 
-    const task = this.store.getTask(params.taskId);
-    if (!task) {
-      throw new Error(`Task not found: ${params.taskId}`);
-    }
     const workdir = task.worktreePath ?? task.cwd;
     if (!fs.existsSync(workdir)) {
       throw new Error(`Task working directory no longer exists: ${workdir}`);
@@ -462,12 +528,16 @@ export class AgentRunner {
       modelSource = resolved.modelSource;
       thinking = resolved.thinking;
 
-      this.store.updateTask(task.taskId, (t) => {
-        t.model = model;
-        t.modelTier = modelTier;
-        t.modelSource = modelSource;
-        t.thinking = thinking;
-      });
+      this.store.updateTask(
+        task.taskId,
+        (t) => {
+          t.model = model;
+          t.modelTier = modelTier;
+          t.modelSource = modelSource;
+          t.thinking = thinking;
+        },
+        task.projectId,
+      );
     }
 
     const proc = this.guardSpawn(
@@ -488,22 +558,39 @@ export class AgentRunner {
     );
 
     if (params.wait === false) {
-      return this.store.getTask(params.taskId)!;
+      return this.store.getTask(params.taskId, task.projectId)!;
     }
     return this.awaitWithTimeout(
       params.taskId,
       proc.completionPromise,
       params.waitTimeoutSeconds ?? 300,
+      task.projectId,
     );
   }
 
   async waitForTasks(
     taskIds: string[],
     timeoutSeconds = 300,
+    scope: TaskScope = {},
   ): Promise<{ tasks: TaskRecord[]; timedOut: boolean }> {
+    // Ownership is asserted for EVERY task before any waiting happens.
+    for (const taskId of taskIds) {
+      this.assertTaskInProject(taskId, scope);
+    }
+    let resolvedProjectId: string | undefined;
+    if (typeof scope.cwd === "string" && scope.cwd.trim().length > 0) {
+      resolvedProjectId = resolveProject(scope.cwd).projectId;
+    } else if (typeof scope.projectId === "string" && scope.projectId.length > 0) {
+      resolvedProjectId = scope.projectId;
+    }
+    const records = taskIds.map((id) => this.store.getTask(id, resolvedProjectId));
     const deadline = Date.now() + timeoutSeconds * 1000;
-    const pending = taskIds
-      .map((id) => this.active.get(id)?.completionPromise)
+    const pending = records
+      .map((record, index) =>
+        record
+          ? this.active.get(this.activeKey(record.projectId, taskIds[index]))?.completionPromise
+          : undefined,
+      )
       .filter((p): p is Promise<TaskRecord> => Boolean(p));
 
     let timedOut = false;
@@ -517,17 +604,17 @@ export class AgentRunner {
       timedOut = res === sentinel;
     }
 
+    // Re-read AFTER waiting so settled runs report their final status.
     const tasks = taskIds
-      .map((id) => this.store.getTask(id))
+      .map((id) => this.store.getTask(id, resolvedProjectId))
       .filter((t): t is TaskRecord => Boolean(t));
     return { tasks, timedOut };
   }
 
-  async stopTask(taskId: string): Promise<TaskRecord> {
-    const activeProc = this.active.get(taskId);
+  async stopTask(taskId: string, scope: TaskScope = {}): Promise<TaskRecord> {
+    const existing = this.assertTaskInProject(taskId, scope);
+    const activeProc = this.active.get(this.activeKey(existing.projectId, taskId));
     if (!activeProc) {
-      const existing = this.store.getTask(taskId);
-      if (!existing) throw new Error(`Task not found: ${taskId}`);
       return existing;
     }
 
@@ -547,18 +634,17 @@ export class AgentRunner {
     return activeProc.completionPromise;
   }
 
-  getDiff(taskId: string, includePatch = false): DiffSummary {
-    const task = this.store.getTask(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
+  getDiff(taskId: string, includePatch = false, scope: TaskScope = {}): DiffSummary {
+    const task = this.assertTaskInProject(taskId, scope);
     return computeDiff(task, { includePatch });
   }
 
   recordReview(
     taskId: string,
     review: Omit<ReviewRound, "round" | "recordedAt">,
+    scope: TaskScope = {},
   ): { task: TaskRecord; circuitBreakerHit: boolean; reviewGate: ReviewGateSummary } {
-    const existing = this.store.getTask(taskId);
-    if (!existing) throw new Error(`Task not found: ${taskId}`);
+    const existing = this.assertTaskInProject(taskId, scope);
 
     // Pre-review commit gate: a worktree-backed task must be cleanly committed
     // on its own task branch before a PASS/FAIL round, so `reviewedCommit` is
@@ -600,15 +686,19 @@ export class AgentRunner {
     const whitelist = computeDiff(existing).reviewWhitelist;
     validateReviewRecord(existing, effective.config, effectiveReview, whitelist);
 
-    const updated = this.store.updateTask(taskId, (task) => {
-      // Round numbers are per role (1..n within PMQA or Security), not global.
-      const nextRound = task.reviews.filter((r) => r.role === effectiveReview.role).length + 1;
-      task.reviews.push({
-        ...effectiveReview,
-        round: nextRound,
-        recordedAt: new Date().toISOString(),
-      });
-    });
+    const updated = this.store.updateTask(
+      taskId,
+      (task) => {
+        // Round numbers are per role (1..n within PMQA or Security), not global.
+        const nextRound = task.reviews.filter((r) => r.role === effectiveReview.role).length + 1;
+        task.reviews.push({
+          ...effectiveReview,
+          round: nextRound,
+          recordedAt: new Date().toISOString(),
+        });
+      },
+      existing.projectId,
+    );
 
     const reviewGate = evaluateReviewGate(updated, effective.config, whitelist);
     return { task: updated, circuitBreakerHit: reviewGate.circuitBreakerHit, reviewGate };
@@ -621,9 +711,8 @@ export class AgentRunner {
   }
 
   /** Inspect a task's Git lifecycle state by id. */
-  getGitState(taskId: string): TaskGitState {
-    const task = this.store.getTask(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
+  getGitState(taskId: string, scope: TaskScope = {}): TaskGitState {
+    const task = this.assertTaskInProject(taskId, scope);
     return inspectTaskGitState(task);
   }
 
@@ -636,12 +725,12 @@ export class AgentRunner {
   commitTask(
     taskId: string,
     params: { message: string; paths?: string[] },
+    scope: TaskScope = {},
   ): { task: TaskRecord; commitSha: string; branch?: string; gitState: TaskGitState; diff: DiffSummary } {
-    if (this.active.has(taskId)) {
+    const task = this.assertTaskInProject(taskId, scope);
+    if (this.active.has(this.activeKey(task.projectId, taskId))) {
       throw new Error(`Cannot commit while task "${taskId}" is still running. Stop it first.`);
     }
-    const task = this.store.getTask(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
     if (!task.isGitRepo || !task.worktree || !task.worktreePath) {
       throw new Error(
         `Task "${taskId}" is not a worktree-backed Git task; pilot_commit requires worktree isolation.`,
@@ -667,9 +756,9 @@ export class AgentRunner {
       timestamp: new Date().toISOString(),
       kind: "system",
       message: `Committed ${commitSha.slice(0, 8)} on ${task.branch}: ${summary}`,
-    });
+    }, task.projectId);
 
-    const updated = this.store.getTask(taskId)!;
+    const updated = this.store.getTask(taskId, task.projectId)!;
     const gitState = inspectTaskGitState(updated);
     return { task: updated, commitSha, branch: task.branch, gitState, diff };
   }
@@ -678,6 +767,7 @@ export class AgentRunner {
   mergeTask(
     taskId: string,
     params: MergeTaskParams = {},
+    scope: TaskScope = {},
   ): {
     task: TaskRecord;
     mode: "merge" | "pr";
@@ -692,11 +782,10 @@ export class AgentRunner {
     gitState: TaskGitState;
     reviewGate: ReviewGateSummary;
   } {
-    if (this.active.has(taskId)) {
+    const task = this.assertTaskInProject(taskId, scope);
+    if (this.active.has(this.activeKey(task.projectId, taskId))) {
       throw new Error(`Cannot merge while task "${taskId}" is still running. Stop it first.`);
     }
-    const task = this.store.getTask(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
     if (!task.isGitRepo || !task.worktree || !task.repoRoot || !task.worktreePath || !task.branch) {
       throw new Error(`Task "${taskId}" is not a mergeable worktree-backed Git task.`);
     }
@@ -834,18 +923,22 @@ export class AgentRunner {
         draft: params.prDraft,
       });
 
-      this.store.updateTask(taskId, (t) => {
-        t.pushedAt = now;
-        t.pushedRemote = remote;
-        t.pushedBranch = task.branch;
-        t.prUrl = prUrl;
-      });
+      this.store.updateTask(
+        taskId,
+        (t) => {
+          t.pushedAt = now;
+          t.pushedRemote = remote;
+          t.pushedBranch = task.branch;
+          t.prUrl = prUrl;
+        },
+        task.projectId,
+      );
       this.store.appendEvent(taskId, {
         seq: Date.now(),
         timestamp: now,
         kind: "system",
         message: `Pushed ${task.branch} to ${remote} and opened PR: ${prUrl}`,
-      });
+      }, task.projectId);
 
       if (params.cleanup === true) {
         const res = cleanupWorktree(task.repoRoot, task.worktreePath, task.branch, {
@@ -854,12 +947,16 @@ export class AgentRunner {
         });
         removedWorktree = res.removedWorktree;
         deletedBranch = res.deletedBranch;
-        this.store.updateTask(taskId, (t) => {
-          t.cleanedUpAt = new Date().toISOString();
-        });
+        this.store.updateTask(
+          taskId,
+          (t) => {
+            t.cleanedUpAt = new Date().toISOString();
+          },
+          task.projectId,
+        );
       }
 
-      const updated = this.store.getTask(taskId)!;
+      const updated = this.store.getTask(taskId, task.projectId)!;
       return {
         task: updated,
         mode: "pr",
@@ -892,35 +989,43 @@ export class AgentRunner {
       commitMessage,
     });
 
-    this.store.updateTask(taskId, (t) => {
-      t.mergedAt = now;
-      t.mergeCommit = mergeResult.mergeCommit;
-      t.mergeStrategy = mergeResult.strategy;
-      t.mergedIntoBranch = mergeResult.targetBranch;
-    });
+    this.store.updateTask(
+      taskId,
+      (t) => {
+        t.mergedAt = now;
+        t.mergeCommit = mergeResult.mergeCommit;
+        t.mergeStrategy = mergeResult.strategy;
+        t.mergedIntoBranch = mergeResult.targetBranch;
+      },
+      task.projectId,
+    );
     this.store.appendEvent(taskId, {
       seq: Date.now(),
       timestamp: now,
       kind: "system",
       message: `Merged ${task.branch} into ${mergeResult.targetBranch} (${mergeResult.strategy}) as ${mergeResult.mergeCommit.slice(0, 8)}`,
-    });
+    }, task.projectId);
 
     let pushedRemote: string | undefined;
     let pushedBranch: string | undefined;
     if (params.push === true) {
       const remote = params.remote ?? "origin";
       pushBranch(task.repoRoot, remote, mergeResult.targetBranch, false);
-      this.store.updateTask(taskId, (t) => {
-        t.pushedAt = now;
-        t.pushedRemote = remote;
-        t.pushedBranch = mergeResult.targetBranch;
-      });
+      this.store.updateTask(
+        taskId,
+        (t) => {
+          t.pushedAt = now;
+          t.pushedRemote = remote;
+          t.pushedBranch = mergeResult.targetBranch;
+        },
+        task.projectId,
+      );
       this.store.appendEvent(taskId, {
         seq: Date.now(),
         timestamp: now,
         kind: "system",
         message: `Pushed ${mergeResult.targetBranch} to ${remote}`,
-      });
+      }, task.projectId);
       pushedRemote = remote;
       pushedBranch = mergeResult.targetBranch;
     }
@@ -933,12 +1038,16 @@ export class AgentRunner {
       });
       removedWorktree = res.removedWorktree;
       deletedBranch = res.deletedBranch;
-      this.store.updateTask(taskId, (t) => {
-        t.cleanedUpAt = new Date().toISOString();
-      });
+      this.store.updateTask(
+        taskId,
+        (t) => {
+          t.cleanedUpAt = new Date().toISOString();
+        },
+        task.projectId,
+      );
     }
 
-    const updated = this.store.getTask(taskId)!;
+    const updated = this.store.getTask(taskId, task.projectId)!;
     return {
       task: updated,
       mode: "merge",
@@ -957,12 +1066,12 @@ export class AgentRunner {
   cleanupTask(
     taskId: string,
     options: { deleteBranch?: boolean; force?: boolean } = {},
+    scope: TaskScope = {},
   ): { task: TaskRecord; removedWorktree: boolean; deletedBranch: boolean } {
-    if (this.active.has(taskId)) {
+    const task = this.assertTaskInProject(taskId, scope);
+    if (this.active.has(this.activeKey(task.projectId, taskId))) {
       throw new Error(`Cannot clean up running task "${taskId}". Stop it first.`);
     }
-    const task = this.store.getTask(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
 
     if (!options.force && task.status === "completed" && task.reviews.length > 0) {
       // Fail closed: computeDiff() throws if the diff cannot be inspected, and
@@ -985,9 +1094,13 @@ export class AgentRunner {
       deletedBranch = res.deletedBranch;
     }
 
-    const updated = this.store.updateTask(taskId, (t) => {
-      t.cleanedUpAt = new Date().toISOString();
-    });
+    const updated = this.store.updateTask(
+      taskId,
+      (t) => {
+        t.cleanedUpAt = new Date().toISOString();
+      },
+      task.projectId,
+    );
     return { task: updated, removedWorktree, deletedBranch };
   }
 
@@ -995,9 +1108,10 @@ export class AgentRunner {
     taskId: string,
     completionPromise: Promise<TaskRecord>,
     waitTimeoutSeconds: number,
+    projectId?: string,
   ): Promise<TaskRecord> {
     if (waitTimeoutSeconds <= 0) {
-      return this.store.getTask(taskId)!;
+      return this.store.getTask(taskId, projectId)!;
     }
     const sentinel = Symbol("wait-timeout");
     const outcome = await Promise.race([
@@ -1007,7 +1121,7 @@ export class AgentRunner {
       ),
     ]);
     if (outcome === sentinel) {
-      return this.store.getTask(taskId)!;
+      return this.store.getTask(taskId, projectId)!;
     }
     return outcome;
   }
@@ -1017,17 +1131,21 @@ export class AgentRunner {
       return spawnFn();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.store.updateTask(task.taskId, (t) => {
-        t.status = "failed";
-        t.lastError = message;
-        t.blocked = undefined;
-        const run = t.runs[t.runs.length - 1];
-        if (run && run.status === "running") {
-          run.status = "failed";
-          run.endedAt = new Date().toISOString();
-          run.failureReason = message;
-        }
-      });
+      this.store.updateTask(
+        task.taskId,
+        (t) => {
+          t.status = "failed";
+          t.lastError = message;
+          t.blocked = undefined;
+          const run = t.runs[t.runs.length - 1];
+          if (run && run.status === "running") {
+            run.status = "failed";
+            run.endedAt = new Date().toISOString();
+            run.failureReason = message;
+          }
+        },
+        task.projectId,
+      );
       throw err;
     }
   }
@@ -1078,32 +1196,36 @@ export class AgentRunner {
     const runNumber = task.runs.length + 1;
     const startedAt = new Date().toISOString();
 
-    this.store.updateTask(task.taskId, (t) => {
-      t.status = "running";
-      t.lastError = undefined;
-      t.blocked = undefined;
-      t.runs.push({
-        runNumber,
-        kind: opts.kind,
-        engine,
-        startedAt,
-        status: "running",
-        model: opts.model,
-        modelTier: opts.modelTier,
-        modelSource: opts.modelSource,
-        thinking: opts.thinking,
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          costTotal: 0,
-        },
-        toolCallCount: 0,
-        toolErrorCount: 0,
-      });
-    });
+    this.store.updateTask(
+      task.taskId,
+      (t) => {
+        t.status = "running";
+        t.lastError = undefined;
+        t.blocked = undefined;
+        t.runs.push({
+          runNumber,
+          kind: opts.kind,
+          engine,
+          startedAt,
+          status: "running",
+          model: opts.model,
+          modelTier: opts.modelTier,
+          modelSource: opts.modelSource,
+          thinking: opts.thinking,
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            costTotal: 0,
+          },
+          toolCallCount: 0,
+          toolErrorCount: 0,
+        });
+      },
+      task.projectId,
+    );
 
     const child = spawn(spec.binary, spec.argv, {
       cwd: workdir,
@@ -1119,14 +1241,14 @@ export class AgentRunner {
     };
 
     const parser = adapter.createParser();
-    const stderrStream = fs.createWriteStream(this.store.stderrPath(task.taskId), { flags: "a" });
+    const stderrStream = fs.createWriteStream(this.store.stderrPath(task.taskId, task.projectId), { flags: "a" });
     child.stderr.pipe(stderrStream);
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
       const entry = parser.feedLine(line);
       if (entry) {
-        this.store.appendEvent(task.taskId, entry);
+        this.store.appendEvent(task.taskId, entry, task.projectId);
       }
     });
 
@@ -1154,7 +1276,7 @@ export class AgentRunner {
         clearTimeout(runtimeTimer);
         rl.close();
         stderrStream.end();
-        this.active.delete(task.taskId);
+        this.active.delete(this.activeKey(task.projectId, task.taskId));
 
         const summary = parser.getSummary();
         const outcome = spawnError
@@ -1178,31 +1300,35 @@ export class AgentRunner {
             : null;
         const finalStatus = blockedInfo ? "blocked" : outcome.status;
 
-        const updated = this.store.updateTask(task.taskId, (t) => {
-          t.status = finalStatus;
-          t.lastError = blockedInfo ? undefined : outcome.reason;
-          t.blocked = blockedInfo ?? undefined;
-          if (summary.sessionId) t.sessionId = summary.sessionId;
-          if (sessionFile) t.sessionFile = sessionFile;
+        const updated = this.store.updateTask(
+          task.taskId,
+          (t) => {
+            t.status = finalStatus;
+            t.lastError = blockedInfo ? undefined : outcome.reason;
+            t.blocked = blockedInfo ?? undefined;
+            if (summary.sessionId) t.sessionId = summary.sessionId;
+            if (sessionFile) t.sessionFile = sessionFile;
 
-          const run: RunRecord | undefined = t.runs[t.runs.length - 1];
-          if (run) {
-            run.endedAt = endedAt;
-            run.status = finalStatus;
-            run.blocked = blockedInfo ?? undefined;
-            run.exitCode = exitCode;
-            run.signal = signal;
-            run.stopReason = summary.lastStopReason;
-            run.settledAborted = summary.settledAborted;
-            run.failureReason = blockedInfo ? undefined : outcome.reason;
-            run.sessionId = summary.sessionId ?? t.sessionId;
-            run.sessionFile = sessionFile ?? t.sessionFile;
-            run.finalResponse = summary.finalResponse;
-            run.usage = summary.usage;
-            run.toolCallCount = summary.toolCallCount;
-            run.toolErrorCount = summary.toolErrorCount;
-          }
-        });
+            const run: RunRecord | undefined = t.runs[t.runs.length - 1];
+            if (run) {
+              run.endedAt = endedAt;
+              run.status = finalStatus;
+              run.blocked = blockedInfo ?? undefined;
+              run.exitCode = exitCode;
+              run.signal = signal;
+              run.stopReason = summary.lastStopReason;
+              run.settledAborted = summary.settledAborted;
+              run.failureReason = blockedInfo ? undefined : outcome.reason;
+              run.sessionId = summary.sessionId ?? t.sessionId;
+              run.sessionFile = sessionFile ?? t.sessionFile;
+              run.finalResponse = summary.finalResponse;
+              run.usage = summary.usage;
+              run.toolCallCount = summary.toolCallCount;
+              run.toolErrorCount = summary.toolErrorCount;
+            }
+          },
+          task.projectId,
+        );
 
         this.store.appendEvent(task.taskId, {
           seq: Date.now(),
@@ -1214,7 +1340,7 @@ export class AgentRunner {
             : outcome.status === "completed"
               ? `Run #${runNumber} (${engine}) completed (${summary.toolCallCount} tool calls)`
               : `Run #${runNumber} (${engine}) ${outcome.status}: ${outcome.reason ?? "unknown"}`,
-        });
+        }, task.projectId);
 
         resolve(updated);
       };
@@ -1223,7 +1349,7 @@ export class AgentRunner {
       child.on("close", (code, signal) => finalize(code, signal));
     });
 
-    this.active.set(task.taskId, activeState);
+    this.active.set(this.activeKey(task.projectId, task.taskId), activeState);
     return activeState;
   }
 }
