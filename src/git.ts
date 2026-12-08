@@ -4,7 +4,9 @@ import * as path from "node:path";
 import type {
   ChangedFileStat,
   DiffSummary,
+  MergeStrategy,
   ReviewWhitelistResult,
+  TaskGitState,
   TaskRecord,
 } from "./types.js";
 
@@ -32,6 +34,134 @@ function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; std
       stdout: typeof e.stdout === "string" ? e.stdout : e.stdout?.toString("utf8") ?? "",
       stderr: typeof e.stderr === "string" ? e.stderr : e.stderr?.toString("utf8") ?? e.message ?? "",
     };
+  }
+}
+
+/**
+ * Rejects unsafe Git branch names before they are passed to any subprocess
+ * argv array. Never used with shell interpolation.
+ */
+export function assertSafeGitRefName(ref: string, label: string, repoRoot?: string): void {
+  if (typeof ref !== "string" || ref.length === 0) {
+    throw new Error(`${label} must be a non-empty string.`);
+  }
+  if (ref.startsWith("-")) {
+    throw new Error(`${label} must not start with "-".`);
+  }
+  // A leading "+" would be parsed by `git push` as a force-push refspec.
+  if (ref.startsWith("+")) {
+    throw new Error(`${label} must not start with "+".`);
+  }
+  if (/[\u0000-\u001f\u007f\s]/.test(ref)) {
+    throw new Error(`${label} must not contain control or whitespace characters.`);
+  }
+  for (const bad of ["..", "@{", "~", "^", ":", "?", "*", "[", "\\"]) {
+    if (ref.includes(bad)) {
+      throw new Error(`${label} contains the invalid sequence "${bad}".`);
+    }
+  }
+  const checkRes = runGit(repoRoot ?? process.cwd(), ["check-ref-format", "--branch", ref]);
+  if (!checkRes.ok) {
+    throw new Error(`${label} is not a valid Git branch name: ${checkRes.stderr || checkRes.stdout}`);
+  }
+}
+
+/** Returns the branch checked out in `workdir`, or "HEAD" when detached. */
+export function getCheckedOutBranch(workdir: string): string | undefined {
+  const res = runGit(workdir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (!res.ok) return undefined;
+  const branch = res.stdout.trim();
+  return branch ? branch : undefined;
+}
+
+/**
+ * Fails closed unless the worktree is checked out on the expected task branch
+ * AND that branch ref resolves to the current HEAD commit. Prevents auditing
+ * or merging a commit that does not actually belong to `agent-pilot/<taskId>`
+ * (e.g. a detached HEAD, or a manually switched branch).
+ */
+export function assertWorktreeOnTaskBranch(
+  workdir: string,
+  expectedBranch: string | undefined,
+): void {
+  if (!expectedBranch) {
+    throw new Error(
+      "Cannot verify the worktree branch: the task has no expected branch recorded.",
+    );
+  }
+  assertSafeGitRefName(expectedBranch, "Expected task branch", workdir);
+
+  const current = getCheckedOutBranch(workdir);
+  if (!current) {
+    throw new Error(`Cannot resolve the checked-out branch of worktree ${workdir}.`);
+  }
+  if (current === "HEAD") {
+    throw new Error(
+      `Worktree ${workdir} is on a detached HEAD; it must stay checked out on task branch "${expectedBranch}". Check the branch out again before committing, reviewing, or merging.`,
+    );
+  }
+  if (current !== expectedBranch) {
+    throw new Error(
+      `Worktree ${workdir} is on branch "${current}" but the task branch is "${expectedBranch}". Check "${expectedBranch}" out again before committing, reviewing, or merging.`,
+    );
+  }
+
+  const headRes = runGit(workdir, ["rev-parse", "HEAD"]);
+  const branchRes = runGit(workdir, ["rev-parse", `refs/heads/${expectedBranch}`]);
+  if (!headRes.ok || !branchRes.ok) {
+    throw new Error(
+      `Cannot resolve HEAD and refs/heads/${expectedBranch} in worktree ${workdir}: ${headRes.stderr || branchRes.stderr || "unknown error"}`,
+    );
+  }
+  const headCommit = headRes.stdout.trim();
+  const branchCommit = branchRes.stdout.trim();
+  if (!headCommit || headCommit !== branchCommit) {
+    throw new Error(
+      `Worktree ${workdir} HEAD (${headCommit.slice(0, 8)}) does not match branch "${expectedBranch}" (${branchCommit.slice(0, 8)}). Re-check the task branch out before committing, reviewing, or merging.`,
+    );
+  }
+}
+
+/** Rejects remote names that could be misread as flags or option injection. */
+export function assertSafeRemoteName(remote: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(remote)) {
+    throw new Error(`Invalid Git remote name: ${JSON.stringify(remote)}.`);
+  }
+}
+
+/** Rejects empty/oversized/NUL-containing commit messages. */
+export function assertSafeCommitMessage(msg: string, label: string): void {
+  const trimmed = typeof msg === "string" ? msg.trim() : "";
+  if (!trimmed) {
+    throw new Error(`${label} must be a non-empty string.`);
+  }
+  if (trimmed.length > 4000) {
+    throw new Error(`${label} exceeds 4000 characters.`);
+  }
+  if (trimmed.includes("\0")) {
+    throw new Error(`${label} must not contain NUL bytes.`);
+  }
+}
+
+/** Rejects paths that are empty, absolute, flag-like, or escape the workdir. */
+export function assertSafeRelativePath(p: string, workdir: string): void {
+  if (typeof p !== "string" || p.length === 0) {
+    throw new Error("Path must be a non-empty string.");
+  }
+  if (p.includes("\0")) {
+    throw new Error("Path must not contain NUL bytes.");
+  }
+  if (p.startsWith("-")) {
+    throw new Error(`Path must not start with "-": ${p}`);
+  }
+  if (path.isAbsolute(p)) {
+    throw new Error(`Path must be relative to the workdir: ${p}`);
+  }
+  const root = path.resolve(workdir);
+  const resolved = path.resolve(root, p);
+  const rel = path.relative(root, resolved);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Path escapes the workdir: ${p}`);
   }
 }
 
@@ -236,14 +366,191 @@ function countFileLines(
   }
 }
 
+const HEX_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
+
+function resolveCommitObject(repoRoot: string, ref: string | undefined): string | undefined {
+  if (!ref || !HEX_COMMIT_RE.test(ref.trim())) return undefined;
+  const res = runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref.trim()}^{commit}`]);
+  const sha = res.ok ? res.stdout.trim() : "";
+  return /^[0-9a-f]{40}$/i.test(sha) ? sha : undefined;
+}
+
+function parseNameStatus(stdout: string): Map<string, ChangedFileStat["status"]> {
+  const statusMap = new Map<string, ChangedFileStat["status"]>();
+  for (const line of stdout.split("\n")) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    const code = parts[0]?.[0] ?? "M";
+    const filePath = parts[parts.length - 1] ?? "";
+    if (!filePath) continue;
+    const status: ChangedFileStat["status"] =
+      code === "A"
+        ? "added"
+        : code === "D"
+          ? "deleted"
+          : code === "R"
+            ? "renamed"
+            : "modified";
+    statusMap.set(filePath, status);
+  }
+  return statusMap;
+}
+
+function parseNumstatFiles(
+  numstatStdout: string,
+  statusMap: Map<string, ChangedFileStat["status"]>,
+  forbiddenPatterns: string[],
+): { files: ChangedFileStat[]; seen: Set<string> } {
+  const files: ChangedFileStat[] = [];
+  const seen = new Set<string>();
+  for (const line of numstatStdout.split("\n")) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const addedRaw = parts[0];
+    const deletedRaw = parts[1];
+    const filePath = parts.slice(2).join("\t");
+    const binary = addedRaw === "-" || deletedRaw === "-";
+    const added = binary ? 0 : Number.parseInt(addedRaw, 10) || 0;
+    const deleted = binary ? 0 : Number.parseInt(deletedRaw, 10) || 0;
+    const forbidden = matchesFilePattern(filePath, forbiddenPatterns);
+    seen.add(filePath);
+    files.push({
+      path: filePath,
+      added,
+      deleted,
+      binary,
+      status: statusMap.get(filePath) ?? "modified",
+      forbidden,
+    });
+  }
+  return { files, seen };
+}
+
+function computeCleanedWorktreeDiff(
+  task: TaskRecord,
+  fallbackWorkdir: string,
+  options: { includePatch?: boolean; maxPatchBytes?: number },
+): DiffSummary {
+  const repoRoot = task.repoRoot && fs.existsSync(task.repoRoot) ? task.repoRoot : undefined;
+  const baseSha = repoRoot ? resolveCommitObject(repoRoot, task.baseCommit) : undefined;
+
+  let reviewedSha: string | undefined;
+  if (repoRoot && Array.isArray(task.reviews)) {
+    for (let i = task.reviews.length - 1; i >= 0; i -= 1) {
+      const candidate = resolveCommitObject(repoRoot, task.reviews[i]?.reviewedCommit);
+      if (candidate) {
+        reviewedSha = candidate;
+        break;
+      }
+    }
+  }
+  const mergeSha = repoRoot ? resolveCommitObject(repoRoot, task.mergeCommit) : undefined;
+
+  let fromSha: string | undefined;
+  let toSha: string | undefined;
+  if (repoRoot && baseSha && reviewedSha) {
+    fromSha = baseSha;
+    toSha = reviewedSha;
+  } else if (repoRoot && mergeSha) {
+    if (task.mergeStrategy === "squash") {
+      const parentRes = runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${mergeSha}^1^{commit}`]);
+      const parentSha = parentRes.ok ? parentRes.stdout.trim() : "";
+      fromSha = /^[0-9a-f]{40}$/i.test(parentSha) ? parentSha : baseSha;
+    } else {
+      fromSha = baseSha;
+    }
+    toSha = mergeSha;
+  }
+
+  if (!repoRoot || !fromSha || !toSha) {
+    return {
+      taskId: task.taskId,
+      isGitRepo: true,
+      workdir: repoRoot ?? fallbackWorkdir,
+      baseCommit: task.baseCommit,
+      headCommit: toSha ?? mergeSha ?? reviewedSha,
+      files: [],
+      forbiddenViolations: [],
+      reviewWhitelist: evaluateReviewWhitelist([], task.taskKind),
+    };
+  }
+
+  const numstatRes = runGit(repoRoot, [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--numstat",
+    "--no-renames",
+    fromSha,
+    toSha,
+  ]);
+  const nameStatusRes = runGit(repoRoot, [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--name-status",
+    "--no-renames",
+    fromSha,
+    toSha,
+  ]);
+
+  if (!numstatRes.ok) {
+    return {
+      taskId: task.taskId,
+      isGitRepo: true,
+      workdir: repoRoot,
+      baseCommit: fromSha,
+      headCommit: toSha,
+      files: [],
+      forbiddenViolations: [],
+      reviewWhitelist: evaluateReviewWhitelist([], task.taskKind),
+    };
+  }
+
+  const statusMap = nameStatusRes.ok ? parseNameStatus(nameStatusRes.stdout) : new Map();
+  const { files } = parseNumstatFiles(numstatRes.stdout, statusMap, task.forbiddenFiles);
+  const forbiddenViolations = files.filter((f) => f.forbidden).map((f) => f.path);
+  const reviewWhitelist = evaluateReviewWhitelist(files, task.taskKind);
+
+  let patch: string | undefined;
+  let patchTruncated = false;
+  if (options.includePatch) {
+    const maxBytes = options.maxPatchBytes ?? 64 * 1024;
+    const patchRes = runGit(repoRoot, ["diff", fromSha, toSha]);
+    if (patchRes.ok) {
+      if (Buffer.byteLength(patchRes.stdout, "utf8") > maxBytes) {
+        patch = `${patchRes.stdout.slice(0, maxBytes)}\n... [patch truncated]`;
+        patchTruncated = true;
+      } else {
+        patch = patchRes.stdout;
+      }
+    }
+  }
+
+  return {
+    taskId: task.taskId,
+    isGitRepo: true,
+    workdir: repoRoot,
+    baseCommit: fromSha,
+    headCommit: toSha,
+    files,
+    forbiddenViolations,
+    reviewWhitelist,
+    patch,
+    patchTruncated,
+  };
+}
+
 export function computeDiff(
   task: TaskRecord,
   options: { includePatch?: boolean; maxPatchBytes?: number } = {},
 ): DiffSummary {
   const workdir = task.worktreePath ?? task.cwd;
-  const headCommit = task.isGitRepo ? getHeadCommit(workdir) : undefined;
 
   if (!task.isGitRepo || !task.baseCommit) {
+    const headCommit =
+      task.isGitRepo && fs.existsSync(workdir) ? getHeadCommit(workdir) : undefined;
     return {
       taskId: task.taskId,
       isGitRepo: false,
@@ -254,6 +561,20 @@ export function computeDiff(
       reviewWhitelist: evaluateReviewWhitelist([], task.taskKind),
     };
   }
+
+  // Once a worktree has been cleaned up, fall back to the immutable commit
+  // range in repoRoot (or an empty summary) instead of failing with ENOENT.
+  // If the directory vanished without cleanup, still fail closed with a clear error.
+  if (!fs.existsSync(workdir)) {
+    if (task.cleanedUpAt) {
+      return computeCleanedWorktreeDiff(task, workdir, options);
+    }
+    throw new Error(
+      `Task working directory no longer exists for task "${task.taskId}": ${workdir}`,
+    );
+  }
+
+  const headCommit = getHeadCommit(workdir);
 
   // `core.quotePath=false` keeps non-ASCII paths literal so pattern checks see
   // the real file name; `--no-renames` prevents a rename from hiding the new
@@ -295,50 +616,8 @@ export function computeDiff(
     );
   }
 
-  const statusMap = new Map<string, ChangedFileStat["status"]>();
-  if (nameStatusRes.ok) {
-    for (const line of nameStatusRes.stdout.split("\n")) {
-      if (!line.trim()) continue;
-      const parts = line.split("\t");
-      const code = parts[0]?.[0] ?? "M";
-      const filePath = parts[parts.length - 1] ?? "";
-      if (!filePath) continue;
-      const status: ChangedFileStat["status"] =
-        code === "A"
-          ? "added"
-          : code === "D"
-            ? "deleted"
-            : code === "R"
-              ? "renamed"
-              : "modified";
-      statusMap.set(filePath, status);
-    }
-  }
-
-  const files: ChangedFileStat[] = [];
-  const seen = new Set<string>();
-
-  for (const line of numstatRes.stdout.split("\n")) {
-    if (!line.trim()) continue;
-    const parts = line.split("\t");
-    if (parts.length < 3) continue;
-    const addedRaw = parts[0];
-    const deletedRaw = parts[1];
-    const filePath = parts.slice(2).join("\t");
-    const binary = addedRaw === "-" || deletedRaw === "-";
-    const added = binary ? 0 : Number.parseInt(addedRaw, 10) || 0;
-    const deleted = binary ? 0 : Number.parseInt(deletedRaw, 10) || 0;
-    const forbidden = matchesFilePattern(filePath, task.forbiddenFiles);
-    seen.add(filePath);
-    files.push({
-      path: filePath,
-      added,
-      deleted,
-      binary,
-      status: statusMap.get(filePath) ?? "modified",
-      forbidden,
-    });
-  }
+  const statusMap = nameStatusRes.ok ? parseNameStatus(nameStatusRes.stdout) : new Map();
+  const { files, seen } = parseNumstatFiles(numstatRes.stdout, statusMap, task.forbiddenFiles);
 
   for (const line of untrackedRes.stdout.split("\n")) {
     const filePath = line.trim();
@@ -387,11 +666,334 @@ export function computeDiff(
   };
 }
 
+/**
+ * Inspects a task's Git worktree for the pre-review commit gate, the merge
+ * gate, and the console. Always returns a complete `TaskGitState`; when the
+ * worktree no longer exists it falls back to persisted lifecycle metadata.
+ */
+export function inspectTaskGitState(task: TaskRecord): TaskGitState {
+  const persisted = {
+    mergedAt: task.mergedAt,
+    mergeCommit: task.mergeCommit,
+    mergeStrategy: task.mergeStrategy,
+    mergedIntoBranch: task.mergedIntoBranch,
+    pushedAt: task.pushedAt,
+    pushedRemote: task.pushedRemote,
+    pushedBranch: task.pushedBranch,
+    prUrl: task.prUrl,
+  };
+  const merged = Boolean(task.mergedAt);
+
+  if (!task.isGitRepo) {
+    return {
+      isGitRepo: false,
+      worktree: Boolean(task.worktree),
+      branch: task.branch,
+      baseBranch: task.baseBranch,
+      baseCommit: task.baseCommit,
+      dirty: false,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      aheadCount: 0,
+      readyForReview: false,
+      merged,
+      ...persisted,
+    };
+  }
+
+  const workdir = task.worktreePath ?? task.cwd;
+  if (!fs.existsSync(workdir)) {
+    return {
+      isGitRepo: true,
+      worktree: Boolean(task.worktree),
+      branch: task.branch,
+      baseBranch: task.baseBranch,
+      baseCommit: task.baseCommit,
+      dirty: false,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      aheadCount: 0,
+      readyForReview: false,
+      merged,
+      ...persisted,
+    };
+  }
+
+  const headCommit = getHeadCommit(workdir);
+  const statusRes = runGit(workdir, ["-c", "core.quotePath=false", "status", "--porcelain=v1"]);
+  if (!statusRes.ok) {
+    throw new Error(
+      `Failed to inspect git status for task "${task.taskId}" in ${workdir}: ${statusRes.stderr || statusRes.stdout}`,
+    );
+  }
+
+  let stagedCount = 0;
+  let unstagedCount = 0;
+  let untrackedCount = 0;
+  for (const line of statusRes.stdout.split("\n")) {
+    if (line.length < 2) continue;
+    const x = line[0];
+    const y = line[1];
+    if (x === "?" && y === "?") {
+      untrackedCount += 1;
+      continue;
+    }
+    if (x !== " ") stagedCount += 1;
+    if (y !== " ") unstagedCount += 1;
+  }
+  const dirty = stagedCount + unstagedCount + untrackedCount > 0;
+
+  let aheadCount = 0;
+  if (task.baseCommit) {
+    const aheadRes = runGit(workdir, ["rev-list", "--count", `${task.baseCommit}..HEAD`]);
+    if (aheadRes.ok) {
+      aheadCount = Number.parseInt(aheadRes.stdout.trim(), 10) || 0;
+    }
+  }
+
+  return {
+    isGitRepo: true,
+    worktree: Boolean(task.worktree),
+    branch: task.branch,
+    baseBranch: task.baseBranch,
+    baseCommit: task.baseCommit,
+    headCommit,
+    dirty,
+    stagedCount,
+    unstagedCount,
+    untrackedCount,
+    aheadCount,
+    readyForReview: !dirty && (task.worktree ? aheadCount > 0 : true),
+    merged,
+    ...persisted,
+  };
+}
+
+/** True when `ancestor` is an ancestor of (or equal to) `descendant`. */
+export function isAncestorCommit(cwd: string, ancestor: string, descendant: string): boolean {
+  const res = runGit(cwd, ["merge-base", "--is-ancestor", ancestor, descendant]);
+  return res.ok;
+}
+
+/** Stages and commits worktree changes, returning the new HEAD sha + summary. */
+export function commitWorktreeChanges(
+  workdir: string,
+  message: string,
+  paths?: string[],
+): { commitSha: string; summary: string } {
+  assertSafeCommitMessage(message, "Commit message");
+  if (paths !== undefined) {
+    for (const p of paths) assertSafeRelativePath(p, workdir);
+  }
+
+  if (paths && paths.length > 0) {
+    const addRes = runGit(workdir, ["add", "--", ...paths]);
+    if (!addRes.ok) {
+      throw new Error(`Failed to stage paths: ${addRes.stderr || addRes.stdout}`);
+    }
+  } else {
+    const addRes = runGit(workdir, ["add", "-A"]);
+    if (!addRes.ok) {
+      throw new Error(`Failed to stage changes: ${addRes.stderr || addRes.stdout}`);
+    }
+  }
+
+  const cachedRes = runGit(workdir, ["diff", "--cached", "--quiet"]);
+  if (cachedRes.ok) {
+    throw new Error("No changes to commit in worktree.");
+  }
+
+  const commitRes = runGit(workdir, ["commit", "-m", message]);
+  if (!commitRes.ok) {
+    throw new Error(`Failed to commit worktree changes: ${commitRes.stderr || commitRes.stdout}`);
+  }
+
+  const commitSha = getHeadCommit(workdir);
+  if (!commitSha) {
+    throw new Error("Commit succeeded but HEAD could not be resolved.");
+  }
+  return { commitSha, summary: message.split("\n")[0] };
+}
+
+export interface MergeWorktreeOptions {
+  targetBranch?: string;
+  strategy?: MergeStrategy;
+  commitMessage?: string;
+}
+
+/**
+ * Merges a worktree branch into a target branch in the main repository,
+ * aborting/resetting on any conflict so `repoRoot` is never left half-merged.
+ */
+export function mergeWorktreeBranch(
+  repoRoot: string,
+  branch: string,
+  options: MergeWorktreeOptions = {},
+): { mergeCommit: string; targetBranch: string; strategy: MergeStrategy } {
+  assertSafeGitRefName(branch, "Source branch", repoRoot);
+  const strategy = options.strategy ?? "merge";
+
+  const currentBranchRes = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const currentBranch = currentBranchRes.ok ? currentBranchRes.stdout.trim() : "";
+  if (!currentBranch || currentBranch === "HEAD") {
+    throw new Error(`Cannot merge: repository at ${repoRoot} is on a detached HEAD.`);
+  }
+
+  const targetBranch = options.targetBranch ?? currentBranch;
+  assertSafeGitRefName(targetBranch, "Target branch", repoRoot);
+
+  const statusRes = runGit(repoRoot, ["status", "--porcelain"]);
+  if (!statusRes.ok) {
+    throw new Error(`Failed to check repository status: ${statusRes.stderr || statusRes.stdout}`);
+  }
+  if (statusRes.stdout.trim().length > 0) {
+    throw new Error(
+      `Cannot merge: repository working tree at ${repoRoot} has uncommitted changes.`,
+    );
+  }
+
+  if (currentBranch !== targetBranch) {
+    throw new Error(
+      `Cannot merge: repository is on branch "${currentBranch}" but targetBranch is "${targetBranch}". Switch branches manually before merging.`,
+    );
+  }
+
+  let commitMessage = options.commitMessage?.trim();
+  if (strategy !== "ff-only") {
+    if (!commitMessage) commitMessage = `Merge ${branch}`;
+    assertSafeCommitMessage(commitMessage, "Merge commit message");
+  }
+
+  const failMerge = (detail: string): never => {
+    // Always leave the main repository clean, never half-merged.
+    if (strategy === "squash") {
+      runGit(repoRoot, ["reset", "--merge"]);
+    } else {
+      runGit(repoRoot, ["merge", "--abort"]);
+    }
+    throw new Error(`Merge failed: ${detail}`);
+  };
+
+  if (strategy === "ff-only") {
+    const res = runGit(repoRoot, ["merge", "--ff-only", branch]);
+    if (!res.ok) failMerge(res.stderr || res.stdout);
+  } else if (strategy === "merge") {
+    const res = runGit(repoRoot, ["merge", "--no-ff", "-m", commitMessage as string, branch]);
+    if (!res.ok) failMerge(res.stderr || res.stdout);
+  } else {
+    const squashRes = runGit(repoRoot, ["merge", "--squash", branch]);
+    if (!squashRes.ok) failMerge(squashRes.stderr || squashRes.stdout);
+    const commitRes = runGit(repoRoot, ["commit", "-m", commitMessage as string]);
+    if (!commitRes.ok) failMerge(commitRes.stderr || commitRes.stdout);
+  }
+
+  const mergeCommit = getHeadCommit(repoRoot);
+  if (!mergeCommit) {
+    throw new Error("Merge succeeded but HEAD could not be resolved.");
+  }
+  return { mergeCommit, targetBranch, strategy };
+}
+
+/** Pushes a branch. Never passes `--force` / `-f`. */
+export function pushBranch(
+  repoRoot: string,
+  remote: string,
+  branch: string,
+  setUpstream = false,
+): void {
+  assertSafeRemoteName(remote);
+  assertSafeGitRefName(branch, "Branch", repoRoot);
+  const args = ["push"];
+  if (setUpstream) args.push("-u");
+  // Fully-qualified refspec: Git can never reinterpret the ref as a force push,
+  // a tag, or a deletion (`:branch`).
+  args.push(remote, `refs/heads/${branch}`);
+  const res = runGit(repoRoot, args);
+  if (!res.ok) {
+    throw new Error(`git push failed: ${res.stderr || res.stdout}`);
+  }
+}
+
+/** Opens a GitHub PR via the `gh` CLI, returning the trimmed PR URL. */
+export function createGitHubPr(
+  repoRoot: string,
+  opts: { base: string; head: string; title: string; body: string; draft?: boolean },
+): string {
+  assertSafeGitRefName(opts.base, "PR base branch", repoRoot);
+  assertSafeGitRefName(opts.head, "PR head branch", repoRoot);
+
+  const title = opts.title.trim();
+  if (!title) throw new Error("PR title must be a non-empty string.");
+  if (title.length > 4000) throw new Error("PR title exceeds 4000 characters.");
+  if (title.includes("\0")) throw new Error("PR title must not contain NUL bytes.");
+  const body = opts.body.trim();
+  if (!body) throw new Error("PR body must be a non-empty string.");
+  if (body.includes("\0")) throw new Error("PR body must not contain NUL bytes.");
+
+  const args = [
+    "pr",
+    "create",
+    "--base",
+    opts.base,
+    "--head",
+    opts.head,
+    "--title",
+    title,
+    "--body",
+    body,
+  ];
+  if (opts.draft) args.push("--draft");
+
+  let stdout: string;
+  try {
+    stdout = execFileSync("gh", args, {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch (err) {
+    const e = err as { code?: string; stderr?: Buffer | string; message?: string };
+    if (e.code === "ENOENT") {
+      throw new Error(
+        "GitHub CLI (`gh`) is required to create a pull request but was not found on PATH.",
+      );
+    }
+    const detail =
+      typeof e.stderr === "string" ? e.stderr : e.stderr?.toString("utf8") ?? e.message ?? "";
+    throw new Error(`gh pr create failed: ${detail}`);
+  }
+
+  // Treat gh output as untrusted: it must be exactly one line and a well-formed
+  // http(s) URL, otherwise the console would render an attacker-controlled link.
+  const url = stdout.trim();
+  if (!url) {
+    throw new Error("gh pr create produced no output.");
+  }
+  if (/[\r\n]/.test(stdout.trim())) {
+    throw new Error("gh pr create returned more than one line; refusing an unexpected PR URL.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`gh pr create returned an invalid PR URL: ${url.slice(0, 200)}`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(
+      `gh pr create returned a non-HTTP(S) PR URL (protocol "${parsed.protocol}"): ${url.slice(0, 200)}`,
+    );
+  }
+  return url;
+}
+
 export function cleanupWorktree(
   repoRoot: string,
   worktreePath: string,
   branch: string | undefined,
-  options: { deleteBranch?: boolean; force?: boolean } = {},
+  options: { deleteBranch?: boolean; force?: boolean; forceDeleteBranch?: boolean } = {},
 ): { removedWorktree: boolean; deletedBranch: boolean } {
   let removedWorktree = false;
   let deletedBranch = false;
@@ -414,7 +1016,10 @@ export function cleanupWorktree(
   }
 
   if (options.deleteBranch && branch) {
-    const branchArgs = ["branch", options.force ? "-D" : "-d", branch];
+    // `forceDeleteBranch` is used only internally after a verified squash merge
+    // so the squashed branch can be removed cleanly without forcing worktree
+    // deletion of dirty files.
+    const branchArgs = ["branch", options.force || options.forceDeleteBranch ? "-D" : "-d", branch];
     const brRes = runGit(repoRoot, branchArgs);
     if (!brRes.ok) {
       throw new Error(`Worktree removed, but failed to delete branch ${branch}: ${brRes.stderr || brRes.stdout}`);

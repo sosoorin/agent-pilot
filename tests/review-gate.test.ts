@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { DEFAULT_CONFIG, mergeConfigs, saveGlobalConfig } from "../src/config.js";
+import { commitWorktreeChanges, createWorktree } from "../src/git.js";
 import {
   evaluateReviewGate,
   latestIndexFor,
@@ -12,7 +13,7 @@ import {
   requiredForCompletion,
   validateReviewRecord,
 } from "../src/review-gate.js";
-import { AgentRunner } from "../src/runner.js";
+import { AgentRunner, renderBriefMarkdown } from "../src/runner.js";
 import { TaskStore } from "../src/store.js";
 import type {
   AgentPilotConfig,
@@ -1600,4 +1601,481 @@ test("maxRoundsFor resolves task per-role limits, legacy maxReviewRounds, and co
   delete taskMissing.maxReviewRounds;
   assert.equal(maxRoundsFor(taskMissing as unknown as TaskRecord, cfg, "PMQA"), 5);
   assert.equal(maxRoundsFor(taskMissing as unknown as TaskRecord, cfg, "Security"), 4);
+});
+
+function seedWorktreeTask(
+  root: string,
+  label: string,
+  files: Array<{ path: string; content: string }>,
+  opts: { forbiddenFiles?: string[]; mutateForbidden?: boolean } = {},
+): {
+  repo: string;
+  dataDir: string;
+  taskId: string;
+  store: TaskStore;
+  runner: AgentRunner;
+  wt: { worktreePath: string; branch: string };
+  baseCommit: string;
+} {
+  const repo = path.join(root, "repo");
+  const dataDir = path.join(root, "data");
+  const wtRoot = path.join(root, "_worktrees");
+
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, "init", "-b", "main");
+  git(repo, "config", "user.name", "Test User");
+  git(repo, "config", "user.email", "test@example.com");
+  for (const file of files) {
+    fs.mkdirSync(path.join(repo, path.dirname(file.path)), { recursive: true });
+    fs.writeFileSync(path.join(repo, file.path), file.content, "utf8");
+  }
+  git(repo, "add", ".");
+  git(repo, "commit", "-m", "init");
+  const baseCommit = git(repo, "rev-parse", "HEAD");
+
+  const taskId = `20260101-wt-${label}`;
+  const wt = createWorktree(repo, baseCommit, taskId, wtRoot);
+
+  const store = new TaskStore(dataDir);
+  const runner = new AgentRunner(store);
+  const task = makeTask({
+    taskId,
+    cwd: repo,
+    repoRoot: repo,
+    isGitRepo: true,
+    worktree: true,
+    worktreePath: wt.worktreePath,
+    branch: wt.branch,
+    baseCommit,
+    forbiddenFiles: opts.forbiddenFiles ?? [],
+    taskKind: "feature",
+  });
+  store.createTask(task, "# brief\n");
+  return { repo, dataDir, taskId, store, runner, wt, baseCommit };
+}
+
+test("recordReview blocks PASS/FAIL on a dirty worktree and auto-populates reviewedCommit", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-record-"));
+  try {
+    const { repo, taskId, store, runner, wt } = seedWorktreeTask(
+      path.join(root, "case"),
+      "record",
+      [{ path: "index.ts", content: "export const a = 1;\n" }],
+    );
+
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+
+    assert.throws(
+      () => runner.recordReview(taskId, reviewInput("PMQA", "PASS")),
+      /uncommitted changes.*pilot_commit/i,
+    );
+    assert.equal(store.getTask(taskId)!.reviews.length, 0);
+
+    const { commitSha } = commitWorktreeChanges(wt.worktreePath, "feat: bump value");
+
+    const res = runner.recordReview(taskId, reviewInput("PMQA", "PASS"));
+    const stored = store.getTask(taskId)!;
+    assert.equal(stored.reviews.length, 1);
+    assert.equal(stored.reviews[0].reviewedCommit, commitSha);
+    assert.equal(res.reviewGate.pmqa.reviewedCommit, commitSha);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("commitTask refuses forbidden files and commits clean worktree changes", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-commit-"));
+  try {
+    const { repo, taskId, runner, wt } = seedWorktreeTask(
+      path.join(root, "case"),
+      "commit",
+      [
+        { path: "index.ts", content: "export const a = 1;\n" },
+        { path: "package.json", content: '{"name":"demo"}\n' },
+      ],
+      { forbiddenFiles: ["package.json"] },
+    );
+
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+    fs.writeFileSync(path.join(wt.worktreePath, "package.json"), '{"name":"tampered"}\n', "utf8");
+
+    assert.throws(
+      () => runner.commitTask(taskId, { message: "feat: bump" }),
+      /forbidden files modified: package\.json/i,
+    );
+
+    // Revert the forbidden file and commit only the allowed change.
+    fs.writeFileSync(path.join(wt.worktreePath, "package.json"), '{"name":"demo"}\n', "utf8");
+    const res = runner.commitTask(taskId, { message: "feat: bump" });
+    assert.ok(res.commitSha);
+    assert.equal(res.branch, `agent-pilot/${taskId}`);
+    assert.equal(res.gitState.dirty, false);
+    assert.equal(res.gitState.aheadCount, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mergeTask enforces a closed review gate and performs a local merge + cleanup", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-merge-"));
+  try {
+    const { repo, taskId, store, runner, wt } = seedWorktreeTask(
+      path.join(root, "case"),
+      "merge",
+      [{ path: "index.ts", content: "export const a = 1;\n" }],
+    );
+
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+    runner.commitTask(taskId, { message: "feat: bump value" });
+
+    // Open gate: refuse to merge without force.
+    assert.throws(() => runner.mergeTask(taskId, {}), /review gate is open/i);
+
+    runner.recordReview(taskId, reviewInput("PMQA", "PASS"));
+    runner.recordReview(taskId, reviewInput("Security", "PASS"));
+    assert.equal(runner.getReviewGate(store.getTask(taskId)!).closed, true);
+
+    const res = runner.mergeTask(taskId, { strategy: "merge" });
+    assert.equal(res.mode, "merge");
+    assert.equal(res.targetBranch, "main");
+    assert.equal(res.strategy, "merge");
+    assert.ok(res.mergeCommit);
+    assert.equal(res.removedWorktree, true);
+    assert.equal(res.deletedBranch, true);
+    const stored = store.getTask(taskId)!;
+    assert.ok(stored.mergedAt);
+    assert.equal(stored.mergedIntoBranch, "main");
+    assert.equal(stored.mergeStrategy, "merge");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mergeTask rejects worktree HEAD newer than the latest passed review", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-fresh-"));
+  try {
+    const { taskId, store, runner, wt } = seedWorktreeTask(
+      path.join(root, "case"),
+      "fresh",
+      [{ path: "index.ts", content: "export const a = 1;\n" }],
+    );
+
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+    runner.commitTask(taskId, { message: "feat: bump value" });
+
+    runner.recordReview(taskId, reviewInput("PMQA", "PASS"));
+    runner.recordReview(taskId, reviewInput("Security", "PASS"));
+    assert.equal(runner.getReviewGate(store.getTask(taskId)!).closed, true);
+
+    // A newer commit after both reviews makes the latest review stale.
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 3;\n", "utf8");
+    runner.commitTask(taskId, { message: "feat: bump again" });
+
+    assert.throws(
+      () => runner.mergeTask(taskId, {}),
+      /newer than the latest passed review/i,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mergeTask supports ff-only and squash strategies with auto cleanup", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-ff-"));
+  try {
+    const { repo, taskId, store, runner, wt } = seedWorktreeTask(
+      path.join(root, "case"),
+      "ff",
+      [{ path: "index.ts", content: "export const a = 1;\n" }],
+    );
+
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+    runner.commitTask(taskId, { message: "feat: bump value" });
+    runner.recordReview(taskId, reviewInput("PMQA", "PASS"));
+    runner.recordReview(taskId, reviewInput("Security", "PASS"));
+
+    const res = runner.mergeTask(taskId, { strategy: "ff-only" });
+    assert.equal(res.mode, "merge");
+    assert.equal(res.strategy, "ff-only");
+    assert.equal(res.removedWorktree, true);
+    assert.equal(res.deletedBranch, true);
+    assert.equal(git(repo, "log", "-1", "--pretty=%s"), "feat: bump value");
+
+    const stored = store.getTask(taskId)!;
+    assert.equal(stored.mergeStrategy, "ff-only");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("renderBriefMarkdown adds Git Hygiene & Branch Rules for worktree tasks", () => {
+  const md = renderBriefMarkdown("T", { goal: "g" }, {
+    worktree: true,
+    branch: "agent-pilot/20260101-x",
+    baseBranch: "main",
+  });
+  assert.ok(md.includes("## Git Hygiene & Branch Rules"));
+  assert.ok(md.includes("agent-pilot/20260101-x"));
+  assert.ok(md.includes("main"));
+
+  const plain = renderBriefMarkdown("T", { goal: "g" });
+  assert.ok(!plain.includes("## Git Hygiene & Branch Rules"));
+});
+
+test("dispatch enforces mandatory worktree isolation for write-capable tasks", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-dispatch-mandatory-"));
+  try {
+    const store = new TaskStore(path.join(root, "data"));
+    const runner = new AgentRunner(store);
+    const nonGit = path.join(root, "plain");
+    fs.mkdirSync(nonGit, { recursive: true });
+
+    await assert.rejects(
+      () =>
+        runner.dispatch({
+          title: "t",
+          cwd: nonGit,
+          worktree: false,
+          toolProfile: "code",
+          wait: false,
+          brief: { goal: "g" },
+        }),
+      /Worktree isolation is mandatory/i,
+    );
+
+    await assert.rejects(
+      () =>
+        runner.dispatch({
+          title: "t",
+          cwd: nonGit,
+          toolProfile: "custom",
+          customTools: "bash",
+          wait: false,
+          brief: { goal: "g" },
+        }),
+      /Git repository with at least one commit/i,
+    );
+
+    await assert.rejects(
+      () =>
+        runner.dispatch({
+          title: "t",
+          cwd: nonGit,
+          worktree: true,
+          toolProfile: "read_only",
+          wait: false,
+          brief: { goal: "g" },
+        }),
+      /worktree=true requires a Git repository/i,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recordReview rejects a caller-supplied reviewedCommit that is not worktree HEAD", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-revcommit-"));
+  try {
+    const { taskId, store, runner, wt, baseCommit } = seedWorktreeTask(
+      path.join(root, "case"),
+      "revcommit",
+      [{ path: "index.ts", content: "export const a = 1;\n" }],
+    );
+
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+    const { commitSha } = commitWorktreeChanges(wt.worktreePath, "feat: bump value");
+    const gitState = runner.getGitState(taskId);
+    assert.equal(gitState.headCommit, commitSha);
+
+    // A stale baseline commit must be rejected.
+    assert.throws(
+      () =>
+        runner.recordReview(
+          taskId,
+          reviewInput("PMQA", "PASS", { reviewedCommit: baseCommit }),
+        ),
+      /does not match current worktree HEAD/,
+    );
+
+    // Symbolic refs must not be accepted as an audited commit either.
+    assert.throws(
+      () => runner.recordReview(taskId, reviewInput("PMQA", "PASS", { reviewedCommit: "HEAD" })),
+      /does not match current worktree HEAD/,
+    );
+
+    assert.equal(store.getTask(taskId)!.reviews.length, 0);
+
+    // The exact HEAD is accepted and the round is always bound to it.
+    const ok = runner.recordReview(
+      taskId,
+      reviewInput("Security", "PASS", { reviewedCommit: commitSha }),
+    );
+    const stored = store.getTask(taskId)!;
+    assert.equal(stored.reviews.length, 1);
+    assert.equal(stored.reviews[0].reviewedCommit, commitSha);
+    assert.equal(ok.reviewGate.security.reviewedCommit, commitSha);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mergeTask rejects Chain A: a newer PMQA pass cannot smuggle an un-reviewed triggered Security surface", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-chain-a-"));
+  try {
+    const { taskId, store, runner, wt } = seedWorktreeTask(
+      path.join(root, "case"),
+      "chain-a",
+      [{ path: "index.ts", content: "export const a = 1;\n" }],
+    );
+
+    // C1: PMQA fails, Security passes at C1.
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+    runner.commitTask(taskId, { message: "feat: c1" });
+
+    runner.recordReview(taskId, reviewInput("PMQA", "FAIL"));
+    const securityPass = runner.recordReview(taskId, reviewInput("Security", "PASS"));
+    assert.equal(securityPass.reviewGate.security.status, "passed");
+
+    // C2: rework commit, then PMQA passes at C2 while flagging a security surface.
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 3;\n", "utf8");
+    runner.commitTask(taskId, { message: "feat: c2" });
+    const headC2 = runner.getGitState(taskId).headCommit;
+    assert.ok(headC2);
+
+    const pmqaPass = runner.recordReview(
+      taskId,
+      reviewInput("PMQA", "PASS", { securitySurface: true, securitySurfaceReason: "new sink" }),
+    );
+    const gate = pmqaPass.reviewGate;
+    // The gate looks closed: PMQA (C2) passed, Security (C1) passed.
+    assert.equal(gate.closed, true);
+    assert.equal(gate.securityTriggered, true);
+    assert.equal(gate.pmqa.reviewedCommit, headC2);
+    assert.notEqual(gate.security.reviewedCommit, headC2);
+
+    // ...but Chain A must be blocked: Security never audited C2.
+    assert.throws(
+      () => runner.mergeTask(taskId, {}),
+      /has commits newer than the latest Security review\. Run an incremental Security re-review before merging\./,
+    );
+
+    // A fresh incremental Security review at C2 unblocks the merge.
+    runner.recordReview(taskId, reviewInput("Security", "PASS", { summary: "re-reviewed C2" }));
+    assert.equal(runner.getGitState(taskId).headCommit, headC2);
+    const merged = runner.mergeTask(taskId, { strategy: "merge" });
+    assert.equal(merged.mode, "merge");
+    assert.ok(store.getTask(taskId)!.mergedAt);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mergeTask still allows legitimate Security-only rework", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-sec-rework-"));
+  try {
+    const { taskId, store, runner, wt } = seedWorktreeTask(
+      path.join(root, "case"),
+      "sec-rework",
+      [{ path: "index.ts", content: "export const a = 1;\n" }],
+    );
+
+    // C1: PMQA passes (flagging a security surface), Security fails.
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+    runner.commitTask(taskId, { message: "feat: c1" });
+    const headC1 = runner.getGitState(taskId).headCommit;
+    assert.ok(headC1);
+
+    runner.recordReview(
+      taskId,
+      reviewInput("PMQA", "PASS", {
+        securitySurface: true,
+        securitySurfaceReason: "adds token handling",
+      }),
+    );
+    runner.recordReview(
+      taskId,
+      reviewInput("Security", "FAIL", {
+        findings: [
+          {
+            id: "Security-1",
+            severity: "high",
+            location: "src/token.ts:10",
+            description: "token logged in plaintext",
+          },
+        ],
+      }),
+    );
+
+    // C2: security-only rework, then an incremental Security re-review at C2.
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 3;\n", "utf8");
+    runner.commitTask(taskId, { message: "fix: stop logging token" });
+    const headC2 = runner.getGitState(taskId).headCommit;
+    assert.ok(headC2);
+    assert.notEqual(headC2, headC1);
+
+    runner.recordReview(
+      taskId,
+      reviewInput("Security", "PASS", {
+        summary: "re-reviewed C2",
+        dispositions: [{ findingId: "Security-1", status: "fixed", basis: "token redacted" }],
+      }),
+    );
+
+    const gate = runner.getReviewGate(store.getTask(taskId)!);
+    assert.equal(gate.closed, true);
+    // PMQA's C1 pass is an ancestor of C2 and stays valid.
+    assert.equal(gate.pmqa.status, "passed");
+    assert.equal(gate.pmqa.reviewedCommit, headC1);
+    assert.equal(gate.security.reviewedCommit, headC2);
+
+    const merged = runner.mergeTask(taskId, { strategy: "merge" });
+    assert.equal(merged.mode, "merge");
+    assert.ok(store.getTask(taskId)!.mergedAt);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("commitTask, recordReview, and mergeTask fail closed when the worktree leaves the task branch", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-branch-guard-"));
+  try {
+    const { taskId, store, runner, wt } = seedWorktreeTask(
+      path.join(root, "case"),
+      "branch-guard",
+      [{ path: "index.ts", content: "export const a = 1;\n" }],
+    );
+
+    fs.writeFileSync(path.join(wt.worktreePath, "index.ts"), "export const a = 2;\n", "utf8");
+    runner.commitTask(taskId, { message: "feat: c1" });
+    runner.recordReview(taskId, reviewInput("PMQA", "PASS"));
+    runner.recordReview(taskId, reviewInput("Security", "PASS"));
+    assert.equal(runner.getReviewGate(store.getTask(taskId)!).closed, true);
+
+    // Someone detaches the worktree HEAD.
+    git(wt.worktreePath, "checkout", "--detach");
+    assert.throws(
+      () => runner.commitTask(taskId, { message: "feat: should not land" }),
+      /detached HEAD/i,
+    );
+    assert.throws(
+      () => runner.recordReview(taskId, reviewInput("PMQA", "PASS")),
+      /detached HEAD/i,
+    );
+    assert.throws(() => runner.mergeTask(taskId, {}), /detached HEAD/i);
+
+    // Read-only inspection still works while the branch is off.
+    assert.doesNotThrow(() => runner.getGitState(taskId));
+
+    // Switched to an unrelated branch: still fail closed.
+    git(wt.worktreePath, "checkout", "-b", "not-the-task-branch");
+    assert.throws(() => runner.mergeTask(taskId, {}), /but the task branch is/i);
+
+    // Back on the task branch the merge proceeds.
+    git(wt.worktreePath, "checkout", wt.branch);
+    const merged = runner.mergeTask(taskId, { strategy: "merge" });
+    assert.equal(merged.mode, "merge");
+    assert.ok(store.getTask(taskId)!.mergedAt);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

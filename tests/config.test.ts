@@ -43,13 +43,44 @@ test("DEFAULT_CONFIG describes agy plan/review stages with pi CLI tiers", () => 
     },
   });
   assert.deepEqual(DEFAULT_CONFIG.defaults, {
-    worktree: false,
+    worktree: true,
     isolateContext: true,
   });
 
   const dataDir = tempDir("cfg-defaults");
   try {
     assert.deepEqual(loadGlobalConfig(dataDir), DEFAULT_CONFIG);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("worktree isolation is mandatory and cannot be disabled in config", () => {
+  const dataDir = tempDir("cfg-mandatory-worktree");
+  try {
+    // mergeConfigs always forces worktree=true, even for legacy overlays.
+    const merged = mergeConfigs(DEFAULT_CONFIG, { defaults: { worktree: false } });
+    assert.equal(merged.defaults.worktree, true);
+
+    // A legacy config.json with worktree:false upgrades in-memory to true.
+    fs.writeFileSync(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({ defaults: { worktree: false, isolateContext: false } }),
+      "utf8",
+    );
+    const loaded = loadGlobalConfig(dataDir);
+    assert.equal(loaded.defaults.worktree, true);
+    assert.equal(loaded.defaults.isolateContext, false);
+
+    // saveGlobalConfig rejects an explicit worktree:false patch.
+    assert.throws(
+      () => saveGlobalConfig(dataDir, { defaults: { worktree: false } }),
+      /mandatory for write tasks and cannot be disabled/i,
+    );
+
+    // saveGlobalConfig still accepts worktree:true.
+    const saved = saveGlobalConfig(dataDir, { defaults: { worktree: true, isolateContext: true } });
+    assert.equal(saved.defaults.worktree, true);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

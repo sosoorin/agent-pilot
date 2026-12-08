@@ -148,6 +148,12 @@ Output:
 
 ## Recording the round
 
+**Pre-review commit gate**: before recording a `PASS` / `FAIL`, the controller must
+commit the worktree cleanly with `pilot_commit(taskId, message)` (Conventional Commit
+message) so `reviewedCommit` matches the audited snapshot; `pilot_record_pmqa` rejects a
+`PASS` / `FAIL` while the worktree is dirty. After rework, commit the new snapshot again
+before the incremental re-review.
+
 Record the verdict exactly once per round with `pilot_record_pmqa`:
 
 ```json

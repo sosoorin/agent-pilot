@@ -101,6 +101,8 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       "pilot_cleanup",
       "pilot_config_get",
       "pilot_config_set",
+      "pilot_commit",
+      "pilot_merge",
       "pilot_console",
       "app_list_tasks",
       "app_get_task_detail",
@@ -109,12 +111,14 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       "app_get_config",
       "app_save_config",
       "app_cleanup_task",
+      "app_commit_task",
+      "app_merge_task",
     ]) {
       assert.ok(names.includes(expected), `Missing tool: ${expected}`);
     }
-    assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 13);
+    assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 15);
     assert.equal(names.includes("pilot_record_review"), false);
-    assert.equal(names.filter((n) => n.startsWith("app_")).length, 7);
+    assert.equal(names.filter((n) => n.startsWith("app_")).length, 9);
 
     const consoleTool = toolsRes.tools.find((t) => t.name === "pilot_console");
     assert.ok(consoleTool?._meta);
@@ -228,6 +232,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.equal(initialCfg.config?.review?.pmqa?.maxRounds, 3);
     assert.equal(initialCfg.config?.review?.security?.maxRounds, 3);
     assert.equal("maxReviewRounds" in (initialCfg.config?.defaults ?? {}), false);
+    assert.equal(initialCfg.config?.defaults?.worktree, true);
 
     type GateWire = {
       closed?: boolean;
@@ -596,6 +601,14 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     };
     assert.equal(appCfg.config?.defaultTier, "large");
     assert.equal(appCfg.engines?.length, 4);
+
+    // Worktree isolation is mandatory: an explicit worktree:false is rejected.
+    const worktreeOffCall = await client.callTool({
+      name: "pilot_config_set",
+      arguments: { defaults: { worktree: false } },
+    });
+    assert.equal(worktreeOffCall.isError, true);
+    assert.match(textOf(worktreeOffCall), /worktree isolation is mandatory/i);
 
     // agy stages must be dispatched natively, not spawned by this server.
     const agyDispatch = await client.callTool({

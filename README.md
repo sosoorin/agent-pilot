@@ -1,6 +1,6 @@
 # Agent Pilot
 
-**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs into observable, structured sub-agents — and lets you route every workflow stage to a different engine. It orchestrates **`pi`**, **`claude`**, and **`codex`** CLI workers plus the native Antigravity **`agy`** subagent, with per-stage engine/model routing, optional Git worktree isolation, an interactive MCP App desktop console, and a Kander-inspired **two-stage `PMQA` + `Security` evidence gate**.
+**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs into observable, structured sub-agents — and lets you route every workflow stage to a different engine. It orchestrates **`pi`**, **`claude`**, and **`codex`** CLI workers plus the native Antigravity **`agy`** subagent, with per-stage engine/model routing, mandatory Git worktree isolation for write tasks, an interactive MCP App desktop console, and a Kander-inspired **two-stage `PMQA` + `Security` evidence gate**.
 
 ## Supported Engines
 
@@ -17,7 +17,7 @@ Missing or uninstalled CLIs are reported by `pilot_list_engines` and shown as `n
 
 - **Multi-CLI process orchestration**: Spawns each engine via `argv` arrays (no shell interpolation), isolates user-level extensions/context by default, and verifies true completion semantics per engine instead of trusting exit code `0`.
 - **Per-stage engine routing**: Route `plan`, `tiers.small`, `tiers.large`, `tiers.research`, `review.pmqa`, and `review.security` to any of the four engines, each with its own model/effort/tier controls.
-- **Hybrid Git isolation**: Run single tasks directly in the project directory (`worktree: false`) or spin up isolated `agent-pilot/<taskId>` branches and external worktrees (`worktree: true`) for parallel or high-risk edits, with active-task overlap warnings and frozen `baseCommit` diffs.
+- **Mandatory Git worktree isolation**: Every write-capable task (`code` / `custom` tool profile) runs on an isolated `agent-pilot/<taskId>` worktree branched from the repo's current branch; `worktree: false` is rejected. Read-only tasks (`read_only`) run in-place by default. Includes active-task overlap warnings, frozen `baseCommit` diffs, a pre-review `pilot_commit` gate, a review-gated `pilot_merge` (local merge/squash/ff-only + cleanup), and strictly opt-in push / GitHub PR creation that never force-pushes.
 - **Cross-engine independent review**: The reviewer runs on the stage's configured engine — a fresh read-only CLI worker for `pi`/`claude`/`codex`, or a fresh `agy` `research` subagent — always isolated from the coding session. Every round records `reviewerEngine` and `reviewerModel`.
 - **Two-stage review gate (Kander-inspired)**: `PMQA` (Stage 1: contract, architecture, correctness, regressions, tests) and `Security` (Stage 2: trust boundaries and end-to-end exploit chains) are tracked as **independent per-role gates** with `auto` / `required` / `skip` policies, a per-role `requiredForCompletion` flag, explicit `N/A` accounting, a PMQA-emitted `securitySurface` trigger, per-role rounds, a `reviewGate.nextAction` state machine, and mandatory unresolved-items reporting.
 - **Interactive Desktop Console (MCP App)**: Opens in Antigravity's side pane (`aux_pane`) and left sidebar (`global`) with live auto-refresh, engine badges, `Timeline / Diff / Brief / Review` tabs, clickable changed files, stop/resume controls (including tier escalation), worktree cleanup, one-click `Send to Chat`, and a **Config** view with a detected-engine strip and per-stage routing. The **Review** tab splits into independent `PMQA | Security` panels, each with its own gate card, unresolved items, and rounds.
@@ -77,6 +77,8 @@ Once installed:
 | `pilot_wait` | Block until asynchronous workers settle or the timeout elapses |
 | `pilot_stop` | Stop a running worker cleanly (`SIGTERM` → `SIGKILL` fallback) |
 | `pilot_diff` | Compute changes since `baseCommit`, check forbidden files, and evaluate the review whitelist |
+| `pilot_commit` | Commit worktree changes cleanly on the `agent-pilot/<taskId>` branch before recording a review |
+| `pilot_merge` | Review-gated integration: local merge/squash/ff-only with cleanup, or opt-in push + GitHub PR |
 | `pilot_record_pmqa` | Record a Stage 1 `PMQA` round (`PASS` / `FAIL` / `N/A`) with `securitySurface` / `securitySurfaceReason`, `reviewerEngine` / `reviewerModel`, findings and dispositions; returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.pmqa` |
 | `pilot_record_security` | Record a Stage 2 `Security` round (`PASS` / `FAIL` / `N/A`) with `reviewerEngine` / `reviewerModel`, findings and dispositions; returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.security` |
 | `pilot_cleanup` | Remove an isolated Git worktree (and optionally its branch) |
@@ -101,7 +103,7 @@ Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optional
     "pmqa":     { "engine": "agy", "agyModel": "inherit", "policy": "required", "requiredForCompletion": true, "maxRounds": 3 },
     "security": { "engine": "codex", "model": "gpt-5-codex", "thinking": "high", "policy": "auto", "requiredForCompletion": true, "maxRounds": 3 }
   },
-  "defaults": { "worktree": false, "isolateContext": true }
+  "defaults": { "worktree": true, "isolateContext": true }
 }
 ```
 
@@ -109,6 +111,7 @@ Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optional
 2. **Per-stage fields**: `engine` (`pi` | `claude` | `codex` | `agy`), plus `model` and `thinking` for CLI engines, or `agyModel` (`auto` | `inherit` | `pro` | `flash` | `flash_lite`) for `agy`. Review stages additionally accept `policy` (`auto` | `required` | `skip`), defaulting to `required` for `pmqa` and `auto` for `security`, `requiredForCompletion` (default `true`), and `maxRounds` (`1`–`5`, default `3`, independent per-role failed-round circuit-breaker limit). Setting `requiredForCompletion: false` makes that role **advisory**: it is still evaluated and reported, but it does not block `reviewGate.closed` or `pilot_cleanup`. At least one role must remain required — `pilot_config_set` / `app_save_config` reject a config where both are `false`. Legacy `defaults.maxReviewRounds` is still honored as a fallback for both roles when per-role `maxRounds` is omitted.
 3. **Precedence**: `explicit model` > `project .agent-pilot.json` > `global config.json` > `AGENT_PILOT_DEFAULT_MODEL` > adapter auto model (first `pi --list-models` entry, or the CLI default for `claude` / `codex`).
 4. **Editing**: Click **Config** in the Agent Pilot console — the detected-engine strip shows what is installed, and each stage row renders engine-specific controls — or call `pilot_config_set`.
+5. **Mandatory worktree**: `defaults.worktree` is always `true` in-memory; legacy `config.json` / `.agent-pilot.json` files with `worktree: false` are upgraded silently, and `pilot_config_set` / `app_save_config` reject an explicit `defaults.worktree: false`.
 
 ### AGY Compliance
 
@@ -116,6 +119,16 @@ Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optional
 - Always pass the configured model to `invoke_subagent`. Fixed tiers (`inherit` / `pro` / `flash` / `flash_lite`) are passed verbatim, never upgraded or downgraded.
 - `auto` does controller-side complexity routing into `flash_lite` / `flash` / `pro` / `inherit` and is never passed literally to `invoke_subagent`; the resolved tier is recorded as `auto-><chosen>` (e.g. `auto->pro`) for review provenance.
 - Never silently switch models on quota/availability errors — ask the user first.
+
+## Git Workflow
+
+Write-capable tasks run on a mandatory isolated worktree with a full branch → commit → review → merge lifecycle:
+
+1. **Dispatch** — `pilot_dispatch` branches `agent-pilot/<taskId>` from the repo's current branch and records `baseBranch` on the task.
+2. **Commit** — the worker leaves changes on its branch; the controller runs `pilot_commit(taskId, message)` to produce a clean, auditable snapshot before review.
+3. **Review** — `pilot_record_pmqa` / `pilot_record_security` (`PASS` / `FAIL`) refuse to run on a dirty worktree and auto-record `reviewedCommit` from the branch HEAD.
+4. **Merge** — after `reviewGate.closed === true`, `pilot_merge` integrates the branch: local `merge` / `squash` / `ff-only` into the target branch with worktree + branch cleanup (default), or opt-in `push: true` / `createPr: true` (requires `push: true`) for remote push / GitHub PR.
+5. **Push / PR** are strictly opt-in and never force-push.
 
 ## Two-Stage Review Gate (Kander-inspired)
 

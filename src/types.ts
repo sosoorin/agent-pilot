@@ -27,6 +27,8 @@ export interface BlockedInfo {
 
 export type ToolProfile = "code" | "read_only" | "custom";
 
+export type MergeStrategy = "merge" | "squash" | "ff-only";
+
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type ModelTier = "small" | "large" | "research";
@@ -186,9 +188,19 @@ export interface TaskRecord {
   worktree: boolean;
   worktreePath?: string;
   branch?: string;
+  /** The branch the task worktree was created from (repo HEAD branch at dispatch). */
+  baseBranch?: string;
   repoRoot?: string;
   isGitRepo: boolean;
   baseCommit?: string;
+  mergedAt?: string;
+  mergeCommit?: string;
+  mergeStrategy?: MergeStrategy;
+  mergedIntoBranch?: string;
+  pushedAt?: string;
+  pushedRemote?: string;
+  pushedBranch?: string;
+  prUrl?: string;
   engine: CliEngine;
   model: string;
   modelTier?: ModelTier;
@@ -274,6 +286,34 @@ export interface ReviewGateSummary {
   circuitBreakerHit: boolean;
   nextAction: string;
   unresolvedItems: ReviewGateUnresolvedItem[];
+}
+
+/**
+ * Snapshot of a task's Git lifecycle state used by the pre-review commit gate,
+ * the merge gate, and the desktop console.
+ */
+export interface TaskGitState {
+  isGitRepo: boolean;
+  worktree: boolean;
+  branch?: string;
+  baseBranch?: string;
+  baseCommit?: string;
+  headCommit?: string;
+  dirty: boolean;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  aheadCount: number;
+  readyForReview: boolean;
+  merged: boolean;
+  mergedAt?: string;
+  mergeCommit?: string;
+  mergeStrategy?: MergeStrategy;
+  mergedIntoBranch?: string;
+  pushedAt?: string;
+  pushedRemote?: string;
+  pushedBranch?: string;
+  prUrl?: string;
 }
 
 export interface DiffSummary {

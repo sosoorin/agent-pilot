@@ -51,7 +51,16 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
     worktree: task.worktree,
     worktreePath: task.worktreePath,
     branch: task.branch,
+    baseBranch: task.baseBranch,
     baseCommit: task.baseCommit,
+    mergedAt: task.mergedAt,
+    mergeCommit: task.mergeCommit,
+    mergeStrategy: task.mergeStrategy,
+    mergedIntoBranch: task.mergedIntoBranch,
+    pushedAt: task.pushedAt,
+    pushedRemote: task.pushedRemote,
+    pushedBranch: task.pushedBranch,
+    prUrl: task.prUrl,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     runCount: task.runs.length,
@@ -330,7 +339,7 @@ export function createAgentPilotServer(
     {
       title: "Dispatch Task to CLI Worker",
       description:
-        "Dispatch a scoped coding or read-only research task to an isolated local CLI worker (pi, claude, or codex) with a frozen Git baseline, optional Git worktree isolation, structured brief, and live JSON event tracking.",
+        "Dispatch a scoped coding or read-only research task to an isolated local CLI worker (pi, claude, or codex) with a frozen Git baseline, mandatory Git worktree isolation for all write-capable tasks, a structured brief, and live JSON event tracking. Write-capable tasks (toolProfile 'code' or 'custom') always run on an isolated agent-pilot/<taskId> worktree; toolProfile 'read_only' runs in-place by default.",
       inputSchema: {
         title: z.string().min(1).describe("Short imperative task title."),
         cwd: z.string().min(1).describe("Absolute path to the target project directory."),
@@ -364,7 +373,7 @@ export function createAgentPilotServer(
           .boolean()
           .optional()
           .describe(
-            "Create an isolated Git worktree and branch agent-pilot/<taskId>. Recommended for parallel or high-risk tasks.",
+            "Worktree isolation is mandatory for write-capable tasks ('code'/'custom' tool profiles): passing worktree=false is rejected and the task always runs on an isolated agent-pilot/<taskId> worktree. For toolProfile 'read_only', defaults to false (run in-place); pass worktree=true to force isolation.",
           ),
         isolateContext: z
           .boolean()
@@ -553,10 +562,12 @@ export function createAgentPilotServer(
         const events = runner.store.readEvents(args.taskId, args.eventLimit ?? 60);
         const stderrTail = runner.store.readStderrTail(args.taskId, 4096);
         const diff = runner.getDiff(args.taskId);
+        const gitState = runner.getGitState(args.taskId);
         return jsonTextResult({
           task,
           events,
           stderrTail,
+          gitState,
           reviewGate: runner.getReviewGate(task, diff.reviewWhitelist),
         });
       } catch (err) {
@@ -638,6 +649,7 @@ export function createAgentPilotServer(
         if (!task) return errorResult(new Error(`Task not found: ${args.taskId}`));
         return jsonTextResult({
           ...diff,
+          gitState: runner.getGitState(args.taskId),
           reviewGate: runner.getReviewGate(task, diff.reviewWhitelist),
         });
       } catch (err) {
@@ -768,7 +780,7 @@ export function createAgentPilotServer(
     {
       title: "Update Agent Pilot Global Configuration",
       description:
-        "Update and persist global Agent Pilot configuration (plan, tiers.small/large/research, review.pmqa/security, defaults), including per-stage engine ('pi', 'claude', 'codex', 'agy'), model, thinking, and agyModel ('auto' | 'inherit' | 'pro' | 'flash' | 'flash_lite'). review.pmqa/security also support policy ('auto' | 'required' | 'skip'), requiredForCompletion (default true; at least one role must stay required), and maxRounds (1-5 failed rounds circuit breaker). Pass empty string '' for model, thinking, or agyModel to clear back to auto/inherit.",
+        "Update and persist global Agent Pilot configuration (plan, tiers.small/large/research, review.pmqa/security, defaults), including per-stage engine ('pi', 'claude', 'codex', 'agy'), model, thinking, and agyModel ('auto' | 'inherit' | 'pro' | 'flash' | 'flash_lite'). review.pmqa/security also support policy ('auto' | 'required' | 'skip'), requiredForCompletion (default true; at least one role must stay required), and maxRounds (1-5 failed rounds circuit breaker). Pass empty string '' for model, thinking, or agyModel to clear back to auto/inherit. Git worktree isolation is mandatory for all write-capable tasks and cannot be disabled: defaults.worktree=false is rejected.",
       inputSchema: AgentPilotConfigPatchSchema.shape,
     },
     async (args) => {
@@ -781,7 +793,81 @@ export function createAgentPilotServer(
     },
   );
 
-  // 12. pilot_console (Interactive Desktop Console MCP App)
+  // 12. pilot_commit — pre-review commit gate
+  server.registerTool(
+    "pilot_commit",
+    {
+      title: "Commit Worktree Changes",
+      description:
+        "Commit the worktree changes of a worktree-backed task cleanly on its agent-pilot/<taskId> branch (Conventional Commit message, optional path allowlist) before recording a review, so reviewedCommit matches the audited snapshot.",
+      inputSchema: {
+        taskId: z.string().trim().min(1).max(512),
+        message: z.string().trim().min(1).max(4000),
+        paths: z.array(z.string()).max(500).optional().describe("Optional relative paths to stage; omit to stage all changes."),
+      },
+    },
+    async (args) => {
+      try {
+        const res = runner.commitTask(args.taskId, { message: args.message, paths: args.paths });
+        return jsonTextResult({
+          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          commitSha: res.commitSha,
+          branch: res.branch,
+          gitState: res.gitState,
+          diff: res.diff,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // 13. pilot_merge — review-gated integration
+  server.registerTool(
+    "pilot_merge",
+    {
+      title: "Merge Task Branch",
+      description:
+        "Integrate a worktree-backed task branch after the review gate closes: local merge/squash/ff-only into a target branch with optional worktree+branch cleanup, or an opt-in push + GitHub PR creation (createPr=true requires push=true). Never force-pushes.",
+      inputSchema: {
+        taskId: z.string().trim().min(1).max(512),
+        targetBranch: z.string().trim().min(1).max(256).optional().describe("Branch to merge into (defaults to the task's baseBranch or repo HEAD branch)."),
+        strategy: z.enum(["merge", "squash", "ff-only"]).optional().describe("Merge strategy (default 'merge')."),
+        commitMessage: z.string().trim().max(4000).optional().describe("Merge/squash commit message."),
+        cleanup: z.boolean().optional().describe("Remove the worktree and branch after a successful local merge (default true in merge mode, false in PR mode)."),
+        push: z.boolean().optional().describe("Push the merged target branch (local merge) or the task branch (PR mode). Required for createPr."),
+        remote: z.string().trim().max(64).optional().describe("Git remote name (default 'origin')."),
+        createPr: z.boolean().optional().describe("Opt-in: open a GitHub PR instead of merging locally."),
+        prTitle: z.string().trim().max(512).optional().describe("PR title (defaults to the task title)."),
+        prBody: z.string().trim().max(16000).optional().describe("PR body (defaults to a generated summary)."),
+        prDraft: z.boolean().optional().describe("Open the PR as a draft."),
+        prBase: z.string().trim().min(1).max(256).optional().describe("PR base branch."),
+      },
+    },
+    async (args) => {
+      try {
+        const res = runner.mergeTask(args.taskId, args);
+        return jsonTextResult({
+          task: summarizeTask(res.task, res.reviewGate),
+          mode: res.mode,
+          mergeCommit: res.mergeCommit,
+          targetBranch: res.targetBranch,
+          strategy: res.strategy,
+          prUrl: res.prUrl,
+          pushedRemote: res.pushedRemote,
+          pushedBranch: res.pushedBranch,
+          removedWorktree: res.removedWorktree,
+          deletedBranch: res.deletedBranch,
+          gitState: res.gitState,
+          reviewGate: res.reviewGate,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // 14. pilot_console (Interactive Desktop Console MCP App)
   registerAppTool(
     server,
     "pilot_console",
@@ -862,11 +948,11 @@ export function createAgentPilotServer(
         const brief = runner.store.readBrief(args.taskId);
         const stderrTail = runner.store.readStderrTail(args.taskId, 8192);
         const diff = runner.getDiff(args.taskId, Boolean(args.includePatch));
-        // Enrich files with absolute paths for com.google.antigravity/toggle-aux-pane
-        const workdir = task.worktreePath ?? task.cwd;
+        // Enrich files with absolute paths for com.google.antigravity/toggle-aux-pane.
+        // Use `diff.workdir` so cleaned-up worktrees resolve files inside `repoRoot`.
         const filesWithAbs = diff.files.map((f) => ({
           ...f,
-          absolutePath: path.join(workdir, f.path),
+          absolutePath: path.join(diff.workdir, f.path),
         }));
         return jsonTextResult({
           task,
@@ -874,6 +960,7 @@ export function createAgentPilotServer(
           brief,
           stderrTail,
           diff: { ...diff, files: filesWithAbs },
+          gitState: runner.getGitState(args.taskId),
           reviewGate: runner.getReviewGate(task, diff.reviewWhitelist),
         });
       } catch (err) {
@@ -990,6 +1077,74 @@ export function createAgentPilotServer(
           task: summarizeTask(res.task, runner.getReviewGate(res.task)),
           removedWorktree: res.removedWorktree,
           deletedBranch: res.deletedBranch,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_commit_task",
+    {
+      title: "App Commit Task",
+      description: "Internal UI tool: commit worktree changes for a task (pre-review gate).",
+      inputSchema: {
+        taskId: z.string().min(1),
+        message: z.string().min(1).max(4000),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const res = runner.commitTask(args.taskId, { message: args.message });
+        return jsonTextResult({
+          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          commitSha: res.commitSha,
+          branch: res.branch,
+          gitState: res.gitState,
+          diff: res.diff,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_merge_task",
+    {
+      title: "App Merge Task",
+      description: "Internal UI tool: merge a task branch locally (strictly local; no push/createPr).",
+      inputSchema: {
+        taskId: z.string().min(1),
+        targetBranch: z.string().trim().min(1).max(256).optional(),
+        strategy: z.enum(["merge", "squash", "ff-only"]).optional(),
+        commitMessage: z.string().trim().max(4000).optional(),
+        cleanup: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const res = runner.mergeTask(args.taskId, {
+          targetBranch: args.targetBranch,
+          strategy: args.strategy,
+          commitMessage: args.commitMessage,
+          cleanup: args.cleanup,
+          push: false,
+          createPr: false,
+        });
+        return jsonTextResult({
+          task: summarizeTask(res.task, res.reviewGate),
+          mode: res.mode,
+          mergeCommit: res.mergeCommit,
+          targetBranch: res.targetBranch,
+          strategy: res.strategy,
+          removedWorktree: res.removedWorktree,
+          deletedBranch: res.deletedBranch,
+          gitState: res.gitState,
+          reviewGate: res.reviewGate,
         });
       } catch (err) {
         return errorResult(err);

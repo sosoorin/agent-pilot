@@ -5,7 +5,7 @@ description: >
   desktop console. Route each workflow stage (planning, worker tiers, PMQA and
   Security review) to any installed engine — `pi`, `claude`, `codex`, or the
   native Antigravity `agy` subagent — dispatch scoped English briefs with
-  optional Git worktree isolation, monitor live streams across engines, run
+  mandatory Git worktree isolation for write tasks, monitor live streams across engines, run
   controller self-checks, and close with a Kander-inspired two-stage
   `PMQA` + `Security` review evidence gate (explicit N/A accounting, security
   surface triggers, and a hard closure gate). Trigger when delegating coding, refactoring, or research work to a CLI
@@ -33,9 +33,9 @@ description: >
 
 | Scenario | Approach | Why |
 | --- | --- | --- |
-| Scoped implementation, bugfix, refactoring, heavy coding | `pilot_dispatch(engine: ...)` (`worktree: false` default) | Offloads execution to a CLI engine, freezes `baseCommit`, tracks live timeline |
-| Parallel multi-module changes or high-risk experiments | `pilot_dispatch` with `worktree: true` | Isolates branch `agent-pilot/<taskId>` in an external worktree; prevents overlap |
-| Codebase exploration / read-only audit | `pilot_dispatch(toolProfile: "read_only")` | Auto-selects the `research` tier and a read-only tool allowlist |
+| Scoped implementation, bugfix, refactoring, heavy coding | `pilot_dispatch(engine: ...)` | Write-capable tasks always run on a **mandatory** isolated `agent-pilot/<taskId>` worktree; freezes `baseCommit`, tracks live timeline |
+| Parallel multi-module changes or high-risk experiments | `pilot_dispatch` (worktree is automatic) | Same mandatory worktree isolation; prevents overlap |
+| Codebase exploration / read-only audit | `pilot_dispatch(toolProfile: "read_only")` | Runs **in-place by default** (no worktree); auto-selects the `research` tier and a read-only tool allowlist |
 | Tiny 1-3 line edit or pure Q&A | Handle directly without dispatching | Subprocess overhead exceeds value |
 | Live dashboard | `pilot_console` | Tasks, engine badges, tool timeline, diffs, stop/resume, per-stage config |
 
@@ -59,7 +59,7 @@ description: >
    - `title`, `cwd`, `tier` (`"small" | "large" | "research"`) or an explicit `model` override
    - `taskKind`: `"feature" | "bug" | "refactor" | "chore" | "research"`
    - `goal`, `allowedFiles`, `forbiddenFiles`, `contract`, `acceptanceCriteria`, `verificationCommand`
-   - `worktree`: `true` for parallel/risky work, `false` otherwise
+   - `worktree` is **mandatory** for write-capable tasks (`code` / `custom`): do not pass `worktree: false` (the server rejects it) — the worker always runs on an isolated `agent-pilot/<taskId>` worktree branched from the repo's current branch
    - `wait`: `true` for sequential work; `false` when fanning out parallel tasks
 4. For an **`agy`** stage, execute natively with `invoke_subagent(...)` using the configured `agyModel` (see AGY Compliance Rules). When `agyModel === "auto"`, resolve it yourself to a concrete `invoke_subagent` `Model` (`"flash_lite" | "flash" | "pro" | "inherit"`) per the complexity routing rule under AGY Compliance Rules — never pass `"auto"` literally — and record `reviewerModel: "auto-><chosen>"` (e.g. `"auto->pro"`) in `pilot_record_pmqa` / `pilot_record_security`.
 5. Optionally open `pilot_console` so the user can watch live tool calls and engine badges.
@@ -79,9 +79,11 @@ Never forward sloppy output into independent review:
    - `forbiddenViolations` MUST be empty;
    - all changed files match the intended scope.
 2. Run the project's `verificationCommand` (build / typecheck / tests) yourself in the task's `workdir` **after** the final edit. Previous test output is stale.
-3. Ensure changes are committed cleanly on the task branch before an audited review range (especially with `worktree: true`).
+3. Commit changes cleanly on the `agent-pilot/<taskId>` branch via `pilot_commit(taskId, message)` before recording any review; never leave stray uncommitted or untracked files for the review gate to consume.
 
 ### Step 5: Two-Stage Review Evidence Gate (Kander-inspired)
+
+**Pre-review commit gate**: for worktree-backed tasks, `pilot_record_pmqa` / `pilot_record_security` (`PASS` / `FAIL`) refuse to run while the worktree is dirty. Commit the exact snapshot via `pilot_commit(taskId, message)` first so each round's `reviewedCommit` matches the audited commit; after rework, commit the new snapshot again before the incremental re-review.
 
 Independent review is a **two-key evidence gate**, not a single pass/fail opinion. `PMQA` (Stage 1) and `Security` (Stage 2) are separately accounted for, and neither may ever be silently skipped.
 
@@ -157,4 +159,7 @@ The final report to the user MUST list every entry in `reviewGate.unresolvedItem
    - Re-run Step 4 self-check, then run an **incremental re-review** on `lastReviewedCommit..HEAD` of the failing role only (PMQA re-review for PMQA findings via `pilot_record_pmqa`, Security re-review for Security findings via `pilot_record_security`). Never re-audit untouched code, never reopen a passed role for another role's fixes, and never let Security-only fixes reopen a passed PMQA. Record the new round with the same role-specific tool, then re-read `reviewGate`.
 2. **Circuit Breaker (per role, configurable 1–5 rounds)**: If `reviewGate.circuitBreakerHit` is true (a role reached its `maxRounds` limit — `maxPmqaRounds` for PMQA or `maxSecurityRounds` for Security, configured via `review.pmqa.maxRounds` / `review.security.maxRounds`), stop immediately and ask the user whether to: escalate to a stronger engine/model (e.g. switch the tier to `large` on `claude` or `codex`), accept with documented risk, or take over manually. Documented acceptance is the only path that may close the gate with an unresolved risk.
 3. **Hard closure check before wrap-up**: re-read `reviewGate` from `pilot_status` / `pilot_diff`. Proceed only when `reviewGate.closed === true` (i.e. every role in `reviewGate.requiredRoles` is closed); otherwise follow `reviewGate.nextAction`, and if a role is genuinely not applicable record the explicit `N/A` first. An advisory role (`requiredForCompletion: false`) is reported but does not block closure.
-4. **Cleanup**: once the gate is closed and the work is merged/accepted, call `pilot_cleanup` to remove any temporary worktree (`worktree: true`). Report final changed files, the exact verification commands with exit codes and test counts, reviewer engine/model per role and round, the independent per-role verdicts (`PMQA` + `Security`), and every entry from `reviewGate.unresolvedItems` — including findings from advisory roles.
+4. **Integrate & cleanup**: once `reviewGate.closed === true`, integrate the branch with `pilot_merge`:
+   - **Local integration (default)**: `pilot_merge(taskId, strategy: "merge" | "squash" | "ff-only", cleanup: true)` merges the task branch into the target branch and removes the worktree + `agent-pilot/<taskId>` branch.
+   - **Opt-in remote**: `pilot_merge(taskId, push: true)` pushes the target branch; `pilot_merge(taskId, createPr: true, push: true)` opens a GitHub PR. Push / PR creation are strictly opt-in and **never force-push**.
+   Then report final changed files, the exact verification commands with exit codes and test counts, reviewer engine/model per role and round, the independent per-role verdicts (`PMQA` + `Security`), and every entry from `reviewGate.unresolvedItems` — including findings from advisory roles.

@@ -12,16 +12,23 @@ import {
   type EffectiveConfigResult,
 } from "./config.js";
 import {
+  assertWorktreeOnTaskBranch,
   cleanupWorktree,
+  commitWorktreeChanges,
   computeDiff,
+  createGitHubPr,
   createWorktree,
   findOverlappingActiveTasks,
   inspectRepo,
+  inspectTaskGitState,
+  isAncestorCommit,
+  mergeWorktreeBranch,
+  pushBranch,
 } from "./git.js";
 import { getCliAdapter, listAllEngines, type CliAdapter } from "./adapters/registry.js";
 import { BLOCKED_SENTINEL, parseBlockedResponse } from "./blocked.js";
 import type { EngineInfo } from "./adapters/types.js";
-import { evaluateReviewGate, validateReviewRecord } from "./review-gate.js";
+import { evaluateReviewGate, latestIndexFor, validateReviewRecord } from "./review-gate.js";
 import type { TaskStore } from "./store.js";
 import type {
   AgentPilotConfig,
@@ -29,11 +36,13 @@ import type {
   CliEngine,
   DiffSummary,
   ExecutionEngine,
+  MergeStrategy,
   ModelTier,
   ReviewGateSummary,
   ReviewRound,
   ReviewWhitelistResult,
   RunRecord,
+  TaskGitState,
   TaskRecord,
   ThinkingLevel,
   ToolProfile,
@@ -72,6 +81,20 @@ export interface ResumeParams {
   maxRuntimeSeconds?: number;
 }
 
+export interface MergeTaskParams {
+  targetBranch?: string;
+  strategy?: MergeStrategy;
+  commitMessage?: string;
+  cleanup?: boolean;
+  push?: boolean;
+  remote?: string;
+  createPr?: boolean;
+  prTitle?: string;
+  prBody?: string;
+  prDraft?: boolean;
+  prBase?: string;
+}
+
 interface ActiveProcess {
   child: ChildProcess;
   manuallyStopped: boolean;
@@ -84,7 +107,11 @@ const PROFILE_TOOLS: Record<Exclude<ToolProfile, "custom">, string> = {
   read_only: "read,grep,find,ls",
 };
 
-export function renderBriefMarkdown(title: string, brief: BriefInput): string {
+export function renderBriefMarkdown(
+  title: string,
+  brief: BriefInput,
+  gitContext?: { worktree?: boolean; branch?: string; baseBranch?: string },
+): string {
   const listOrNone = (items?: string[], fallback = "None specified") =>
     items && items.length > 0 ? items.map((i) => `- ${i}`).join("\n") : `- ${fallback}`;
 
@@ -145,6 +172,14 @@ export function renderBriefMarkdown(title: string, brief: BriefInput): string {
     "",
     "The controller will answer your question and resume this same session. Do not fabricate an answer or continue past the escalation point.",
   ];
+
+  if (gitContext?.worktree) {
+    sections.push(
+      "",
+      "## Git Hygiene & Branch Rules",
+      `Work only on branch \`${gitContext.branch}\` (branched from \`${gitContext.baseBranch ?? "<base branch>"}\`). Never switch branches, never touch \`main\` (or any base branch), never force-push, and never push to a remote. Leave changes cleanly committed on \`${gitContext.branch}\` with Conventional Commit messages and no stray untracked files, so the controller's \`pilot_commit\` and the review gate can audit an exact snapshot.`,
+    );
+  }
 
   if (brief.extraContext?.trim()) {
     sections.push("", "## 7. Additional Context", brief.extraContext.trim());
@@ -243,6 +278,28 @@ export class AgentRunner {
     const repo = inspectRepo(cwd);
     const effective = loadEffectiveConfig(this.store.dataDir, repo.repoRoot);
     const toolProfile: ToolProfile = params.toolProfile ?? "code";
+    const isReadOnly = toolProfile === "read_only";
+
+    let useWorktree: boolean;
+    if (isReadOnly) {
+      useWorktree = params.worktree ?? false;
+    } else {
+      if (params.worktree === false) {
+        throw new Error(
+          `Worktree isolation is mandatory for write-capable tasks (toolProfile='${toolProfile}'). Pass worktree=true (or omit it), or use toolProfile='read_only' for read-only inspection.`,
+        );
+      }
+      useWorktree = true;
+    }
+
+    if (useWorktree && (!repo.isGitRepo || !repo.repoRoot || !repo.headCommit)) {
+      if (isReadOnly) {
+        throw new Error("worktree=true requires a Git repository with at least one commit.");
+      }
+      throw new Error(
+        "Write-capable tasks require a Git repository with at least one commit for mandatory worktree isolation.",
+      );
+    }
 
     const target = resolveExecutionTarget({
       explicitEngine: params.engine,
@@ -258,11 +315,6 @@ export class AgentRunner {
       throw new Error(agyInstruction(target.tier, target.agyModel));
     }
     const engine: CliEngine = target.engine;
-
-    const useWorktree = params.worktree ?? effective.config.defaults.worktree;
-    if (useWorktree && (!repo.isGitRepo || !repo.repoRoot || !repo.headCommit)) {
-      throw new Error("worktree=true requires a Git repository with at least one commit.");
-    }
 
     const allowedFiles = params.brief.allowedFiles ?? [];
     const forbiddenFiles = params.brief.forbiddenFiles ?? [];
@@ -287,6 +339,7 @@ export class AgentRunner {
     const isolateContext = params.isolateContext ?? effective.config.defaults.isolateContext;
     const keepProjectContext = Boolean(params.keepProjectContext);
     const now = new Date().toISOString();
+    const baseBranch = repo.branch && repo.branch !== "HEAD" ? repo.branch : undefined;
 
     const task: TaskRecord = {
       taskId,
@@ -298,6 +351,7 @@ export class AgentRunner {
       worktree: useWorktree,
       worktreePath,
       branch,
+      baseBranch,
       repoRoot: repo.repoRoot,
       isGitRepo: repo.isGitRepo,
       baseCommit: repo.headCommit,
@@ -330,7 +384,11 @@ export class AgentRunner {
       reviews: [],
     };
 
-    const briefMarkdown = renderBriefMarkdown(params.title, params.brief);
+    const briefMarkdown = renderBriefMarkdown(params.title, params.brief, {
+      worktree: useWorktree,
+      branch,
+      baseBranch,
+    });
     this.store.createTask(task, briefMarkdown);
 
     const prompt = [
@@ -502,17 +560,51 @@ export class AgentRunner {
     const existing = this.store.getTask(taskId);
     if (!existing) throw new Error(`Task not found: ${taskId}`);
 
+    // Pre-review commit gate: a worktree-backed task must be cleanly committed
+    // on its own task branch before a PASS/FAIL round, so `reviewedCommit` is
+    // guaranteed to name the exact audited snapshot.
+    let effectiveReview = review;
+    if (existing.worktree && existing.isGitRepo && review.verdict !== "N/A") {
+      if (!existing.worktreePath) {
+        throw new Error(
+          `Cannot record ${review.role} review: task "${taskId}" is worktree-backed but has no worktreePath.`,
+        );
+      }
+      assertWorktreeOnTaskBranch(existing.worktreePath, existing.branch);
+
+      const gitState = inspectTaskGitState(existing);
+      if (gitState.dirty) {
+        throw new Error(
+          `Cannot record ${review.role} review while worktree has uncommitted changes (${gitState.stagedCount} staged, ${gitState.unstagedCount} unstaged, ${gitState.untrackedCount} untracked). Commit changes cleanly on branch "${existing.branch}" via pilot_commit first so reviewedCommit matches the audited snapshot.`,
+        );
+      }
+      if (!gitState.headCommit) {
+        throw new Error(
+          `Cannot record ${review.role} review: worktree HEAD could not be resolved for task "${taskId}".`,
+        );
+      }
+      // A caller-supplied reviewedCommit must name the commit actually audited.
+      if (review.reviewedCommit && review.reviewedCommit !== gitState.headCommit) {
+        throw new Error(
+          `Cannot record ${review.role} review: reviewedCommit "${review.reviewedCommit}" does not match current worktree HEAD "${gitState.headCommit}".`,
+        );
+      }
+      // Always bind the round to the audited HEAD so freshness checks cannot be
+      // satisfied by a stale or caller-chosen commit.
+      effectiveReview = { ...review, reviewedCommit: gitState.headCommit };
+    }
+
     const effective = loadEffectiveConfig(this.store.dataDir, existing.repoRoot);
     // The diff whitelist is the user/diff override for Stage 2: a security-
     // sensitive diff both triggers the gate and forbids a Security N/A.
     const whitelist = computeDiff(existing).reviewWhitelist;
-    validateReviewRecord(existing, effective.config, review, whitelist);
+    validateReviewRecord(existing, effective.config, effectiveReview, whitelist);
 
     const updated = this.store.updateTask(taskId, (task) => {
       // Round numbers are per role (1..n within PMQA or Security), not global.
-      const nextRound = task.reviews.filter((r) => r.role === review.role).length + 1;
+      const nextRound = task.reviews.filter((r) => r.role === effectiveReview.role).length + 1;
       task.reviews.push({
-        ...review,
+        ...effectiveReview,
         round: nextRound,
         recordedAt: new Date().toISOString(),
       });
@@ -526,6 +618,340 @@ export class AgentRunner {
   getReviewGate(task: TaskRecord, whitelist?: ReviewWhitelistResult): ReviewGateSummary {
     const effective = loadEffectiveConfig(this.store.dataDir, task.repoRoot);
     return evaluateReviewGate(task, effective.config, whitelist);
+  }
+
+  /** Inspect a task's Git lifecycle state by id. */
+  getGitState(taskId: string): TaskGitState {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    return inspectTaskGitState(task);
+  }
+
+  /** Inspect a task's Git lifecycle state from an already-loaded record. */
+  getGitStateForTask(task: TaskRecord): TaskGitState {
+    return inspectTaskGitState(task);
+  }
+
+  /** Pre-review commit gate: commit clean worktree changes on the task branch. */
+  commitTask(
+    taskId: string,
+    params: { message: string; paths?: string[] },
+  ): { task: TaskRecord; commitSha: string; branch?: string; gitState: TaskGitState; diff: DiffSummary } {
+    if (this.active.has(taskId)) {
+      throw new Error(`Cannot commit while task "${taskId}" is still running. Stop it first.`);
+    }
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (!task.isGitRepo || !task.worktree || !task.worktreePath) {
+      throw new Error(
+        `Task "${taskId}" is not a worktree-backed Git task; pilot_commit requires worktree isolation.`,
+      );
+    }
+    // Never commit onto a detached HEAD or a branch other than the task branch.
+    assertWorktreeOnTaskBranch(task.worktreePath, task.branch);
+
+    const diff = computeDiff(task);
+    if (diff.forbiddenViolations.length > 0) {
+      throw new Error(
+        `Refusing to commit: forbidden files modified: ${diff.forbiddenViolations.join(", ")}.`,
+      );
+    }
+
+    const { commitSha, summary } = commitWorktreeChanges(
+      task.worktreePath,
+      params.message,
+      params.paths,
+    );
+    this.store.appendEvent(taskId, {
+      seq: Date.now(),
+      timestamp: new Date().toISOString(),
+      kind: "system",
+      message: `Committed ${commitSha.slice(0, 8)} on ${task.branch}: ${summary}`,
+    });
+
+    const updated = this.store.getTask(taskId)!;
+    const gitState = inspectTaskGitState(updated);
+    return { task: updated, commitSha, branch: task.branch, gitState, diff };
+  }
+
+  /** Review-gated integration of a worktree branch (local merge or opt-in PR). */
+  mergeTask(
+    taskId: string,
+    params: MergeTaskParams = {},
+  ): {
+    task: TaskRecord;
+    mode: "merge" | "pr";
+    mergeCommit?: string;
+    targetBranch?: string;
+    strategy?: MergeStrategy;
+    prUrl?: string;
+    pushedRemote?: string;
+    pushedBranch?: string;
+    removedWorktree: boolean;
+    deletedBranch: boolean;
+    gitState: TaskGitState;
+    reviewGate: ReviewGateSummary;
+  } {
+    if (this.active.has(taskId)) {
+      throw new Error(`Cannot merge while task "${taskId}" is still running. Stop it first.`);
+    }
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (!task.isGitRepo || !task.worktree || !task.repoRoot || !task.worktreePath || !task.branch) {
+      throw new Error(`Task "${taskId}" is not a mergeable worktree-backed Git task.`);
+    }
+    if (task.mergedAt) {
+      throw new Error(`Task "${taskId}" is already merged.`);
+    }
+    if (params.createPr === true && params.push !== true) {
+      throw new Error(
+        "createPr=true requires push=true so the task branch is explicitly pushed before opening a PR.",
+      );
+    }
+
+    const gitState = inspectTaskGitState(task);
+    if (gitState.dirty) {
+      throw new Error(
+        `Cannot merge task "${taskId}" while its worktree has uncommitted changes (${gitState.stagedCount} staged, ${gitState.unstagedCount} unstaged, ${gitState.untrackedCount} untracked). Commit cleanly via pilot_commit first.`,
+      );
+    }
+    if (gitState.aheadCount === 0) {
+      throw new Error(
+        `Task branch "${task.branch}" has no commits ahead of baseCommit; nothing to merge.`,
+      );
+    }
+    // The commit we are about to integrate must belong to the task branch.
+    assertWorktreeOnTaskBranch(task.worktreePath, task.branch);
+    const headCommit = gitState.headCommit;
+    if (!headCommit) {
+      throw new Error(
+        `Cannot merge task "${taskId}": worktree HEAD could not be resolved.`,
+      );
+    }
+
+    const diff = computeDiff(task);
+    if (diff.forbiddenViolations.length > 0) {
+      throw new Error(
+        `Refusing to merge: forbidden files modified: ${diff.forbiddenViolations.join(", ")}.`,
+      );
+    }
+
+    const reviewGate = this.getReviewGate(task, diff.reviewWhitelist);
+    if (!reviewGate.closed) {
+      throw new Error(
+        `Cannot integrate task "${taskId}" while review gate is open: ${reviewGate.nextAction}.`,
+      );
+    }
+
+    // Reviewed-commit freshness: every passed required review must cover HEAD.
+    const requiredPassed = [reviewGate.pmqa, reviewGate.security].filter(
+      (role) => role.requiredForCompletion && role.status === "passed",
+    );
+    const staleReviewError = (): Error =>
+      new Error(
+        `Worktree HEAD (${headCommit.slice(0, 8)}) has commits newer than the latest passed review. Run an incremental re-review before merging.`,
+      );
+
+    for (const role of requiredPassed) {
+      if (!role.reviewedCommit) {
+        throw new Error(
+          `Cannot merge task "${taskId}": ${role.role} is required and passed but has no reviewedCommit recorded. Run a fresh ${role.role} review on the current HEAD first.`,
+        );
+      }
+      if (!isAncestorCommit(task.worktreePath, role.reviewedCommit, headCommit)) {
+        throw staleReviewError();
+      }
+    }
+
+    // The most recently recorded required+passed review must be exactly HEAD.
+    let latestRole: (typeof requiredPassed)[number] | undefined;
+    let latestIdx = -1;
+    for (const role of requiredPassed) {
+      const idx = latestIndexFor(task, role.role);
+      if (idx > latestIdx) {
+        latestIdx = idx;
+        latestRole = role;
+      }
+    }
+    if (latestRole && latestRole.reviewedCommit !== headCommit) {
+      throw staleReviewError();
+    }
+
+    // Triggered Security is a hard second key: a PMQA pass on a newer commit
+    // must never smuggle an un-reviewed Security surface past the gate.
+    if (
+      reviewGate.securityTriggered &&
+      reviewGate.security.requiredForCompletion &&
+      reviewGate.security.status === "passed" &&
+      reviewGate.security.reviewedCommit !== headCommit
+    ) {
+      throw new Error(
+        `Worktree HEAD (${headCommit.slice(0, 8)}) has commits newer than the latest Security review. Run an incremental Security re-review before merging.`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    let removedWorktree = false;
+    let deletedBranch = false;
+
+    if (params.createPr === true) {
+      const remote = params.remote ?? "origin";
+      const repoBranch = inspectRepo(task.repoRoot).branch;
+      const prBase =
+        params.prBase ??
+        params.targetBranch ??
+        task.baseBranch ??
+        (repoBranch && repoBranch !== "HEAD" ? repoBranch : undefined);
+      if (!prBase || prBase === "HEAD") {
+        throw new Error("Cannot determine a valid PR base branch for createPr.");
+      }
+
+      pushBranch(task.repoRoot, remote, task.branch, true);
+
+      const prTitle = params.prTitle?.trim() || task.title;
+      const prBody =
+        params.prBody?.trim() ||
+        [
+          "## Summary",
+          task.title,
+          "",
+          "## Branch",
+          `\`${task.branch}\` (base: \`${prBase}\`)`,
+          "",
+          "## Changes",
+          `${diff.files.length} file(s) changed`,
+          "",
+          "## Review",
+          `PMQA: ${reviewGate.pmqa.status}${reviewGate.pmqa.reviewedCommit ? ` (${reviewGate.pmqa.reviewedCommit.slice(0, 8)})` : ""}`,
+          `Security: ${reviewGate.security.status}${reviewGate.security.reviewedCommit ? ` (${reviewGate.security.reviewedCommit.slice(0, 8)})` : ""}`,
+        ].join("\n");
+
+      const prUrl = createGitHubPr(task.repoRoot, {
+        base: prBase,
+        head: task.branch,
+        title: prTitle,
+        body: prBody,
+        draft: params.prDraft,
+      });
+
+      this.store.updateTask(taskId, (t) => {
+        t.pushedAt = now;
+        t.pushedRemote = remote;
+        t.pushedBranch = task.branch;
+        t.prUrl = prUrl;
+      });
+      this.store.appendEvent(taskId, {
+        seq: Date.now(),
+        timestamp: now,
+        kind: "system",
+        message: `Pushed ${task.branch} to ${remote} and opened PR: ${prUrl}`,
+      });
+
+      if (params.cleanup === true) {
+        const res = cleanupWorktree(task.repoRoot, task.worktreePath, task.branch, {
+          deleteBranch: false,
+          force: false,
+        });
+        removedWorktree = res.removedWorktree;
+        deletedBranch = res.deletedBranch;
+        this.store.updateTask(taskId, (t) => {
+          t.cleanedUpAt = new Date().toISOString();
+        });
+      }
+
+      const updated = this.store.getTask(taskId)!;
+      return {
+        task: updated,
+        mode: "pr",
+        prUrl,
+        pushedRemote: remote,
+        pushedBranch: task.branch,
+        removedWorktree,
+        deletedBranch,
+        gitState: inspectTaskGitState(updated),
+        reviewGate,
+      };
+    }
+
+    // Local merge (default).
+    const strategy = params.strategy ?? "merge";
+    const repoBranch = inspectRepo(task.repoRoot).branch;
+    const targetBranch =
+      params.targetBranch ??
+      task.baseBranch ??
+      (repoBranch && repoBranch !== "HEAD" ? repoBranch : undefined);
+    const commitMessage =
+      params.commitMessage?.trim() ||
+      (strategy === "squash"
+        ? `${task.taskKind}: ${task.title} (${task.taskId})`
+        : `Merge ${task.branch}: ${task.title}`);
+
+    const mergeResult = mergeWorktreeBranch(task.repoRoot, task.branch, {
+      targetBranch,
+      strategy,
+      commitMessage,
+    });
+
+    this.store.updateTask(taskId, (t) => {
+      t.mergedAt = now;
+      t.mergeCommit = mergeResult.mergeCommit;
+      t.mergeStrategy = mergeResult.strategy;
+      t.mergedIntoBranch = mergeResult.targetBranch;
+    });
+    this.store.appendEvent(taskId, {
+      seq: Date.now(),
+      timestamp: now,
+      kind: "system",
+      message: `Merged ${task.branch} into ${mergeResult.targetBranch} (${mergeResult.strategy}) as ${mergeResult.mergeCommit.slice(0, 8)}`,
+    });
+
+    let pushedRemote: string | undefined;
+    let pushedBranch: string | undefined;
+    if (params.push === true) {
+      const remote = params.remote ?? "origin";
+      pushBranch(task.repoRoot, remote, mergeResult.targetBranch, false);
+      this.store.updateTask(taskId, (t) => {
+        t.pushedAt = now;
+        t.pushedRemote = remote;
+        t.pushedBranch = mergeResult.targetBranch;
+      });
+      this.store.appendEvent(taskId, {
+        seq: Date.now(),
+        timestamp: now,
+        kind: "system",
+        message: `Pushed ${mergeResult.targetBranch} to ${remote}`,
+      });
+      pushedRemote = remote;
+      pushedBranch = mergeResult.targetBranch;
+    }
+
+    if (params.cleanup !== false) {
+      const res = cleanupWorktree(task.repoRoot, task.worktreePath, task.branch, {
+        deleteBranch: true,
+        force: false,
+        forceDeleteBranch: strategy === "squash",
+      });
+      removedWorktree = res.removedWorktree;
+      deletedBranch = res.deletedBranch;
+      this.store.updateTask(taskId, (t) => {
+        t.cleanedUpAt = new Date().toISOString();
+      });
+    }
+
+    const updated = this.store.getTask(taskId)!;
+    return {
+      task: updated,
+      mode: "merge",
+      mergeCommit: mergeResult.mergeCommit,
+      targetBranch: mergeResult.targetBranch,
+      strategy: mergeResult.strategy,
+      pushedRemote,
+      pushedBranch,
+      removedWorktree,
+      deletedBranch,
+      gitState: inspectTaskGitState(updated),
+      reviewGate,
+    };
   }
 
   cleanupTask(

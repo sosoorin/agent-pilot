@@ -129,7 +129,7 @@ export const DEFAULT_CONFIG: AgentPilotConfig = {
     },
   },
   defaults: {
-    worktree: false,
+    worktree: true,
     isolateContext: true,
   },
 };
@@ -287,7 +287,10 @@ export function mergeConfigs(
       ),
     },
     defaults: {
-      worktree: override?.defaults?.worktree ?? base.defaults.worktree,
+      // Worktree isolation is mandatory for all write-capable tasks. Legacy
+      // config.json / .agent-pilot.json files with `worktree: false` are
+      // upgraded in-memory without crashing.
+      worktree: true,
       isolateContext: override?.defaults?.isolateContext ?? base.defaults.isolateContext,
     },
   };
@@ -304,6 +307,11 @@ export function saveGlobalConfig(
   dataDir: string,
   patch: AgentPilotConfigPatch,
 ): AgentPilotConfig {
+  if (patch.defaults?.worktree === false) {
+    throw new Error(
+      "Git worktree isolation is mandatory for write tasks and cannot be disabled in configuration.",
+    );
+  }
   const filePath = globalConfigPath(dataDir);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const current = loadGlobalConfig(dataDir);

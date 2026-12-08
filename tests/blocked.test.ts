@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -332,6 +333,14 @@ test("AgentRunner persists blocked state and clears it when the task is resumed"
   try {
     const workdir = path.join(tmpDir, "repo");
     fs.mkdirSync(workdir, { recursive: true });
+    // Write-capable dispatches now require a Git repository with at least one
+    // commit for mandatory worktree isolation.
+    execFileSync("git", ["init", "-b", "main"], { cwd: workdir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: workdir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workdir, stdio: "ignore" });
+    fs.writeFileSync(path.join(workdir, "README.md"), "# demo\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: workdir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: workdir, stdio: "ignore" });
     const binDir = path.join(tmpDir, "bin");
     fs.mkdirSync(binDir, { recursive: true });
     const fakePi = path.join(binDir, "fake-pi");
