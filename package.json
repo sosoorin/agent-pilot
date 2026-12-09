@@ -5,6 +5,14 @@
   "private": true,
   "type": "module",
   "description": "Antigravity desktop plugin for orchestrating multi-CLI coding agents (pi, claude, codex) plus native agy subagents with tiered model config, worktree isolation, and independent review tracking.",
+  "homepage": "https://github.com/sosoorin/agent-pilot#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sosoorin/agent-pilot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sosoorin/agent-pilot/issues"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.json",
     "build:server": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.mjs",
