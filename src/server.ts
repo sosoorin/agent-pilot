@@ -97,6 +97,7 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
     engine: task.engine,
     model: task.model,
     modelTier: task.modelTier,
+    ...(task.tierReason ? { tierReason: task.tierReason } : {}),
     modelSource: task.modelSource,
     agyModel: task.agyModel,
     activeStage: task.activeStage,
@@ -424,9 +425,18 @@ export function createAgentPilotServer(
         engine: ExecutionEngineSchema.optional().describe(
           "Execution engine override ('pi' | 'claude' | 'codex' | 'agy'). CLI engines spawn a worker subprocess; 'agy' opens a host-managed task card (with worktree isolation for write tasks) and returns agyExecution context.",
         ),
-        tier: ModelTierSchema.optional().describe(
-          "Configured model tier ('small' for routine edits, 'large' for complex tasks, 'research' for read-only exploration). Defaults to 'research' when toolProfile is 'read_only', otherwise config.defaultTier.",
+        tier: ModelTierSchema.describe(
+          "Required worker tier chosen autonomously by the controller ('small' | 'large' | 'research'). Evaluate 5 dimensions: Scope (cross-module / >3 files), Contract (public API / schema / persistence / lifecycle / CLI), State (concurrency / caching / migration / retry / ordering), Security (auth / permissions / untrusted input / external command / path / secrets), Uncertainty (unclear root cause / fuzzy requirements / risky refactor). Choose 'large' if ANY applies or when uncertain; choose 'small' only when all 5 are low-risk and bounded; choose 'research' for standalone read_only tasks.",
         ),
+        tierReason: z
+          .string()
+          .trim()
+          .min(1)
+          .max(300)
+          .optional()
+          .describe(
+            "Optional concise (1-sentence, max 300 chars) rationale explaining why this tier was selected.",
+          ),
         model: AcceptableModelIdSchema.optional().describe(
           "Explicit model ID override (e.g. from pilot_list_engines). Overrides configured tier.",
         ),
@@ -527,6 +537,7 @@ export function createAgentPilotServer(
           cwd: args.cwd,
           engine: args.engine,
           tier: args.tier,
+          tierReason: args.tierReason,
           model: args.model,
           toolProfile: args.toolProfile,
           customTools: args.customTools,

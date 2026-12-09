@@ -75,7 +75,7 @@ All `pilot_*` **task** tools below require a non-empty `cwd` and are strictly pr
 | Tool | Purpose |
 | --- | --- |
 | `pilot_list_engines` | Inspect `pi`, `claude`, `codex`, and `agy`: install state, version, capabilities, models/tiers |
-| `pilot_dispatch` | Open a task card: freeze `baseCommit`, create mandatory worktree (write tasks), render `brief.md`, and either spawn a CLI worker (`pi` / `claude` / `codex`) or return `{ workdir, brief, agyExecution }` for native `agy` execution |
+| `pilot_dispatch` | Open a task card with required autonomous `tier` (`small` / `large` / `research`) and optional `tierReason`: freeze `baseCommit`, create mandatory worktree (write tasks), render `brief.md`, and either spawn a CLI worker (`pi` / `claude` / `codex`) or return `{ workdir, brief, agyExecution }` for native `agy` execution |
 | `pilot_resume(cwd, ...)` | Resume an existing task in-place on the same engine (persisted CLI session or a new host-managed `agy` rework run; also answers `blocked` tasks) |
 | `pilot_run_stage(cwd, taskId, stage, prompt, ...)` | Attach a read-only sub-stage (`pmqa` / `security` / `plan` / `research`) to an existing parent task card in its `workdir` (**1 Task = 1 Card**; never creates a detached `research` card) |
 | `pilot_update_task(cwd, taskId, ...)` | Report lifecycle transitions (`running` / `blocked` / `completed` / `failed` / `stopped`), `model`, summaries, or timeline `eventMessage` notes for host-managed `agy` tasks and attached stage runs |
@@ -121,7 +121,6 @@ Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optional
 
 ```json
 {
-  "defaultTier": "small",
   "plan": { "engine": "agy", "agyModel": "inherit" },
   "tiers": {
     "small":    { "engine": "claude", "model": "sonnet", "thinking": "low" },
@@ -137,10 +136,11 @@ Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optional
 ```
 
 1. **Stages**: `plan` (planning), `tiers.small` (fast routine work), `tiers.large` (complex tasks & rework escalation), `tiers.research` (read-only exploration), `review.pmqa` and `review.security` (independent review).
-2. **Per-stage fields**: `engine` (`pi` | `claude` | `codex` | `agy`), plus `model` and `thinking` for CLI engines, or `agyModel` (`auto` | `inherit` | `pro` | `flash` | `flash_lite`) for `agy`. Review stages additionally accept `policy` (`auto` | `required` | `skip`), defaulting to `required` for `pmqa` and `auto` for `security`, `requiredForCompletion` (default `true`), and `maxRounds` (`1`–`5`, default `3`, independent per-role failed-round circuit-breaker limit). Setting `requiredForCompletion: false` makes that role **advisory**: it is still evaluated and reported, but it does not block `reviewGate.closed` or `pilot_cleanup`. At least one role must remain required — `pilot_config_set` / `app_save_config` reject a config where both are `false`. Legacy `defaults.maxReviewRounds` is still honored as a fallback for both roles when per-role `maxRounds` is omitted.
-3. **Precedence**: `explicit model` > `project .agent-pilot.json` > `global config.json` > `AGENT_PILOT_DEFAULT_MODEL` > adapter auto model (first `pi --list-models` entry, or the CLI default for `claude` / `codex`).
-4. **Editing**: Click **Config** in the Agent Pilot console — the detected-engine strip shows what is installed, and each stage row renders engine-specific controls — or call `pilot_config_set`.
-5. **Mandatory worktree**: `defaults.worktree` is always `true` in-memory; legacy `config.json` / `.agent-pilot.json` files with `worktree: false` are upgraded silently, and `pilot_config_set` / `app_save_config` reject an explicit `defaults.worktree: false`.
+2. **Autonomous Tier Selection**: There is no global `defaultTier` setting — `pilot_dispatch` requires an explicit `tier` (`small` | `large` | `research`) chosen autonomously by the controller (with optional `tierReason` provenance surfaced in `brief.md`, task summaries, and the console). For write-capable tasks, the controller evaluates 5 Kander-inspired dimensions — **Scope**, **Contract**, **State**, **Security**, and **Uncertainty** — choosing `large` if any applies or when uncertain, `small` only when all five are bounded and low-risk, and `research` for standalone `read_only` tasks. Legacy `config.json` / `.agent-pilot.json` files that still contain `"defaultTier"` parse cleanly and drop the key when re-saved.
+3. **Per-stage fields**: `engine` (`pi` | `claude` | `codex` | `agy`), plus `model` and `thinking` for CLI engines, or `agyModel` (`auto` | `inherit` | `pro` | `flash` | `flash_lite`) for `agy`. Review stages additionally accept `policy` (`auto` | `required` | `skip`), defaulting to `required` for `pmqa` and `auto` for `security`, `requiredForCompletion` (default `true`), and `maxRounds` (`1`–`5`, default `3`, independent per-role failed-round circuit-breaker limit). Setting `requiredForCompletion: false` makes that role **advisory**: it is still evaluated and reported, but it does not block `reviewGate.closed` or `pilot_cleanup`. At least one role must remain required — `pilot_config_set` / `app_save_config` reject a config where both are `false`. Legacy `defaults.maxReviewRounds` is still honored as a fallback for both roles when per-role `maxRounds` is omitted.
+4. **Precedence**: `explicit model` > `project .agent-pilot.json` > `global config.json` > `AGENT_PILOT_DEFAULT_MODEL` > adapter auto model (first `pi --list-models` entry, or the CLI default for `claude` / `codex`).
+5. **Editing**: Click **Config** in the Agent Pilot console — the detected-engine strip shows what is installed, and each stage row renders engine-specific controls — or call `pilot_config_set`.
+6. **Mandatory worktree**: `defaults.worktree` is always `true` in-memory; legacy `config.json` / `.agent-pilot.json` files with `worktree: false` are upgraded silently, and `pilot_config_set` / `app_save_config` reject an explicit `defaults.worktree: false`.
 
 ### AGY Compliance
 

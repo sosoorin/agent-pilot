@@ -13,7 +13,6 @@ import type {
   ReviewStageConfig,
   StageEngineConfig,
   ThinkingLevel,
-  ToolProfile,
 } from "./types.js";
 
 export const ExecutionEngineSchema = z.enum(["pi", "claude", "codex", "agy"]);
@@ -82,7 +81,6 @@ export const ReviewStageConfigPatchSchema = StageEngineConfigPatchSchema.extend(
 });
 
 export const AgentPilotConfigPatchSchema = z.object({
-  defaultTier: ModelTierSchema.optional(),
   plan: StageEngineConfigPatchSchema.optional(),
   tiers: z
     .object({
@@ -135,7 +133,6 @@ export function stricterReviewPolicy(a: ReviewPolicy, b: ReviewPolicy): ReviewPo
 export type TierModelConfig = StageEngineConfig;
 
 export const DEFAULT_CONFIG: AgentPilotConfig = {
-  defaultTier: "small",
   plan: { engine: "agy", agyModel: "inherit" },
   tiers: {
     small: { engine: "pi" },
@@ -293,7 +290,6 @@ export function mergeConfigs(
 ): AgentPilotConfig {
   const legacyMaxRounds = override?.defaults?.maxReviewRounds;
   return {
-    defaultTier: override?.defaultTier ?? base.defaultTier,
     plan: mergeStageEntry(base.plan, override?.plan),
     tiers: {
       small: mergeStageEntry(base.tiers.small, override?.tiers?.small),
@@ -385,8 +381,7 @@ export interface ResolveExecutionTargetInput {
   explicitEngine?: ExecutionEngine;
   explicitModel?: string;
   explicitThinking?: ThinkingLevel;
-  tier?: ModelTier;
-  toolProfile?: ToolProfile;
+  tier: ModelTier;
   effective: EffectiveConfigResult;
   /**
    * Adapter-provided auto fallback (pi: first `pi --list-models` entry,
@@ -424,9 +419,7 @@ function stageFor(
 export function resolveExecutionTarget(
   input: ResolveExecutionTargetInput,
 ): ResolvedExecutionTarget {
-  const tier: ModelTier =
-    input.tier ??
-    (input.toolProfile === "read_only" ? "research" : input.effective.config.defaultTier);
+  const tier: ModelTier = input.tier;
 
   const { project, global } = stageFor(input.effective, tier);
 

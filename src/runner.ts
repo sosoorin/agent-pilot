@@ -66,6 +66,7 @@ export interface DispatchParams {
   cwd: string;
   engine?: ExecutionEngine;
   tier?: ModelTier;
+  tierReason?: string;
   model?: string;
   toolProfile?: ToolProfile;
   customTools?: string;
@@ -176,13 +177,30 @@ const PROFILE_TOOLS: Record<Exclude<ToolProfile, "custom">, string> = {
 export function renderBriefMarkdown(
   title: string,
   brief: BriefInput,
-  gitContext?: { worktree?: boolean; branch?: string; baseBranch?: string },
+  gitContext?: {
+    worktree?: boolean;
+    branch?: string;
+    baseBranch?: string;
+    tier?: ModelTier;
+    tierReason?: string;
+  },
 ): string {
   const listOrNone = (items?: string[], fallback = "None specified") =>
     items && items.length > 0 ? items.map((i) => `- ${i}`).join("\n") : `- ${fallback}`;
 
+  const cleanTierReason = gitContext?.tierReason
+    ? sanitizeWorkerText(gitContext.tierReason.replace(/[\r\n]+/g, " "), false)
+        .trim()
+        .slice(0, 300) || undefined
+    : undefined;
+
+  const tierLineParts: string[] = [];
+  if (gitContext?.tier) tierLineParts.push(`**Tier:** \`${gitContext.tier}\``);
+  if (cleanTierReason) tierLineParts.push(`**Tier Reason:** ${cleanTierReason}`);
+
   const sections = [
     `# Task Brief: ${title}`,
+    ...(tierLineParts.length > 0 ? ["", tierLineParts.join(" — ")] : []),
     "",
     "## 1. Goal",
     brief.goal.trim(),
@@ -459,12 +477,29 @@ export class AgentRunner {
       );
     }
 
+    let resolvedTier: ModelTier;
+    if (isReadOnly) {
+      resolvedTier = params.tier ?? "research";
+    } else {
+      if (!params.tier) {
+        throw new Error(
+          `tier is required for write-capable tasks (toolProfile='${toolProfile}'). The controller must autonomously choose 'small' or 'large' (choose 'large' when uncertain).`,
+        );
+      }
+      resolvedTier = params.tier;
+    }
+
+    const tierReason = params.tierReason
+      ? sanitizeWorkerText(params.tierReason.replace(/[\r\n]+/g, " "), false)
+          .trim()
+          .slice(0, 300) || undefined
+      : undefined;
+
     const target = resolveExecutionTarget({
       explicitEngine: params.engine,
       explicitModel: params.model,
       explicitThinking: params.thinking,
-      tier: params.tier,
-      toolProfile,
+      tier: resolvedTier,
       effective,
       fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
     });
@@ -503,6 +538,8 @@ export class AgentRunner {
       worktree: useWorktree,
       branch,
       baseBranch,
+      tier: target.tier,
+      tierReason,
     });
 
     if (target.engine === "agy") {
@@ -545,6 +582,7 @@ export class AgentRunner {
         engine: "agy",
         model,
         modelTier: target.tier,
+        ...(tierReason ? { tierReason } : {}),
         modelSource,
         agyModel,
         activeStage: initialStage,
@@ -612,6 +650,7 @@ export class AgentRunner {
       engine,
       model,
       modelTier: target.tier,
+      ...(tierReason ? { tierReason } : {}),
       modelSource: target.modelSource,
       activeStage: initialStage,
       toolProfile,
@@ -700,8 +739,10 @@ export class AgentRunner {
         const resolved = resolveExecutionTarget({
           explicitEngine: "agy",
           explicitModel: params.model,
-          tier: params.tier ?? task.modelTier,
-          toolProfile: task.toolProfile,
+          tier:
+            params.tier ??
+            task.modelTier ??
+            (task.toolProfile === "read_only" ? "research" : "large"),
           effective,
           fallbackAutoModel: (target) => this.fallbackAutoModel(target),
         });
@@ -787,8 +828,10 @@ export class AgentRunner {
         explicitEngine: engine,
         explicitModel: params.model,
         explicitThinking: params.thinking,
-        tier: params.tier ?? task.modelTier,
-        toolProfile: task.toolProfile,
+        tier:
+          params.tier ??
+          task.modelTier ??
+          (task.toolProfile === "read_only" ? "research" : "large"),
         effective,
         fallbackAutoModel: (target) => this.fallbackAutoModel(target),
       });

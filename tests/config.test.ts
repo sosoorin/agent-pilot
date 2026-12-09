@@ -20,7 +20,7 @@ function tempDir(label: string): string {
 }
 
 test("DEFAULT_CONFIG describes agy plan/review stages with pi CLI tiers", () => {
-  assert.equal(DEFAULT_CONFIG.defaultTier, "small");
+  assert.equal("defaultTier" in DEFAULT_CONFIG, false);
   assert.deepEqual(DEFAULT_CONFIG.plan, { engine: "agy", agyModel: "inherit" });
   assert.deepEqual(DEFAULT_CONFIG.tiers, {
     small: { engine: "pi" },
@@ -91,7 +91,6 @@ test("saveGlobalConfig persists multi-engine stages and clears fields with empty
   const dataDir = tempDir("cfg-save");
   try {
     const updated = saveGlobalConfig(dataDir, {
-      defaultTier: "large",
       plan: { engine: "pi", model: "anthropic/claude-sonnet-4", thinking: "high" },
       tiers: {
         small: { engine: "claude", model: "sonnet", thinking: "low" },
@@ -105,7 +104,7 @@ test("saveGlobalConfig persists multi-engine stages and clears fields with empty
       defaults: { worktree: true, isolateContext: false },
     });
 
-    assert.equal(updated.defaultTier, "large");
+    assert.equal("defaultTier" in updated, false);
     assert.deepEqual(updated.plan, {
       engine: "pi",
       model: "anthropic/claude-sonnet-4",
@@ -227,7 +226,6 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
     delete process.env.PI_PILOT_DEFAULT_MODEL;
 
     saveGlobalConfig(dataDir, {
-      defaultTier: "small",
       tiers: {
         small: { engine: "pi", model: "global/small-m", thinking: "low" },
         large: { engine: "claude", model: "global/large-m", thinking: "high" },
@@ -250,6 +248,7 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
 
     // 1. Explicit engine/model/thinking wins over everything.
     const explicit = resolveExecutionTarget({
+      tier: "small",
       explicitEngine: "pi",
       explicitModel: "explicit/m",
       explicitThinking: "max",
@@ -261,8 +260,12 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
     assert.equal(explicit.thinking, "max");
     assert.equal(explicit.modelSource, "explicit");
 
-    // 2. Project overlay overrides global for the default tier.
-    const project = resolveExecutionTarget({ effective, fallbackAutoModel: fallback });
+    // 2. Project overlay overrides global for the requested tier.
+    const project = resolveExecutionTarget({
+      tier: "small",
+      effective,
+      fallbackAutoModel: fallback,
+    });
     assert.equal(project.tier, "small");
     assert.equal(project.engine, "claude");
     assert.equal(project.model, "project/small-m");
@@ -280,9 +283,9 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
     assert.equal(global.thinking, "high");
     assert.equal(global.modelSource, "global-config:large");
 
-    // 4. read_only toolProfile auto-selects the research tier.
+    // 4. Explicit research tier uses configured research stage.
     const research = resolveExecutionTarget({
-      toolProfile: "read_only",
+      tier: "research",
       effective,
       fallbackAutoModel: fallback,
     });
@@ -309,6 +312,7 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
       const emptyEffective = loadEffectiveConfig(emptyDir);
       process.env.AGENT_PILOT_DEFAULT_MODEL = "env/model";
       const env = resolveExecutionTarget({
+        tier: "small",
         effective: emptyEffective,
         fallbackAutoModel: fallback,
       });
@@ -320,6 +324,7 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
       delete process.env.AGENT_PILOT_DEFAULT_MODEL;
       process.env.PI_PILOT_DEFAULT_MODEL = "legacy/env";
       const legacyPi = resolveExecutionTarget({
+        tier: "small",
         explicitEngine: "pi",
         effective: emptyEffective,
         fallbackAutoModel: fallback,
@@ -328,6 +333,7 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
       assert.equal(legacyPi.modelSource, "env");
 
       const legacyClaude = resolveExecutionTarget({
+        tier: "small",
         explicitEngine: "claude",
         effective: emptyEffective,
         fallbackAutoModel: fallback,
@@ -337,6 +343,7 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
 
       delete process.env.PI_PILOT_DEFAULT_MODEL;
       const auto = resolveExecutionTarget({
+        tier: "small",
         effective: emptyEffective,
         fallbackAutoModel: fallback,
       });
@@ -375,7 +382,8 @@ test("legacy config JSON without engine keeps stage default engines", () => {
     );
 
     const global = loadGlobalConfig(dataDir);
-    assert.equal(global.defaultTier, "large");
+    // Legacy defaultTier is ignored cleanly on read and omitted from loaded config.
+    assert.equal("defaultTier" in global, false);
     assert.equal(global.tiers.small.engine, "pi");
     assert.equal(global.tiers.small.model, "legacy/small");
     assert.equal(global.tiers.small.thinking, "low");
@@ -410,12 +418,33 @@ test("legacy config JSON without engine keeps stage default engines", () => {
 
     fs.writeFileSync(
       path.join(repoDir, ".pi-pilot.json"),
-      JSON.stringify({ tiers: { small: { model: "project/legacy" } } }),
+      JSON.stringify({ defaultTier: "large", tiers: { small: { model: "project/legacy" } } }),
       "utf8",
     );
     const effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal("defaultTier" in effective.config, false);
     assert.equal(effective.config.tiers.small.engine, "pi");
     assert.equal(effective.config.tiers.small.model, "project/legacy");
+
+    // Re-saving via saveGlobalConfig strips legacy defaultTier from disk.
+    fs.writeFileSync(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({
+        defaultTier: "large",
+        tiers: { small: { engine: "claude", model: "sonnet" } },
+      }),
+      "utf8",
+    );
+    const savedAfterLegacy = saveGlobalConfig(dataDir, {
+      tiers: { large: { engine: "codex", model: "gpt-5-codex" } },
+    });
+    assert.equal("defaultTier" in savedAfterLegacy, false);
+    assert.equal(savedAfterLegacy.tiers.small.engine, "claude");
+    assert.equal(savedAfterLegacy.tiers.large.engine, "codex");
+    const persistedRaw = JSON.parse(
+      fs.readFileSync(path.join(dataDir, "config.json"), "utf8"),
+    ) as Record<string, unknown>;
+    assert.equal("defaultTier" in persistedRaw, false);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -431,6 +460,7 @@ test("resolveExecutionTarget returns agy tiers as native host executions", () =>
     });
     const effective = loadEffectiveConfig(dataDir);
     const resolved = resolveExecutionTarget({
+      tier: "small",
       effective,
       fallbackAutoModel: () => {
         throw new Error("agy must not trigger CLI model discovery");
@@ -447,6 +477,7 @@ test("resolveExecutionTarget returns agy tiers as native host executions", () =>
     );
     const projectEffective = loadEffectiveConfig(dataDir, repoDir);
     const projectResolved = resolveExecutionTarget({
+      tier: "small",
       effective: projectEffective,
       fallbackAutoModel: () => "auto/pi",
     });
@@ -780,6 +811,7 @@ test('agyModel "auto" persists, merges over inherit, and clears back to inherit'
     // resolveExecutionTarget surfaces "auto" for the agy tier.
     const effective = loadEffectiveConfig(dataDir);
     const resolved = resolveExecutionTarget({
+      tier: "small",
       effective,
       fallbackAutoModel: () => {
         throw new Error("agy must not trigger CLI model discovery");
@@ -814,6 +846,7 @@ test('agyModel "auto" persists, merges over inherit, and clears back to inherit'
       const overlayEffective = loadEffectiveConfig(inheritDir, repoDir);
       assert.equal(overlayEffective.config.tiers.small.agyModel, "auto");
       const overlayResolved = resolveExecutionTarget({
+        tier: "small",
         effective: overlayEffective,
         fallbackAutoModel: () => "auto/pi",
       });

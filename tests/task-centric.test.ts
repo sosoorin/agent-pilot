@@ -264,6 +264,7 @@ test("Pure AGY task full lifecycle: dispatch -> worktree -> blocked -> resume ->
           title: "Reject no worktree",
           cwd: repoDir,
           engine: "agy",
+          tier: "small",
           toolProfile: "code",
           worktree: false,
           brief: { goal: "Should fail" },
@@ -280,6 +281,7 @@ test("Pure AGY task full lifecycle: dispatch -> worktree -> blocked -> resume ->
       brief: { goal: "Inspect app.ts", taskKind: "research" },
     });
     assert.equal(roTask.engine, "agy");
+    assert.equal(roTask.modelTier, "research");
     assert.equal(roTask.worktree, false);
     assert.equal(roTask.activeStage, "research");
     assert.equal(roTask.runs[0].stage, "research");
@@ -298,6 +300,7 @@ test("Pure AGY task full lifecycle: dispatch -> worktree -> blocked -> resume ->
       title: "Implement feature in agy",
       cwd: repoDir,
       engine: "agy",
+      tier: "small",
       brief: {
         goal: "Bump exported version to 2",
         allowedFiles: ["src/app.ts"],
@@ -524,6 +527,7 @@ test("runStage attaches CLI stage runs to an existing task without creating new 
       title: "Primary task for CLI stage attachment",
       cwd: repoDir,
       engine: "agy",
+      tier: "small",
       brief: { goal: "Implement change" },
     });
     fs.writeFileSync(
@@ -700,6 +704,7 @@ test("runStage with AGY auto-settles when matching recordReview is called and re
       title: "AGY review auto-settle",
       cwd: repoDir,
       engine: "agy",
+      tier: "small",
       brief: { goal: "Update app.ts" },
     });
     fs.writeFileSync(path.join(task.worktreePath!, "src", "app.ts"), "export const v = 9;\n", "utf8");
@@ -963,6 +968,7 @@ test("PMQA-1: updateTask rejects attaching a stage while primary AGY run is stil
       title: "Running primary AGY task",
       cwd: repoDir,
       engine: "agy",
+      tier: "small",
       brief: { goal: "Implement feature" },
     });
     assert.equal(task.status, "running");
@@ -1007,6 +1013,7 @@ test("PMQA-2 & PMQA-5: recordReview auto-link stops at primary runs, never reuse
       title: "Review link across rework",
       cwd: repoDir,
       engine: "agy",
+      tier: "small",
       brief: { goal: "Update app.ts" },
     });
     fs.writeFileSync(path.join(taskA.worktreePath!, "src", "app.ts"), "export const v = 10;\n", "utf8");
@@ -1085,6 +1092,7 @@ test("PMQA-2 & PMQA-5: recordReview auto-link stops at primary runs, never reuse
       title: "Review link no reuse",
       cwd: repoDir,
       engine: "agy",
+      tier: "small",
       brief: { goal: "Update app.ts" },
     });
     fs.writeFileSync(path.join(taskB.worktreePath!, "src", "app.ts"), "export const v = 20;\n", "utf8");
@@ -1255,6 +1263,7 @@ test("Security-4(a): updateTask always rejects mismatched stage while an attache
       title: "Stage mismatch guard",
       cwd: repoDir,
       engine: "agy",
+      tier: "small",
       brief: { goal: "Update app.ts" },
     });
     runner.updateTask({ taskId: task.taskId, cwd: repoDir, status: "completed", summary: "Done" });
@@ -1315,6 +1324,7 @@ test("Security-4(b): updateTask sanitizes blocked question, options, and affecte
       title: "Blocked sanitization",
       cwd: repoDir,
       engine: "agy",
+      tier: "small",
       brief: { goal: "Need decision" },
     });
 
@@ -1363,5 +1373,144 @@ test("Security-4(b): updateTask sanitizes blocked question, options, and affecte
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch enforces required tier on write tasks, defaults read_only to research, persists tierReason, and resumes legacy tasks safely", async () => {
+  const dataDir = tempDir("tier-enforce-data");
+  const repoDir = tempDir("tier-enforce-repo");
+  const binDir = tempDir("tier-enforce-bin");
+  const prevPiBin = process.env.PI_BIN;
+  try {
+    initGitRepo(repoDir);
+    const store = new TaskStore(dataDir);
+    const runner = new AgentRunner(store);
+    const project = resolveProject(repoDir);
+
+    // 1. Write-capable tasks reject omitted tier (default 'code', explicit 'code', and 'custom').
+    await assert.rejects(
+      () =>
+        runner.dispatch({
+          title: "Missing tier default code",
+          cwd: repoDir,
+          engine: "agy",
+          brief: { goal: "Edit app.ts" },
+        }),
+      /tier is required.*'small' or 'large'/i,
+    );
+    await assert.rejects(
+      () =>
+        runner.dispatch({
+          title: "Missing tier explicit code",
+          cwd: repoDir,
+          engine: "agy",
+          toolProfile: "code",
+          brief: { goal: "Edit app.ts" },
+        }),
+      /tier is required.*'small' or 'large'/i,
+    );
+    await assert.rejects(
+      () =>
+        runner.dispatch({
+          title: "Missing tier custom",
+          cwd: repoDir,
+          engine: "agy",
+          toolProfile: "custom",
+          customTools: "read,edit",
+          brief: { goal: "Edit app.ts" },
+        }),
+      /tier is required.*'small' or 'large'/i,
+    );
+    // No orphaned task or worktree created on rejection.
+    assert.equal(store.listTasks(project.projectId).length, 0);
+
+    // 2. read_only allows omitted tier and resolves to 'research'.
+    const roTask = await runner.dispatch({
+      title: "Read-only omitted tier",
+      cwd: repoDir,
+      engine: "agy",
+      toolProfile: "read_only",
+      tierReason: "  Standalone inspection of src/app.ts  ",
+      brief: { goal: "Inspect app.ts", taskKind: "research" },
+    });
+    assert.equal(roTask.modelTier, "research");
+    assert.equal(roTask.tierReason, "Standalone inspection of src/app.ts");
+    const roBrief = store.readBrief(roTask.taskId, roTask.projectId);
+    assert.ok(roBrief.includes("**Tier:** `research` — **Tier Reason:** Standalone inspection of src/app.ts"));
+
+    // 3. Write-capable AGY task persists sanitized tierReason and renders it in brief.md.
+    const agyWrite = await runner.dispatch({
+      title: "AGY tiered write",
+      cwd: repoDir,
+      engine: "agy",
+      tier: "large",
+      tierReason: "\u001b[31mAlters public schema\nacross 5 files\u001b[0m",
+      brief: { goal: "Update schema" },
+    });
+    assert.equal(agyWrite.modelTier, "large");
+    assert.equal(agyWrite.tierReason, "Alters public schema across 5 files");
+    const agyBrief = store.readBrief(agyWrite.taskId, agyWrite.projectId);
+    assert.ok(agyBrief.includes("**Tier:** `large` — **Tier Reason:** Alters public schema across 5 files"));
+
+    // 4. Write-capable CLI task persists tierReason as well.
+    const recordFile = path.join(binDir, "invocations.jsonl");
+    process.env.PI_BIN = writeFakePiBin(binDir, recordFile, { mode: "success" });
+    const cliWrite = await runner.dispatch({
+      title: "CLI tiered write",
+      cwd: repoDir,
+      engine: "pi",
+      tier: "small",
+      tierReason: "Single-file localized tweak",
+      model: "fake-provider/fake-model",
+      brief: { goal: "Localized tweak" },
+    });
+    assert.equal(cliWrite.modelTier, "small");
+    assert.equal(cliWrite.tierReason, "Single-file localized tweak");
+    assert.ok(
+      store
+        .readBrief(cliWrite.taskId, cliWrite.projectId)
+        .includes("**Tier:** `small` — **Tier Reason:** Single-file localized tweak"),
+    );
+
+    // 5. runner.resume handles legacy persisted tasks whose modelTier is undefined.
+    runner.updateTask({ taskId: agyWrite.taskId, cwd: repoDir, status: "completed", summary: "Done" });
+    store.updateTask(
+      agyWrite.taskId,
+      (t) => {
+        delete t.modelTier;
+      },
+      agyWrite.projectId,
+    );
+    const resumedLegacyWrite = await runner.resume({
+      taskId: agyWrite.taskId,
+      cwd: repoDir,
+      message: "Resume legacy write with explicit model",
+      model: "pro",
+    });
+    assert.equal(resumedLegacyWrite.modelTier, "large");
+    assert.equal(resumedLegacyWrite.model, "pro");
+
+    runner.updateTask({ taskId: roTask.taskId, cwd: repoDir, status: "completed", summary: "Done" });
+    store.updateTask(
+      roTask.taskId,
+      (t) => {
+        delete t.modelTier;
+      },
+      roTask.projectId,
+    );
+    const resumedLegacyRo = await runner.resume({
+      taskId: roTask.taskId,
+      cwd: repoDir,
+      message: "Resume legacy read_only with explicit model",
+      model: "flash",
+    });
+    assert.equal(resumedLegacyRo.modelTier, "research");
+    assert.equal(resumedLegacyRo.model, "flash");
+  } finally {
+    if (prevPiBin === undefined) delete process.env.PI_BIN;
+    else process.env.PI_BIN = prevPiBin;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
   }
 });

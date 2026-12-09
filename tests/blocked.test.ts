@@ -266,6 +266,18 @@ test("renderBriefMarkdown adds the escalation protocol and shifts Additional Con
   const withoutContext = renderBriefMarkdown("Escalation brief", { goal: "Do a scoped thing" });
   assert.ok(withoutContext.includes("## 6. Escalation & Uncertainty Protocol"));
   assert.ok(!withoutContext.includes("## 7. Additional Context"));
+  assert.ok(!withoutContext.includes("**Tier:**"));
+
+  const withTier = renderBriefMarkdown(
+    "Tiered brief",
+    { goal: "Change public contract" },
+    { tier: "large", tierReason: "Alters public config schema\nand runner dispatch" },
+  );
+  assert.ok(
+    withTier.includes(
+      "**Tier:** `large` — **Tier Reason:** Alters public config schema and runner dispatch",
+    ),
+  );
 });
 
 // ---------------------------------------------------------------------------

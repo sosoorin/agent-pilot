@@ -111,7 +111,6 @@ type StageValue = StageEngineConfig & {
 };
 
 interface AgentPilotConfig {
-  defaultTier: ModelTier;
   plan: StageEngineConfig;
   tiers: {
     small: StageEngineConfig;
@@ -156,6 +155,7 @@ interface TaskSummary {
   engine: ExecutionEngine;
   model: string;
   modelTier?: ModelTier;
+  tierReason?: string;
   modelSource?: string;
   agyModel?: AgyModelTier;
   activeStage?: RunStage;
@@ -1831,7 +1831,6 @@ export function AppView() {
       const res = await appRef.current.callServerTool({
         name: "app_save_config",
         arguments: {
-          defaultTier: configDraft.defaultTier,
           plan: toPatch(configDraft.plan),
           tiers: {
             small: toPatch(configDraft.tiers.small),
@@ -2244,7 +2243,14 @@ export function AppView() {
               {t.projectName}
             </span>
           )}
-          {t.modelTier && <span className="badge badge-neutral">{t.modelTier}</span>}
+          {t.modelTier && (
+            <span
+              className="badge badge-neutral"
+              title={t.tierReason ? `Tier ${t.modelTier}: ${t.tierReason}` : `Tier: ${t.modelTier}`}
+            >
+              {t.modelTier}
+            </span>
+          )}
           {modelLabel && <span className="mono">{modelLabel}</span>}
           {t.worktree && <span className="badge badge-neutral">worktree</span>}
           {t.mergedAt && <span className="badge badge-completed">merged</span>}
@@ -2445,40 +2451,13 @@ export function AppView() {
               </section>
 
               <section className="settings-section">
-                <h3>Default Worker Tier</h3>
-                <p className="settings-desc">
-                  Selected automatically when `pilot_dispatch` omits `tier` and `model`
-                  (`read_only` tasks default to `research`). Per-project
-                  `.agent-pilot.json` files override these global values.
-                </p>
-                <div className="tier-row">
-                  <label className="field-label" htmlFor="default-tier-select">
-                    Default Tier
-                  </label>
-                  <select
-                    id="default-tier-select"
-                    className="select-input"
-                    value={configDraft.defaultTier}
-                    onChange={(e) =>
-                      setConfigDraft({
-                        ...configDraft,
-                        defaultTier: e.target.value as ModelTier,
-                      })
-                    }
-                  >
-                    <option value="small">small — Fast / Routine</option>
-                    <option value="large">large — Complex / Escalated</option>
-                    <option value="research">research — Read-Only Exploration</option>
-                  </select>
-                  <span className="field-sub">Global default</span>
-                </div>
-              </section>
-
-              <section className="settings-section">
                 <h3>Workflow Stage Routing</h3>
                 <p className="settings-desc">
                   Map every workflow stage to an engine (`pi`, `claude`, `codex`, or native
-                  `agy`) plus its engine-specific model and effort controls.
+                  `agy`) plus its engine-specific model and effort controls. For each task,
+                  the controller autonomously chooses `small`, `large`, or `research`
+                  (`large` when uncertain); per-project `.agent-pilot.json` files can
+                  override these global stage mappings.
                 </p>
                 <div className="stage-group-title">Planning</div>
                 <StageRow
@@ -3031,9 +3010,20 @@ export function AppView() {
                             agyModel: detail.task.agyModel,
                           })}
                         </code>
-                        {detail.task.modelTier ? ` (${detail.task.modelTier})` : ""}
+                        {detail.task.modelTier ? (
+                          <span title={detail.task.tierReason}>
+                            {` (${detail.task.modelTier})`}
+                          </span>
+                        ) : (
+                          ""
+                        )}
                         {detail.task.modelSource ? ` · ${detail.task.modelSource}` : ""}
                       </span>
+                      {detail.task.tierReason && (
+                        <span title={detail.task.tierReason}>
+                          Tier Reason: {detail.task.tierReason}
+                        </span>
+                      )}
                       {detail.task.baseCommit && (
                         <span>
                           Base: <code className="mono">{detail.task.baseCommit.slice(0, 8)}</code>

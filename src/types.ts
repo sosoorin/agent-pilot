@@ -75,7 +75,6 @@ export interface ReviewStageConfig extends StageEngineConfig {
 }
 
 export interface AgentPilotConfig {
-  defaultTier: ModelTier;
   plan: StageEngineConfig;
   tiers: {
     small: StageEngineConfig;
@@ -250,6 +249,7 @@ export interface TaskRecord {
   engine: ExecutionEngine;
   model: string;
   modelTier?: ModelTier;
+  tierReason?: string;
   modelSource?: string;
   agyModel?: AgyModelTier;
   activeStage?: RunStage;

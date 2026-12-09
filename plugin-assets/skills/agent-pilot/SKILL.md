@@ -39,7 +39,7 @@ description: >
 | --- | --- | --- |
 | Scoped implementation, bugfix, refactoring, heavy coding (CLI or `agy`) | `pilot_dispatch(engine: ...)` | Opens one task card; write-capable tasks always run on a **mandatory** isolated `agent-pilot/<taskId>` worktree, freeze `baseCommit`, write `brief.md`, and track live timeline |
 | Parallel multi-module changes or high-risk experiments | `pilot_dispatch` (worktree is automatic) | Same mandatory worktree isolation; prevents overlap |
-| Standalone top-level codebase exploration / read-only audit | `pilot_dispatch(toolProfile: "read_only")` | Opens a top-level read-only card **in-place by default** (no worktree); auto-selects the `research` tier and a read-only tool allowlist |
+| Standalone top-level codebase exploration / read-only audit | `pilot_dispatch(toolProfile: "read_only", tier: "research")` | Opens a top-level read-only card **in-place by default** (no worktree); uses the `research` tier and a read-only tool allowlist |
 | Attached review / plan / research sub-invocation on an existing task | `pilot_run_stage(taskId, cwd, stage: "pmqa" \| "security" \| "plan" \| "research", prompt: "...")` | Enforces **1 Task = 1 Card**: attaches a fresh read-only run inside the parent's `workdir` (isolated session dir for CLI; host-managed stage run for `agy`) without creating a detached `research` card; preserves parent engine, model, session, and pre-stage status |
 | Host-managed `agy` run settlement & progress reporting | `pilot_update_task(taskId, cwd, ...)` | Reports `completed` / `blocked` / `failed` / `stopped` transitions, `model`, `summary` / `finalResponse`, or timeline `eventMessage` notes for native `agy` tasks and attached host-managed stage runs |
 | Tiny 1-3 line edit or pure Q&A | Handle directly without dispatching | Subprocess and card overhead exceeds value |
@@ -59,21 +59,30 @@ description: >
 5. If routing is missing or wrong, update it with `pilot_config_set` (global) or edit the project `.agent-pilot.json`. Do not silently override configured engines.
 
 ### Step 2: Plan & Dispatch
-1. Choose the stage engine from config: planning via `agy` (native) or a CLI engine; coding via the tier configured for the task (`small` for routine, `large` for complex/high-risk, `research` for standalone read-only).
-2. Define explicit `allowedFiles`, `forbiddenFiles`, `contract`, `acceptanceCriteria`, and `verificationCommand`.
-3. **Both CLI and `agy` tasks open a single Task card via `pilot_dispatch(engine: <configured engine>, ...)`** with:
-   - `title`, `cwd`, `tier` (`"small" | "large" | "research"`) or an explicit `model` override
+1. **Autonomous Tier Selection (Kander-inspired)**: `tier` is **required** on every `pilot_dispatch` call (there is no global `defaultTier` fallback). Choose the tier yourself before dispatching, and pass a concise 1-sentence `tierReason` (recommended, max 300 chars) for audit provenance:
+   - Standalone `read_only` exploration or audit → **`research`**.
+   - Write-capable tasks (`code` / `custom`) — evaluate **5 dimensions**:
+     1. **Scope**: crosses multiple modules/layers, touches >3 files, or modifies shared abstractions.
+     2. **Contract**: alters public APIs, schemas, MCP/CLI contracts, persistence formats, or lifecycle state machines.
+     3. **State**: involves concurrency, caching, migrations, retries, ordering, or non-trivial side effects.
+     4. **Security**: touches auth/authz, permissions, untrusted input parsing, external commands/processes, filesystem paths, or secrets.
+     5. **Uncertainty**: unclear root cause, fuzzy requirements, unfamiliar area, or risky refactor.
+   - **Hard fallback**: choose **`large`** if **any** of the 5 dimensions applies — or **whenever you are uncertain**. Choose **`small`** only when all 5 dimensions are bounded and low-risk (routine, localized edits).
+2. Choose the stage engine from config: planning via `agy` (native) or a CLI engine; coding via the configured entry for the chosen tier (`tiers.small`, `tiers.large`, or `tiers.research`).
+3. Define explicit `allowedFiles`, `forbiddenFiles`, `contract`, `acceptanceCriteria`, and `verificationCommand`.
+4. **Both CLI and `agy` tasks open a single Task card via `pilot_dispatch(engine: <configured engine>, ...)`** with:
+   - `title`, `cwd`, **required** `tier` (`"small" | "large" | "research"`), recommended `tierReason` (1-sentence rationale), and optional explicit `model` override
    - `taskKind`: `"feature" | "bug" | "refactor" | "chore" | "research"`
    - `goal`, `allowedFiles`, `forbiddenFiles`, `contract`, `acceptanceCriteria`, `verificationCommand`
    - `worktree` is **mandatory** for write-capable tasks (`code` / `custom`) across **all** engines including `agy`: do not pass `worktree: false` (the server rejects it) — the task always gets an isolated `agent-pilot/<taskId>` worktree branched from the repo's current branch, a frozen `baseCommit`, and a persisted `brief.md`
    - `wait`: for CLI workers, `true` for sequential work or `false` when fanning out parallel tasks (`agy` returns immediately with host execution context)
-4. For an **`agy`** task:
+5. For an **`agy`** task:
    - Read `workdir`, `brief`, and `agyExecution` from the `pilot_dispatch` response.
    - Execute natively via `invoke_subagent(...)` operating strictly inside `workdir` (on `task.branch` for worktree-backed write tasks) using the configured `agyModel` (see AGY Compliance Rules). When `agyModel === "auto"`, resolve it yourself to a concrete `invoke_subagent` `Model` (`"flash_lite" | "flash" | "pro" | "inherit"`) per the complexity routing rule under AGY Compliance Rules — never pass `"auto"` literally.
    - When the subagent finishes (or escalates / fails), settle the run with `pilot_update_task(taskId, cwd, status: "completed" | "blocked" | "failed", model: <resolved model>, summary: "...", finalResponse: "...")` (passing `blocked: { reason, question, options?, affectedFiles? }` for `"blocked"`, or `error` for `"failed"`). For `agyModel === "auto"`, record `model: "auto-><chosen>"` (e.g. `"auto->pro"`).
    - Once settled, `agy` tasks share the exact same Step 4–6 lifecycle (`pilot_diff`, `pilot_commit`, `pilot_record_pmqa`, `pilot_record_security`, `pilot_merge` / `pilot_cleanup`) as CLI tasks.
-5. For any follow-up `plan` or `research` sub-invocation on an **existing** task card, use `pilot_run_stage(taskId, cwd, stage: "plan" | "research", prompt: "...")` instead of `pilot_dispatch` so all runs stay attached to the single parent card.
-6. Optionally open `pilot_console` so the user can watch live tool calls, stage runs, and engine badges.
+6. For any follow-up `plan` or `research` sub-invocation on an **existing** task card, use `pilot_run_stage(taskId, cwd, stage: "plan" | "research", prompt: "...")` instead of `pilot_dispatch` so all runs stay attached to the single parent card.
+7. Optionally open `pilot_console` so the user can watch live tool calls, stage runs, and engine badges.
 
 ### Step 3: Monitor & Wait
 - For async CLI fan-out (`wait: false`), block with `pilot_wait(cwd, taskIds, timeoutSeconds)` instead of polling in a tight loop.

@@ -778,7 +778,6 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     const setCfgCall = await client.callTool({
       name: "pilot_config_set",
       arguments: {
-        defaultTier: "large",
         plan: { engine: "agy", agyModel: "pro" },
         tiers: {
           small: { engine: "claude", model: "sonnet", thinking: "low" },
@@ -798,7 +797,6 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.equal(getCfgCall.isError, undefined);
     const cfgData = getCfgCall.structuredContent as {
       config?: {
-        defaultTier?: string;
         plan?: { engine?: string; agyModel?: string };
         tiers?: Record<string, { engine?: string; model?: string; thinking?: string }>;
         review?: Record<
@@ -810,7 +808,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       engines?: Array<{ engine: string }>;
       globalPath?: string;
     };
-    assert.equal(cfgData.config?.defaultTier, "large");
+    assert.equal("defaultTier" in (cfgData.config ?? {}), false);
     assert.equal(cfgData.config?.plan?.engine, "agy");
     assert.equal(cfgData.config?.plan?.agyModel, "pro");
     assert.equal(cfgData.config?.tiers?.small?.engine, "claude");
@@ -859,11 +857,12 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     const appCfgCall = await client.callTool({ name: "app_get_config", arguments: {} });
     assert.equal(appCfgCall.isError, undefined);
     const appCfg = appCfgCall.structuredContent as {
-      config?: { defaultTier?: string };
+      config?: { tiers?: Record<string, { engine?: string }> };
       globalPath?: string;
       engines?: Array<{ engine: string }>;
     };
-    assert.equal(appCfg.config?.defaultTier, "large");
+    assert.equal("defaultTier" in (appCfg.config ?? {}), false);
+    assert.equal(appCfg.config?.tiers?.small?.engine, "claude");
     assert.equal(appCfg.engines?.length, 4);
 
     // Worktree isolation is mandatory: an explicit worktree:false is rejected.
@@ -874,6 +873,47 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.equal(worktreeOffCall.isError, true);
     assert.match(textOf(worktreeOffCall), /worktree isolation is mandatory/i);
 
+    // pilot_dispatch rejects omitted tier at the MCP schema layer.
+    const dispatchMissingTier = await client.callTool({
+      name: "pilot_dispatch",
+      arguments: {
+        title: "Missing tier over MCP",
+        cwd: projectRoot,
+        engine: "agy",
+        goal: "Must reject missing tier",
+      },
+    });
+    assert.equal(dispatchMissingTier.isError, true);
+
+    // pilot_dispatch rejects whitespace-only or oversized tierReason at the MCP schema layer.
+    const dispatchBlankReason = await client.callTool({
+      name: "pilot_dispatch",
+      arguments: {
+        title: "Blank tierReason over MCP",
+        cwd: projectRoot,
+        engine: "agy",
+        tier: "research",
+        tierReason: "   ",
+        toolProfile: "read_only",
+        goal: "Must reject blank tierReason",
+      },
+    });
+    assert.equal(dispatchBlankReason.isError, true);
+
+    const dispatchLongReason = await client.callTool({
+      name: "pilot_dispatch",
+      arguments: {
+        title: "Oversized tierReason over MCP",
+        cwd: projectRoot,
+        engine: "agy",
+        tier: "research",
+        tierReason: "x".repeat(301),
+        toolProfile: "read_only",
+        goal: "Must reject >300 char tierReason",
+      },
+    });
+    assert.equal(dispatchLongReason.isError, true);
+
     // Native agy write tasks still enforce mandatory worktree isolation.
     const agyNoWorktree = await client.callTool({
       name: "pilot_dispatch",
@@ -881,6 +921,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
         title: "Native agy write without worktree",
         cwd: projectRoot,
         engine: "agy",
+        tier: "small",
         worktree: false,
         goal: "Must reject worktree=false for code profile",
       },
@@ -1067,6 +1108,8 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
         title: "Native agy research smoke",
         cwd: projectRoot,
         engine: "agy",
+        tier: "research",
+        tierReason: "Standalone read-only inspection of MCP tool registrations",
         toolProfile: "read_only",
         taskKind: "research",
         goal: "Inspect server tool registrations",
@@ -1077,6 +1120,8 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       task?: {
         taskId: string;
         engine: string;
+        modelTier?: string;
+        tierReason?: string;
         status: string;
         activeStage?: string;
         activeEngine?: string;
@@ -1090,6 +1135,11 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.ok(agyDispatchPayload.task?.taskId);
     const agyTaskId = agyDispatchPayload.task.taskId;
     assert.equal(agyDispatchPayload.task.engine, "agy");
+    assert.equal(agyDispatchPayload.task.modelTier, "research");
+    assert.equal(
+      agyDispatchPayload.task.tierReason,
+      "Standalone read-only inspection of MCP tool registrations",
+    );
     assert.equal(agyDispatchPayload.task.status, "running");
     assert.equal(agyDispatchPayload.task.activeStage, "research");
     assert.equal(agyDispatchPayload.task.activeEngine, "agy");
@@ -1097,8 +1147,30 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.equal(agyDispatchPayload.task.worktree, false);
     assert.equal(agyDispatchPayload.workdir, canonicalizeExistingPath(projectRoot));
     assert.match(agyDispatchPayload.brief ?? "", /Inspect server tool registrations/);
+    assert.match(
+      agyDispatchPayload.brief ?? "",
+      /\*\*Tier:\*\* `research` — \*\*Tier Reason:\*\* Standalone read-only inspection of MCP tool registrations/,
+    );
     assert.equal(agyDispatchPayload.agyExecution?.engine, "agy");
     assert.equal(agyDispatchPayload.agyExecution?.stage, "research");
+
+    // pilot_status (list summary) also exposes tierReason.
+    const statusWithReason = await client.callTool({
+      name: "pilot_status",
+      arguments: { cwd: projectRoot },
+    });
+    assert.equal(statusWithReason.isError, undefined);
+    const statusList = (
+      statusWithReason.structuredContent as {
+        tasks?: Array<{ taskId: string; modelTier?: string; tierReason?: string }>;
+      }
+    ).tasks;
+    const summarizedAgy = statusList?.find((t) => t.taskId === agyTaskId);
+    assert.equal(summarizedAgy?.modelTier, "research");
+    assert.equal(
+      summarizedAgy?.tierReason,
+      "Standalone read-only inspection of MCP tool registrations",
+    );
 
     // Console app_resume_task refuses native agy tasks with a clear message.
     const appResumeAgy = await client.callTool({
