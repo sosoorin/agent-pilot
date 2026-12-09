@@ -17,17 +17,11 @@ description: >
 can cross a boundary and reach a dangerous sink. You do not re-do PMQA's contract check,
 and you do not reopen a PMQA key that already passed.
 
-**Independence**: Always run as a **fresh** reviewer isolated from the coding worker.
-Never resume the coding session for review. Prefer a different engine than the one that
-wrote the code.
+**Independence & 1 Task = 1 Card**: Always run as a **fresh** reviewer isolated from the coding worker. Never resume the coding session for review. Prefer a different engine than the one that wrote the code. **NEVER use `pilot_dispatch` for Security review** (it would create a separate detached `research` card); always attach the review run to the parent `taskId` via `pilot_run_stage`.
 
-- Stage engine `agy` → `invoke_subagent("research", Model=<configured agyModel>)` in a
-  clean Antigravity context. When `agyModel === "auto"`, resolve it to a concrete
-  `invoke_subagent` `Model` (`flash_lite` | `flash` | `pro` | `inherit`) based on the
-  complexity of this review (never pass `"auto"` literally), and record
-  `reviewerModel: "auto-><chosen>"` when reporting the round.
 - Stage engine `pi` / `claude` / `codex` →
-  `pilot_dispatch(engine: <stage engine>, toolProfile: "read_only", worktree: false, ...)`.
+  `pilot_run_stage(taskId, cwd, stage: "security", prompt: "...")`. Runs a fresh read-only CLI reviewer inside the parent task's `workdir` with an isolated stage session directory while preserving the parent task's engine, model, session, and pre-stage status.
+- Stage engine `agy` → optionally call `pilot_run_stage(taskId, cwd, stage: "security", prompt: "...")` first so the Console shows the live Security stage on the parent task card (returns `{ task, run, workdir, agyExecution }`), then run `invoke_subagent("research", Model=<configured agyModel>)` in a clean Antigravity context. When `agyModel === "auto"`, resolve it to a concrete `invoke_subagent` `Model` (`flash_lite` | `flash` | `pro` | `inherit`) based on the complexity of this review (never pass `"auto"` literally), and record `reviewerModel: "auto-><chosen>"` when reporting the round. Recording the verdict via `pilot_record_security` automatically settles any open matching `agy` `security` stage run and links its `runNumber`.
 
 **Language**: Write the review brief in crisp English and answer the user in their
 language.
@@ -151,6 +145,7 @@ Record the verdict exactly once per round with `pilot_record_security`:
   "reviewedCommit": "<HEAD sha of the reviewed range>",
   "reviewerEngine": "codex",
   "reviewerModel": "gpt-5-codex",
+  "runNumber": 3,
   "findings": [
     { "id": "Security-1", "severity": "blocking", "location": "src/db/query.ts:88", "description": "..." }
   ],
@@ -166,7 +161,7 @@ Record the verdict exactly once per round with `pilot_record_security`:
 The tool returns `{ task, circuitBreakerHit, reviewGate, roleGate }`, where `roleGate`
 is `reviewGate.security` (`status`, `closed`, `requiredForCompletion`,
 `circuitBreakerHit`, `nextAction`, `roundCount`, `failCount`, `maxRounds`, `latestRound`, …). Round numbers are
-per-role ordinals (`1..n` within `Security`).
+per-role ordinals (`1..n` within `Security`). `runNumber` is optional — when omitted, the backend auto-links the latest attached `security` stage run and auto-settles any open matching `agy` `security` stage run.
 
 ### `N/A` rules
 

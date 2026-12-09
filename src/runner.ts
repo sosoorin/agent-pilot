@@ -7,6 +7,7 @@ import {
   DEFAULT_MAX_REVIEW_ROUNDS,
   loadEffectiveConfig,
   resolveExecutionTarget,
+  resolveStageExecutionTarget,
   saveGlobalConfig,
   type AgentPilotConfigPatch,
   type EffectiveConfigResult,
@@ -29,12 +30,17 @@ import {
 import { assertSafeProjectId, resolveProject } from "./project.js";
 import { isTaskSettled } from "./store.js";
 import { getCliAdapter, listAllEngines, type CliAdapter } from "./adapters/registry.js";
-import { BLOCKED_SENTINEL, parseBlockedResponse } from "./blocked.js";
+import { BLOCKED_SENTINEL, parseBlockedResponse, sanitizeWorkerText } from "./blocked.js";
 import type { EngineInfo } from "./adapters/types.js";
 import { evaluateReviewGate, latestIndexFor, validateReviewRecord } from "./review-gate.js";
 import type { TaskStore } from "./store.js";
 import type {
   AgentPilotConfig,
+  AgyExecutionContext,
+  AgyModelTier,
+  AttachableStage,
+  BlockedInfo,
+  BlockedReasonKind,
   BriefInput,
   CliEngine,
   DiffSummary,
@@ -46,10 +52,13 @@ import type {
   ReviewRound,
   ReviewWhitelistResult,
   RunRecord,
+  RunStage,
   TaskGitState,
   TaskRecord,
+  TaskStatus,
   ThinkingLevel,
   ToolProfile,
+  UsageSummary,
 } from "./types.js";
 
 export interface DispatchParams {
@@ -93,6 +102,49 @@ export interface ResumeParams extends TaskScope {
   wait?: boolean;
   waitTimeoutSeconds?: number;
   maxRuntimeSeconds?: number;
+}
+
+export interface RunStageParams extends TaskScope {
+  taskId: string;
+  stage: AttachableStage;
+  prompt: string;
+  engine?: ExecutionEngine;
+  model?: string;
+  thinking?: ThinkingLevel;
+  isolateContext?: boolean;
+  keepProjectContext?: boolean;
+  wait?: boolean;
+  waitTimeoutSeconds?: number;
+  maxRuntimeSeconds?: number;
+}
+
+export interface RunStageResult {
+  task: TaskRecord;
+  run: RunRecord;
+  workdir: string;
+  agyExecution?: AgyExecutionContext;
+}
+
+export interface UpdateTaskParams extends TaskScope {
+  taskId: string;
+  status?: TaskStatus;
+  stage?: RunStage;
+  model?: string;
+  summary?: string;
+  finalResponse?: string;
+  error?: string;
+  eventMessage?: string;
+  blocked?: {
+    reason?: BlockedReasonKind;
+    question: string;
+    options?: string[];
+    affectedFiles?: string[];
+  };
+}
+
+export interface UpdateTaskResult {
+  task: TaskRecord;
+  run?: RunRecord;
 }
 
 export interface MergeTaskParams {
@@ -225,7 +277,18 @@ function resolveToolsArg(profile: ToolProfile, customTools?: string): string {
   return PROFILE_TOOLS[profile];
 }
 
-export function agyInstruction(tier: ModelTier, agyModel?: string): string {
+export function zeroUsage(): UsageSummary {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    costTotal: 0,
+  };
+}
+
+export function agyInstruction(tier: string, agyModel?: string): string {
   const modelGuidance =
     agyModel === "auto"
       ? 'agyModel="auto" (choose concrete Model="flash_lite" | "flash" | "pro" | "inherit" based on task complexity; do not pass "auto" literally to invoke_subagent)'
@@ -235,6 +298,44 @@ export function agyInstruction(tier: ModelTier, agyModel?: string): string {
     `Execute this stage natively via Antigravity / invoke_subagent using ${modelGuidance}.`,
     `Alternatively pass an explicit CLI engine ("pi" | "claude" | "codex") to pilot_dispatch.`,
   ].join(" ");
+}
+
+export function buildAgyExecutionContext(task: TaskRecord, run: RunRecord): AgyExecutionContext {
+  const stage: RunStage =
+    run.stage ??
+    (run.kind === "resume"
+      ? "rework"
+      : task.toolProfile === "read_only"
+        ? "research"
+        : "implement");
+  const agyModel: AgyModelTier = run.agyModel ?? task.agyModel ?? "inherit";
+  const model = run.model || agyModel;
+  const workdir = task.worktreePath ?? task.cwd;
+  const modelGuidance =
+    agyModel === "auto"
+      ? 'agyModel="auto" (choose concrete Model="flash_lite" | "flash" | "pro" | "inherit" based on task complexity; do not pass "auto" literally to invoke_subagent)'
+      : `agyModel="${agyModel}"`;
+  const settleHint =
+    stage === "pmqa"
+      ? "Record the review verdict via pilot_record_pmqa (which auto-settles this stage run) or settle via pilot_update_task."
+      : stage === "security"
+        ? "Record the review verdict via pilot_record_security (which auto-settles this stage run) or settle via pilot_update_task."
+        : `Report completion, failure, or blocked status via pilot_update_task(taskId="${task.taskId}", cwd="${task.cwd}", ...).`;
+  const branchNote = task.branch ? ` on branch "${task.branch}"` : "";
+  const instructions = [
+    `Execute stage "${stage}" (run #${run.runNumber}) for task "${task.taskId}" natively via Antigravity / invoke_subagent using ${modelGuidance}.`,
+    `Operate inside workdir "${workdir}"${branchNote}.`,
+    settleHint,
+  ].join(" ");
+  return {
+    engine: "agy",
+    stage,
+    agyModel,
+    model,
+    workdir,
+    branch: task.branch,
+    instructions,
+  };
 }
 
 export class AgentRunner {
@@ -368,11 +469,6 @@ export class AgentRunner {
       fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
     });
 
-    if (target.engine === "agy") {
-      throw new Error(agyInstruction(target.tier, target.agyModel));
-    }
-    const engine: CliEngine = target.engine;
-
     const allowedFiles = params.brief.allowedFiles ?? [];
     const forbiddenFiles = params.brief.forbiddenFiles ?? [];
     const overlapWarnings = findOverlappingActiveTasks(
@@ -397,11 +493,104 @@ export class AgentRunner {
     }
 
     const tools = resolveToolsArg(toolProfile, params.customTools);
-    const model = target.model ?? this.fallbackAutoModel(engine);
     const isolateContext = params.isolateContext ?? effective.config.defaults.isolateContext;
     const keepProjectContext = Boolean(params.keepProjectContext);
     const now = new Date().toISOString();
     const baseBranch = repo.branch && repo.branch !== "HEAD" ? repo.branch : undefined;
+    const initialStage: RunStage = isReadOnly ? "research" : "implement";
+
+    const briefMarkdown = renderBriefMarkdown(params.title, params.brief, {
+      worktree: useWorktree,
+      branch,
+      baseBranch,
+    });
+
+    if (target.engine === "agy") {
+      const agyModel: AgyModelTier = target.agyModel ?? "inherit";
+      const explicitModel = params.model?.trim();
+      const model = explicitModel || agyModel;
+      const modelSource = explicitModel ? "explicit" : target.modelSource;
+      const initialRun: RunRecord = {
+        runNumber: 1,
+        kind: "dispatch",
+        stage: initialStage,
+        engine: "agy",
+        startedAt: now,
+        status: "running",
+        model,
+        modelTier: target.tier,
+        modelSource,
+        agyModel,
+        usage: zeroUsage(),
+        toolCallCount: 0,
+        toolErrorCount: 0,
+      };
+      const task: TaskRecord = {
+        taskId,
+        title: params.title,
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+        cwd,
+        projectId: project.projectId,
+        projectName: project.projectName,
+        projectRoot: project.projectRoot,
+        worktree: useWorktree,
+        worktreePath,
+        branch,
+        baseBranch,
+        repoRoot: repo.repoRoot,
+        isGitRepo: repo.isGitRepo,
+        baseCommit: repo.headCommit,
+        engine: "agy",
+        model,
+        modelTier: target.tier,
+        modelSource,
+        agyModel,
+        activeStage: initialStage,
+        toolProfile,
+        tools,
+        isolateContext,
+        keepProjectContext,
+        sessionDir: this.store.sessionsDir(taskId, project.projectId),
+        taskKind: params.brief.taskKind ?? "feature",
+        allowedFiles,
+        forbiddenFiles,
+        verificationCommand: params.brief.verificationCommand,
+        overlapWarnings,
+        maxPmqaRounds:
+          params.maxPmqaRounds ??
+          params.maxReviewRounds ??
+          effective.config.review.pmqa.maxRounds ??
+          DEFAULT_MAX_REVIEW_ROUNDS,
+        maxSecurityRounds:
+          params.maxSecurityRounds ??
+          params.maxReviewRounds ??
+          effective.config.review.security.maxRounds ??
+          DEFAULT_MAX_REVIEW_ROUNDS,
+        runs: [initialRun],
+        reviews: [],
+      };
+      this.store.createTask(task, briefMarkdown);
+      const workdir = worktreePath ?? cwd;
+      this.store.appendEvent(
+        taskId,
+        {
+          seq: Date.now(),
+          timestamp: now,
+          kind: "system",
+          runNumber: 1,
+          stage: initialStage,
+          engine: "agy",
+          message: `Opened host-managed AGY task (stage: ${initialStage}, model: ${model}) in ${workdir}`,
+        },
+        project.projectId,
+      );
+      return this.store.getTask(taskId, project.projectId)!;
+    }
+
+    const engine: CliEngine = target.engine;
+    const model = target.model ?? this.fallbackAutoModel(engine);
 
     const task: TaskRecord = {
       taskId,
@@ -424,6 +613,7 @@ export class AgentRunner {
       model,
       modelTier: target.tier,
       modelSource: target.modelSource,
+      activeStage: initialStage,
       toolProfile,
       tools,
       thinking: target.thinking,
@@ -449,11 +639,6 @@ export class AgentRunner {
       reviews: [],
     };
 
-    const briefMarkdown = renderBriefMarkdown(params.title, params.brief, {
-      worktree: useWorktree,
-      branch,
-      baseBranch,
-    });
     this.store.createTask(task, briefMarkdown);
 
     const prompt = [
@@ -465,6 +650,8 @@ export class AgentRunner {
     const proc = this.guardSpawn(task, () =>
       this.spawnRun(task, {
         kind: "dispatch",
+        stage: initialStage,
+        engine,
         prompt,
         model,
         modelTier: target.tier,
@@ -487,7 +674,10 @@ export class AgentRunner {
 
   async resume(params: ResumeParams): Promise<TaskRecord> {
     const task = this.assertTaskInProject(params.taskId, params);
-    if (this.active.has(this.activeKey(task.projectId, params.taskId))) {
+    if (
+      this.active.has(this.activeKey(task.projectId, params.taskId)) ||
+      task.status === "running"
+    ) {
       throw new Error(
         `Task "${params.taskId}" is currently running. Stop it or wait for it to finish before resuming.`,
       );
@@ -496,6 +686,84 @@ export class AgentRunner {
     const workdir = task.worktreePath ?? task.cwd;
     if (!fs.existsSync(workdir)) {
       throw new Error(`Task working directory no longer exists: ${workdir}`);
+    }
+
+    if (task.engine === "agy") {
+      const explicitModel = params.model?.trim();
+      let model = task.model || task.agyModel || "inherit";
+      let modelTier = task.modelTier;
+      let modelSource = task.modelSource;
+      let agyModel: AgyModelTier | undefined = task.agyModel;
+
+      if (explicitModel || params.tier) {
+        const effective = loadEffectiveConfig(this.store.dataDir, task.repoRoot);
+        const resolved = resolveExecutionTarget({
+          explicitEngine: "agy",
+          explicitModel: params.model,
+          tier: params.tier ?? task.modelTier,
+          toolProfile: task.toolProfile,
+          effective,
+          fallbackAutoModel: (target) => this.fallbackAutoModel(target),
+        });
+        agyModel = resolved.agyModel ?? agyModel ?? "inherit";
+        modelTier = resolved.tier;
+        if (explicitModel) {
+          model = explicitModel;
+          modelSource = "explicit";
+        } else {
+          model = agyModel;
+          modelSource = resolved.modelSource;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const runNumber = task.runs.length + 1;
+      const updated = this.store.updateTask(
+        task.taskId,
+        (t) => {
+          t.status = "running";
+          t.activeStage = "rework";
+          t.stageBaseStatus = undefined;
+          t.lastError = undefined;
+          t.blocked = undefined;
+          if (explicitModel || params.tier) {
+            t.model = model;
+            t.modelTier = modelTier;
+            t.modelSource = modelSource;
+            t.agyModel = agyModel;
+          }
+          t.runs.push({
+            runNumber,
+            kind: "resume",
+            stage: "rework",
+            engine: "agy",
+            startedAt: now,
+            status: "running",
+            model,
+            modelTier,
+            modelSource,
+            agyModel,
+            usage: zeroUsage(),
+            toolCallCount: 0,
+            toolErrorCount: 0,
+          });
+        },
+        task.projectId,
+      );
+      this.store.appendEvent(
+        task.taskId,
+        {
+          seq: Date.now(),
+          timestamp: now,
+          kind: "system",
+          runNumber,
+          stage: "rework",
+          engine: "agy",
+          message: `Resumed host-managed AGY task (run #${runNumber}, stage: rework): ${params.message.slice(0, 240)}`,
+        },
+        task.projectId,
+      );
+      return updated;
     }
 
     const engine: CliEngine = task.engine ?? "pi";
@@ -548,6 +816,8 @@ export class AgentRunner {
           { ...task, engine, sessionFile, sessionId: task.sessionId },
           {
             kind: "resume",
+            stage: "rework",
+            engine,
             prompt: params.message,
             model,
             modelTier,
@@ -567,6 +837,513 @@ export class AgentRunner {
       params.waitTimeoutSeconds ?? 300,
       task.projectId,
     );
+  }
+
+  async runStage(params: RunStageParams): Promise<RunStageResult> {
+    const task = this.assertTaskInProject(params.taskId, params);
+    if (
+      this.active.has(this.activeKey(task.projectId, params.taskId)) ||
+      task.status === "running"
+    ) {
+      throw new Error(
+        `Task "${params.taskId}" is currently running (${task.activeStage ?? "implement"}). Stop it or wait for it to finish before attaching stage "${params.stage}".`,
+      );
+    }
+
+    const workdir = task.worktreePath ?? task.cwd;
+    if (!fs.existsSync(workdir)) {
+      throw new Error(`Task working directory no longer exists: ${workdir}`);
+    }
+
+    const effective = loadEffectiveConfig(this.store.dataDir, task.repoRoot);
+    const target = resolveStageExecutionTarget({
+      stage: params.stage,
+      explicitEngine: params.engine,
+      explicitModel: params.model,
+      explicitThinking: params.thinking,
+      effective,
+      fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
+    });
+
+    const priorStatus = task.status;
+
+    if (target.engine === "agy") {
+      const agyModel: AgyModelTier = target.agyModel ?? "inherit";
+      const explicitModel = params.model?.trim();
+      const model = explicitModel || agyModel;
+      const modelSource = explicitModel ? "explicit" : target.modelSource;
+      const now = new Date().toISOString();
+      const runNumber = task.runs.length + 1;
+      const updated = this.store.updateTask(
+        task.taskId,
+        (t) => {
+          t.status = "running";
+          t.activeStage = params.stage;
+          t.stageBaseStatus = priorStatus;
+          t.runs.push({
+            runNumber,
+            kind: "stage",
+            stage: params.stage,
+            engine: "agy",
+            startedAt: now,
+            status: "running",
+            model,
+            modelSource,
+            agyModel,
+            usage: zeroUsage(),
+            toolCallCount: 0,
+            toolErrorCount: 0,
+          });
+        },
+        task.projectId,
+      );
+      const latestRun = updated.runs[updated.runs.length - 1];
+      this.store.appendEvent(
+        task.taskId,
+        {
+          seq: Date.now(),
+          timestamp: now,
+          kind: "system",
+          runNumber,
+          stage: params.stage,
+          engine: "agy",
+          message: `Attached host-managed AGY stage "${params.stage}" (run #${runNumber}, model: ${model}) in ${workdir}`,
+        },
+        task.projectId,
+      );
+      return {
+        task: updated,
+        run: latestRun,
+        workdir,
+        agyExecution: buildAgyExecutionContext(updated, latestRun),
+      };
+    }
+
+    const cliEngine: CliEngine = target.engine;
+    const model = target.model ?? this.fallbackAutoModel(cliEngine);
+    const nextRunNumber = task.runs.length + 1;
+    const stageSessionDir = path.join(
+      task.sessionDir,
+      `stage-${params.stage}-run-${nextRunNumber}`,
+    );
+    fs.mkdirSync(stageSessionDir, { recursive: true });
+
+    const proc = this.guardSpawn(
+      task,
+      () =>
+        this.spawnRun(task, {
+          kind: "stage",
+          stage: params.stage,
+          engine: cliEngine,
+          prompt: params.prompt,
+          model,
+          modelSource: target.modelSource,
+          thinking: target.thinking,
+          maxRuntimeSeconds: params.maxRuntimeSeconds ?? 1800,
+          priorStatus,
+          stageSessionDir,
+          isolateContext: params.isolateContext ?? task.isolateContext,
+          keepProjectContext: params.keepProjectContext ?? task.keepProjectContext,
+        }),
+      { stage: params.stage, engine: cliEngine, priorStatus },
+    );
+
+    if (params.wait === false) {
+      const latest = this.store.getTask(task.taskId, task.projectId)!;
+      return { task: latest, run: latest.runs[nextRunNumber - 1], workdir };
+    }
+    const settled = await this.awaitWithTimeout(
+      task.taskId,
+      proc.completionPromise,
+      params.waitTimeoutSeconds ?? 300,
+      task.projectId,
+    );
+    return { task: settled, run: settled.runs[nextRunNumber - 1], workdir };
+  }
+
+  updateTask(params: UpdateTaskParams): UpdateTaskResult {
+    const existing = this.assertTaskInProject(params.taskId, params);
+    if (this.active.has(this.activeKey(existing.projectId, existing.taskId))) {
+      throw new Error(
+        `Cannot update task "${params.taskId}" while a CLI worker subprocess is actively running.`,
+      );
+    }
+
+    const eventMsg = params.eventMessage?.trim();
+    const summaryText = params.summary?.trim();
+    const finalRespText = params.finalResponse;
+    const modelText = params.model?.trim();
+    const errorText = params.error?.trim();
+
+    const hasUpdate =
+      params.status !== undefined ||
+      Boolean(eventMsg) ||
+      Boolean(summaryText) ||
+      (typeof finalRespText === "string" && finalRespText.trim().length > 0) ||
+      Boolean(modelText);
+    if (!hasUpdate) {
+      throw new Error(
+        "pilot_update_task requires at least one of status, eventMessage, summary, finalResponse, or model.",
+      );
+    }
+
+    const now = new Date().toISOString();
+    const lastRun = existing.runs[existing.runs.length - 1];
+    const attachableStages: readonly RunStage[] = ["pmqa", "security", "plan", "research"];
+    const isExplicitAttachableStage =
+      params.stage !== undefined &&
+      attachableStages.includes(params.stage) &&
+      !(
+        existing.engine === "agy" &&
+        existing.toolProfile === "read_only" &&
+        params.stage === "research" &&
+        lastRun?.kind !== "stage"
+      );
+    const isActiveAgyStage =
+      lastRun?.kind === "stage" && lastRun.engine === "agy" && lastRun.status === "running";
+    const isAttachedStageUpdate = isExplicitAttachableStage || isActiveAgyStage;
+
+    // Case 1: Attached host-managed stage run.
+    if (isAttachedStageUpdate) {
+      if (isActiveAgyStage && params.stage !== undefined && params.stage !== lastRun.stage) {
+        throw new Error(
+          `Stage "${lastRun.stage ?? "stage"}" is currently running on task "${params.taskId}". Settle or stop it before updating stage "${params.stage}".`,
+        );
+      }
+
+      const targetStage = (
+        params.stage && attachableStages.includes(params.stage)
+          ? params.stage
+          : (lastRun?.stage ?? "research")
+      ) as AttachableStage;
+
+      if (existing.status === "running" && !isActiveAgyStage) {
+        throw new Error(
+          `Cannot attach or update stage "${targetStage}" while primary run (${existing.activeStage ?? "implement"}) is still running. Settle or stop the running primary task first.`,
+        );
+      }
+
+      if (params.status === "blocked") {
+        throw new Error(
+          `Attached read-only stage "${targetStage}" cannot transition to status "blocked".`,
+        );
+      }
+
+      let targetRunNumber = 0;
+      const updated = this.store.updateTask(
+        existing.taskId,
+        (t) => {
+          const currentLast = t.runs[t.runs.length - 1];
+          let run: RunRecord;
+          if (
+            currentLast &&
+            currentLast.kind === "stage" &&
+            currentLast.engine === "agy" &&
+            currentLast.status === "running" &&
+            (!params.stage || currentLast.stage === targetStage)
+          ) {
+            run = currentLast;
+          } else {
+            run = {
+              runNumber: t.runs.length + 1,
+              kind: "stage",
+              stage: targetStage,
+              engine: "agy",
+              startedAt: now,
+              status: params.status ?? "completed",
+              model: modelText || "inherit",
+              agyModel: "inherit",
+              usage: zeroUsage(),
+              toolCallCount: 0,
+              toolErrorCount: 0,
+            };
+            if (run.status !== "running") {
+              run.endedAt = now;
+            }
+            t.runs.push(run);
+          }
+
+          targetRunNumber = run.runNumber;
+          if (modelText) run.model = modelText;
+          if (finalRespText !== undefined) {
+            run.finalResponse = finalRespText;
+          } else if (summaryText !== undefined) {
+            run.finalResponse = summaryText;
+          }
+
+          if (params.status === "running") {
+            const base =
+              t.stageBaseStatus && t.stageBaseStatus !== "running"
+                ? t.stageBaseStatus
+                : t.status === "running"
+                  ? "completed"
+                  : t.status;
+            t.stageBaseStatus = base;
+            t.status = "running";
+            t.activeStage = targetStage;
+            run.status = "running";
+            run.endedAt = undefined;
+            run.failureReason = undefined;
+          } else if (
+            params.status === "completed" ||
+            params.status === "failed" ||
+            params.status === "stopped"
+          ) {
+            run.status = params.status;
+            run.endedAt = now;
+            const restoredStatus =
+              t.stageBaseStatus && t.stageBaseStatus !== "running"
+                ? t.stageBaseStatus
+                : t.status === "running"
+                  ? "completed"
+                  : t.status;
+            t.status = restoredStatus;
+            t.activeStage = undefined;
+            t.stageBaseStatus = undefined;
+            if (params.status === "completed") {
+              run.failureReason = undefined;
+              if (restoredStatus === "completed") t.lastError = undefined;
+            } else {
+              const reason = errorText || `Stage "${targetStage}" ${params.status}`;
+              run.failureReason = reason;
+              t.lastError = `Stage "${targetStage}" run #${run.runNumber} (agy) ${params.status}: ${reason}`;
+            }
+          }
+        },
+        existing.projectId,
+      );
+
+      const targetRun = updated.runs.find((r) => r.runNumber === targetRunNumber);
+      const baseSeq = Date.now();
+      let seqOffset = 0;
+      if (eventMsg) {
+        this.store.appendEvent(
+          updated.taskId,
+          {
+            seq: baseSeq + seqOffset,
+            timestamp: now,
+            kind: "system",
+            runNumber: targetRun?.runNumber,
+            stage: targetRun?.stage ?? targetStage,
+            engine: "agy",
+            message: eventMsg,
+          },
+          updated.projectId,
+        );
+        seqOffset += 1;
+      }
+      if (params.status !== undefined) {
+        this.store.appendEvent(
+          updated.taskId,
+          {
+            seq: baseSeq + seqOffset,
+            timestamp: now,
+            kind: "system",
+            runNumber: targetRun?.runNumber,
+            stage: targetRun?.stage ?? targetStage,
+            engine: "agy",
+            isError: params.status === "failed" || params.status === "stopped",
+            message: `Stage "${targetStage}" run #${targetRun?.runNumber ?? "?"} (agy) ${params.status}${
+              summaryText
+                ? `: ${summaryText.slice(0, 240)}`
+                : errorText
+                  ? `: ${errorText.slice(0, 240)}`
+                  : ""
+            }`,
+          },
+          updated.projectId,
+        );
+      }
+      return { task: updated, run: targetRun };
+    }
+
+    // Case 2: Primary host-managed AGY task.
+    if (existing.engine === "agy") {
+      let blockedInfo: BlockedInfo | undefined;
+      if (params.status === "blocked") {
+        const question = sanitizeWorkerText(params.blocked?.question ?? "", true).trim();
+        if (!question) {
+          throw new Error(
+            'Updating a task to status "blocked" requires a non-empty blocked.question.',
+          );
+        }
+        const reason: BlockedReasonKind = params.blocked?.reason ?? "other";
+        const options = (params.blocked?.options ?? [])
+          .map((o) => sanitizeWorkerText(o, false).trim())
+          .filter((o) => o.length > 0)
+          .slice(0, 10)
+          .map((o) => o.slice(0, 500));
+        const affectedFiles = (params.blocked?.affectedFiles ?? [])
+          .map((f) => sanitizeWorkerText(f, false).trim())
+          .filter((f) => f.length > 0)
+          .slice(0, 50)
+          .map((f) => f.slice(0, 512));
+        blockedInfo = {
+          reason,
+          question: question.slice(0, 2000),
+          options,
+          ...(affectedFiles.length > 0 ? { affectedFiles } : {}),
+          detectedAt: now,
+        };
+      }
+
+      let targetRunNumber = 0;
+      const updated = this.store.updateTask(
+        existing.taskId,
+        (t) => {
+          let run: RunRecord | undefined;
+          for (let i = t.runs.length - 1; i >= 0; i -= 1) {
+            if (t.runs[i].kind !== "stage") {
+              run = t.runs[i];
+              break;
+            }
+          }
+          if (!run) {
+            const initialStage: RunStage =
+              params.stage ?? (t.toolProfile === "read_only" ? "research" : "implement");
+            run = {
+              runNumber: t.runs.length + 1,
+              kind: "dispatch",
+              stage: initialStage,
+              engine: "agy",
+              startedAt: now,
+              status: params.status ?? t.status,
+              model: modelText || t.model || t.agyModel || "inherit",
+              modelTier: t.modelTier,
+              modelSource: t.modelSource,
+              agyModel: t.agyModel ?? "inherit",
+              usage: zeroUsage(),
+              toolCallCount: 0,
+              toolErrorCount: 0,
+            };
+            t.runs.push(run);
+          }
+
+          targetRunNumber = run.runNumber;
+          if (modelText) {
+            run.model = modelText;
+            t.model = modelText;
+          }
+          if (finalRespText !== undefined) {
+            run.finalResponse = finalRespText;
+          } else if (summaryText !== undefined) {
+            run.finalResponse = summaryText;
+          }
+
+          if (params.status !== undefined) {
+            run.status = params.status;
+            t.status = params.status;
+            if (params.status === "running") {
+              run.endedAt = undefined;
+              run.failureReason = undefined;
+              run.blocked = undefined;
+              t.blocked = undefined;
+              t.lastError = undefined;
+              t.activeStage =
+                run.stage ?? (t.toolProfile === "read_only" ? "research" : "implement");
+            } else if (params.status === "blocked") {
+              run.endedAt = now;
+              run.failureReason = undefined;
+              run.blocked = blockedInfo;
+              t.blocked = blockedInfo;
+              t.lastError = undefined;
+              t.activeStage = undefined;
+            } else {
+              run.endedAt = now;
+              run.blocked = undefined;
+              t.blocked = undefined;
+              t.activeStage = undefined;
+              if (params.status === "completed") {
+                run.failureReason = undefined;
+                t.lastError = undefined;
+              } else {
+                const reason =
+                  errorText ||
+                  (params.status === "stopped" ? "Stopped by user or controller" : "Failed");
+                run.failureReason = reason;
+                t.lastError = reason;
+              }
+            }
+          } else if (errorText) {
+            run.failureReason = errorText;
+            t.lastError = errorText;
+          }
+        },
+        existing.projectId,
+      );
+
+      const targetRun = updated.runs.find((r) => r.runNumber === targetRunNumber);
+      const baseSeq = Date.now();
+      let seqOffset = 0;
+      if (eventMsg) {
+        this.store.appendEvent(
+          updated.taskId,
+          {
+            seq: baseSeq + seqOffset,
+            timestamp: now,
+            kind: "system",
+            runNumber: targetRun?.runNumber,
+            stage: targetRun?.stage,
+            engine: "agy",
+            message: eventMsg,
+          },
+          updated.projectId,
+        );
+        seqOffset += 1;
+      }
+      if (params.status !== undefined) {
+        this.store.appendEvent(
+          updated.taskId,
+          {
+            seq: baseSeq + seqOffset,
+            timestamp: now,
+            kind: "system",
+            runNumber: targetRun?.runNumber,
+            stage: targetRun?.stage,
+            engine: "agy",
+            isError: params.status === "failed" || params.status === "stopped",
+            message:
+              params.status === "blocked" && blockedInfo
+                ? `Run #${targetRun?.runNumber ?? 1} (agy) blocked (needs input): ${blockedInfo.question.slice(0, 240)}`
+                : `Run #${targetRun?.runNumber ?? 1} (agy) ${params.status}${
+                    summaryText
+                      ? `: ${summaryText.slice(0, 240)}`
+                      : errorText
+                        ? `: ${errorText.slice(0, 240)}`
+                        : ""
+                  }`,
+          },
+          updated.projectId,
+        );
+      }
+      return { task: updated, run: targetRun };
+    }
+
+    // Case 3: CLI-managed task with no active AGY stage and no attachable stage.
+    if (params.status !== undefined) {
+      throw new Error(
+        `Cannot manually override status of CLI-managed task "${params.taskId}" (engine: ${existing.engine}). Pass an attachable stage ('pmqa' | 'security' | 'plan' | 'research') for host stage updates, or omit status to append an eventMessage.`,
+      );
+    }
+    if (!eventMsg) {
+      throw new Error(
+        `Cannot manually mutate run metadata of CLI-managed task "${params.taskId}" (engine: ${existing.engine}). Pass eventMessage to append a timeline note, or specify an attachable stage.`,
+      );
+    }
+    this.store.appendEvent(
+      existing.taskId,
+      {
+        seq: Date.now(),
+        timestamp: now,
+        kind: "system",
+        runNumber: lastRun?.runNumber,
+        stage: lastRun?.stage,
+        engine: lastRun?.engine ?? existing.engine,
+        message: eventMsg,
+      },
+      existing.projectId,
+    );
+    return { task: existing, run: lastRun };
   }
 
   async waitForTasks(
@@ -598,11 +1375,19 @@ export class AgentRunner {
     if (pending.length > 0) {
       const remaining = Math.max(100, deadline - Date.now());
       const sentinel = Symbol("timeout");
-      const res = await Promise.race([
-        Promise.allSettled(pending).then(() => "settled" as const),
-        new Promise<typeof sentinel>((resolve) => setTimeout(() => resolve(sentinel), remaining)),
-      ]);
-      timedOut = res === sentinel;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const res = await Promise.race([
+          Promise.allSettled(pending).then(() => "settled" as const),
+          new Promise<typeof sentinel>((resolve) => {
+            timer = setTimeout(() => resolve(sentinel), remaining);
+            timer.unref?.();
+          }),
+        ]);
+        timedOut = res === sentinel;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
 
     // Re-read AFTER waiting so settled runs report their final status.
@@ -616,6 +1401,85 @@ export class AgentRunner {
     const existing = this.assertTaskInProject(taskId, scope);
     const activeProc = this.active.get(this.activeKey(existing.projectId, taskId));
     if (!activeProc) {
+      if (existing.status === "running") {
+        const now = new Date().toISOString();
+        const lastRun = existing.runs[existing.runs.length - 1];
+        if (
+          lastRun &&
+          lastRun.kind === "stage" &&
+          lastRun.engine === "agy" &&
+          lastRun.status === "running"
+        ) {
+          const updated = this.store.updateTask(
+            existing.taskId,
+            (t) => {
+              const run = t.runs[t.runs.length - 1];
+              if (run && run.status === "running") {
+                run.status = "stopped";
+                run.endedAt = now;
+                run.failureReason = "Stage run stopped by user";
+              }
+              const restoredStatus =
+                t.stageBaseStatus && t.stageBaseStatus !== "running"
+                  ? t.stageBaseStatus
+                  : "completed";
+              t.status = restoredStatus;
+              t.activeStage = undefined;
+              t.stageBaseStatus = undefined;
+              t.lastError = "Stage run stopped by user";
+            },
+            existing.projectId,
+          );
+          this.store.appendEvent(
+            existing.taskId,
+            {
+              seq: Date.now(),
+              timestamp: now,
+              kind: "system",
+              isError: true,
+              runNumber: lastRun.runNumber,
+              stage: lastRun.stage,
+              engine: "agy",
+              message: `Stage "${lastRun.stage ?? "stage"}" run #${lastRun.runNumber} (agy) stopped by user`,
+            },
+            existing.projectId,
+          );
+          return updated;
+        }
+        if (existing.engine === "agy") {
+          const updated = this.store.updateTask(
+            existing.taskId,
+            (t) => {
+              const run = t.runs[t.runs.length - 1];
+              if (run && run.status === "running") {
+                run.status = "stopped";
+                run.endedAt = now;
+                run.failureReason = "Stopped by user";
+              }
+              t.status = "stopped";
+              t.activeStage = undefined;
+              t.stageBaseStatus = undefined;
+              t.lastError = "Stopped by user";
+            },
+            existing.projectId,
+          );
+          this.store.appendEvent(
+            existing.taskId,
+            {
+              seq: Date.now(),
+              timestamp: now,
+              kind: "system",
+              isError: true,
+              runNumber: lastRun?.runNumber,
+              stage: lastRun?.stage,
+              engine: "agy",
+              message: `Run #${lastRun?.runNumber ?? 1} (agy) stopped by user`,
+            },
+            existing.projectId,
+          );
+          return updated;
+        }
+      }
       return existing;
     }
 
@@ -646,6 +1510,26 @@ export class AgentRunner {
     scope: TaskScope = {},
   ): { task: TaskRecord; circuitBreakerHit: boolean; reviewGate: ReviewGateSummary } {
     const existing = this.assertTaskInProject(taskId, scope);
+    if (this.active.has(this.activeKey(existing.projectId, taskId))) {
+      throw new Error(
+        `Cannot record ${review.role} review while task "${taskId}" has an active running process. Wait for it to finish or stop it first.`,
+      );
+    }
+
+    const expectedStage: AttachableStage = review.role === "PMQA" ? "pmqa" : "security";
+    const latestRun = existing.runs[existing.runs.length - 1];
+    const matchingActiveAgyReview =
+      existing.status === "running" &&
+      latestRun?.kind === "stage" &&
+      latestRun.engine === "agy" &&
+      latestRun.status === "running" &&
+      latestRun.stage === expectedStage;
+
+    if (existing.status === "running" && !matchingActiveAgyReview) {
+      throw new Error(
+        `Cannot record ${review.role} review while task "${taskId}" is still running (${existing.activeStage ?? "implement"}). Settle or stop the running stage first.`,
+      );
+    }
 
     // Pre-review commit gate: a worktree-backed task must be cleanly committed
     // on its own task branch before a PASS/FAIL round, so `reviewedCommit` is
@@ -687,19 +1571,89 @@ export class AgentRunner {
     const whitelist = computeDiff(existing).reviewWhitelist;
     validateReviewRecord(existing, effective.config, effectiveReview, whitelist);
 
+    let linkedRunNumber = effectiveReview.runNumber;
+    if (linkedRunNumber !== undefined) {
+      if (!existing.runs.some((r) => r.runNumber === linkedRunNumber)) {
+        throw new Error(
+          `Invalid runNumber ${linkedRunNumber}: task "${taskId}" has no matching run.`,
+        );
+      }
+    } else if (matchingActiveAgyReview && latestRun) {
+      linkedRunNumber = latestRun.runNumber;
+    } else {
+      const usedRunNumbers = new Set(
+        existing.reviews
+          .filter((r) => r.role === effectiveReview.role && r.runNumber !== undefined)
+          .map((r) => r.runNumber as number),
+      );
+      for (let i = existing.runs.length - 1; i >= 0; i -= 1) {
+        const run = existing.runs[i];
+        if (run.kind === "dispatch" || run.kind === "resume") {
+          break;
+        }
+        if (run.stage === expectedStage && !usedRunNumbers.has(run.runNumber)) {
+          linkedRunNumber = run.runNumber;
+          break;
+        }
+      }
+    }
+    if (linkedRunNumber !== undefined) {
+      effectiveReview = { ...effectiveReview, runNumber: linkedRunNumber };
+    }
+
+    const now = new Date().toISOString();
     const updated = this.store.updateTask(
       taskId,
       (task) => {
+        if (matchingActiveAgyReview) {
+          const run = task.runs[task.runs.length - 1];
+          if (run && run.status === "running") {
+            run.status = "completed";
+            run.endedAt = now;
+            if (effectiveReview.reviewerModel?.trim()) {
+              run.model = effectiveReview.reviewerModel.trim();
+            }
+            if (!run.finalResponse) {
+              run.finalResponse = effectiveReview.summary;
+            }
+          }
+          const restoredStatus =
+            task.stageBaseStatus && task.stageBaseStatus !== "running"
+              ? task.stageBaseStatus
+              : "completed";
+          task.status = restoredStatus;
+          task.activeStage = undefined;
+          task.stageBaseStatus = undefined;
+          if (restoredStatus === "completed") {
+            task.lastError = undefined;
+          }
+        }
         // Round numbers are per role (1..n within PMQA or Security), not global.
         const nextRound = task.reviews.filter((r) => r.role === effectiveReview.role).length + 1;
         task.reviews.push({
           ...effectiveReview,
           round: nextRound,
-          recordedAt: new Date().toISOString(),
+          recordedAt: now,
         });
       },
       existing.projectId,
     );
+
+    if (matchingActiveAgyReview && latestRun) {
+      this.store.appendEvent(
+        taskId,
+        {
+          seq: Date.now(),
+          timestamp: now,
+          kind: "system",
+          runNumber: latestRun.runNumber,
+          stage: expectedStage,
+          engine: "agy",
+          message: `Stage "${expectedStage}" run #${latestRun.runNumber} (agy) completed via ${review.role} review (${review.verdict})`,
+        },
+        existing.projectId,
+      );
+    }
 
     const reviewGate = evaluateReviewGate(updated, effective.config, whitelist);
     return { task: updated, circuitBreakerHit: reviewGate.circuitBreakerHit, reviewGate };
@@ -729,7 +1683,7 @@ export class AgentRunner {
     scope: TaskScope = {},
   ): { task: TaskRecord; commitSha: string; branch?: string; gitState: TaskGitState; diff: DiffSummary } {
     const task = this.assertTaskInProject(taskId, scope);
-    if (this.active.has(this.activeKey(task.projectId, taskId))) {
+    if (this.active.has(this.activeKey(task.projectId, taskId)) || task.status === "running") {
       throw new Error(`Cannot commit while task "${taskId}" is still running. Stop it first.`);
     }
     if (!task.isGitRepo || !task.worktree || !task.worktreePath) {
@@ -784,7 +1738,7 @@ export class AgentRunner {
     reviewGate: ReviewGateSummary;
   } {
     const task = this.assertTaskInProject(taskId, scope);
-    if (this.active.has(this.activeKey(task.projectId, taskId))) {
+    if (this.active.has(this.activeKey(task.projectId, taskId)) || task.status === "running") {
       throw new Error(`Cannot merge while task "${taskId}" is still running. Stop it first.`);
     }
     if (!task.isGitRepo || !task.worktree || !task.repoRoot || !task.worktreePath || !task.branch) {
@@ -1070,7 +2024,7 @@ export class AgentRunner {
     scope: TaskScope = {},
   ): { task: TaskRecord; removedWorktree: boolean; deletedBranch: boolean } {
     const task = this.assertTaskInProject(taskId, scope);
-    if (this.active.has(this.activeKey(task.projectId, taskId))) {
+    if (this.active.has(this.activeKey(task.projectId, taskId)) || task.status === "running") {
       throw new Error(`Cannot clean up running task "${taskId}". Stop it first.`);
     }
 
@@ -1179,19 +2133,29 @@ export class AgentRunner {
       return this.store.getTask(taskId, projectId)!;
     }
     const sentinel = Symbol("wait-timeout");
-    const outcome = await Promise.race([
-      completionPromise,
-      new Promise<typeof sentinel>((resolve) =>
-        setTimeout(() => resolve(sentinel), waitTimeoutSeconds * 1000),
-      ),
-    ]);
-    if (outcome === sentinel) {
-      return this.store.getTask(taskId, projectId)!;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        completionPromise,
+        new Promise<typeof sentinel>((resolve) => {
+          timer = setTimeout(() => resolve(sentinel), waitTimeoutSeconds * 1000);
+          timer.unref?.();
+        }),
+      ]);
+      if (outcome === sentinel) {
+        return this.store.getTask(taskId, projectId)!;
+      }
+      return outcome;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return outcome;
   }
 
-  private guardSpawn(task: TaskRecord, spawnFn: () => ActiveProcess): ActiveProcess {
+  private guardSpawn(
+    task: TaskRecord,
+    spawnFn: () => ActiveProcess,
+    stageMeta?: { stage: AttachableStage; engine: CliEngine; priorStatus: TaskStatus },
+  ): ActiveProcess {
     try {
       return spawnFn();
     } catch (err) {
@@ -1199,9 +2163,22 @@ export class AgentRunner {
       this.store.updateTask(
         task.taskId,
         (t) => {
-          t.status = "failed";
-          t.lastError = message;
-          t.blocked = undefined;
+          if (stageMeta) {
+            const restoredStatus =
+              t.stageBaseStatus && t.stageBaseStatus !== "running"
+                ? t.stageBaseStatus
+                : stageMeta.priorStatus;
+            t.status = restoredStatus;
+            t.activeStage = undefined;
+            t.stageBaseStatus = undefined;
+            t.lastError = `Stage "${stageMeta.stage}" (${stageMeta.engine}) failed: ${message}`;
+          } else {
+            t.status = "failed";
+            t.activeStage = undefined;
+            t.stageBaseStatus = undefined;
+            t.lastError = message;
+            t.blocked = undefined;
+          }
           const run = t.runs[t.runs.length - 1];
           if (run && run.status === "running") {
             run.status = "failed";
@@ -1218,58 +2195,80 @@ export class AgentRunner {
   private spawnRun(
     task: TaskRecord,
     opts: {
-      kind: "dispatch" | "resume";
+      kind: "dispatch" | "resume" | "stage";
+      stage: RunStage;
+      engine: CliEngine;
       prompt: string;
       model: string;
       modelTier?: ModelTier;
       modelSource?: string;
       thinking?: ThinkingLevel;
       maxRuntimeSeconds: number;
+      priorStatus?: TaskStatus;
+      stageSessionDir?: string;
+      isolateContext?: boolean;
+      keepProjectContext?: boolean;
     },
   ): ActiveProcess {
     const workdir = task.worktreePath ?? task.cwd;
-    const engine: CliEngine = task.engine ?? "pi";
+    const engine: CliEngine = opts.engine;
     const adapter = getCliAdapter(engine);
+    const isStageRun = opts.kind === "stage";
+    const effectiveToolProfile: ToolProfile = isStageRun ? "read_only" : task.toolProfile;
+    const effectiveTools = isStageRun ? PROFILE_TOOLS.read_only : task.tools;
+    const effectiveSessionDir = isStageRun
+      ? (opts.stageSessionDir ?? task.sessionDir)
+      : task.sessionDir;
+    const effectiveIsolate = opts.isolateContext ?? task.isolateContext;
+    const effectiveKeepProject = opts.keepProjectContext ?? task.keepProjectContext;
 
     const spec =
       opts.kind === "resume"
         ? adapter.buildResumeCommand({
             prompt: opts.prompt,
             workdir,
-            tools: task.tools,
-            toolProfile: task.toolProfile,
+            tools: effectiveTools,
+            toolProfile: effectiveToolProfile,
             sessionId: task.sessionId,
             sessionFile: task.sessionFile,
-            sessionDir: task.sessionDir,
+            sessionDir: effectiveSessionDir,
             model: opts.model,
             thinking: opts.thinking,
-            isolateContext: task.isolateContext,
-            keepProjectContext: task.keepProjectContext,
+            isolateContext: effectiveIsolate,
+            keepProjectContext: effectiveKeepProject,
           })
         : adapter.buildDispatchCommand({
             prompt: opts.prompt,
             workdir,
-            tools: task.tools,
-            toolProfile: task.toolProfile,
+            tools: effectiveTools,
+            toolProfile: effectiveToolProfile,
             model: opts.model,
             thinking: opts.thinking,
-            sessionDir: task.sessionDir,
-            isolateContext: task.isolateContext,
-            keepProjectContext: task.keepProjectContext,
+            sessionDir: effectiveSessionDir,
+            isolateContext: effectiveIsolate,
+            keepProjectContext: effectiveKeepProject,
           });
 
     const runNumber = task.runs.length + 1;
     const startedAt = new Date().toISOString();
+    const priorStatus: TaskStatus = opts.priorStatus ?? task.status;
 
     this.store.updateTask(
       task.taskId,
       (t) => {
         t.status = "running";
-        t.lastError = undefined;
-        t.blocked = undefined;
+        t.activeStage = opts.stage;
+        if (isStageRun) {
+          t.stageBaseStatus = priorStatus;
+        } else {
+          t.stageBaseStatus = undefined;
+          t.lastError = undefined;
+          t.blocked = undefined;
+        }
         t.runs.push({
           runNumber,
           kind: opts.kind,
+          stage: opts.stage,
           engine,
           startedAt,
           status: "running",
@@ -1277,14 +2276,7 @@ export class AgentRunner {
           modelTier: opts.modelTier,
           modelSource: opts.modelSource,
           thinking: opts.thinking,
-          usage: {
-            input: 0,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 0,
-            costTotal: 0,
-          },
+          usage: zeroUsage(),
           toolCallCount: 0,
           toolErrorCount: 0,
         });
@@ -1313,7 +2305,11 @@ export class AgentRunner {
     rl.on("line", (line) => {
       const entry = parser.feedLine(line);
       if (entry) {
-        this.store.appendEvent(task.taskId, entry, task.projectId);
+        this.store.appendEvent(
+          task.taskId,
+          { ...entry, runNumber, stage: opts.stage, engine },
+          task.projectId,
+        );
       }
     });
 
@@ -1356,9 +2352,75 @@ export class AgentRunner {
 
         const endedAt = new Date().toISOString();
         const sessionFile =
-          engine === "pi" ? this.store.findSessionFile(task.sessionDir, summary.sessionId) : undefined;
-        // Only a genuinely completed run may escalate: a failed/stopped run has
-        // no trustworthy final answer to parse.
+          engine === "pi"
+            ? this.store.findSessionFile(effectiveSessionDir, summary.sessionId)
+            : undefined;
+
+        if (isStageRun) {
+          const updated = this.store.updateTask(
+            task.taskId,
+            (t) => {
+              const restoredStatus =
+                t.stageBaseStatus && t.stageBaseStatus !== "running"
+                  ? t.stageBaseStatus
+                  : priorStatus;
+              t.status = restoredStatus;
+              t.activeStage = undefined;
+              t.stageBaseStatus = undefined;
+
+              if (outcome.status === "completed") {
+                if (restoredStatus === "completed") {
+                  t.lastError = undefined;
+                }
+              } else {
+                t.lastError = `Stage "${opts.stage}" run #${runNumber} (${engine}) ${outcome.status}: ${outcome.reason ?? "unknown"}`;
+              }
+
+              const run: RunRecord | undefined =
+                t.runs.find((r) => r.runNumber === runNumber) ?? t.runs[t.runs.length - 1];
+              if (run) {
+                run.endedAt = endedAt;
+                run.status = outcome.status;
+                run.exitCode = exitCode;
+                run.signal = signal;
+                run.stopReason = summary.lastStopReason;
+                run.settledAborted = summary.settledAborted;
+                run.failureReason = outcome.reason;
+                run.sessionId = summary.sessionId;
+                run.sessionFile = sessionFile;
+                run.finalResponse = summary.finalResponse;
+                run.usage = summary.usage;
+                run.toolCallCount = summary.toolCallCount;
+                run.toolErrorCount = summary.toolErrorCount;
+              }
+            },
+            task.projectId,
+          );
+
+          this.store.appendEvent(
+            task.taskId,
+            {
+              seq: Date.now(),
+              timestamp: endedAt,
+              kind: "system",
+              runNumber,
+              stage: opts.stage,
+              engine,
+              isError: outcome.status !== "completed",
+              message:
+                outcome.status === "completed"
+                  ? `Stage "${opts.stage}" run #${runNumber} (${engine}) completed (${summary.toolCallCount} tool calls)`
+                  : `Stage "${opts.stage}" run #${runNumber} (${engine}) ${outcome.status}: ${outcome.reason ?? "unknown"}`,
+            },
+            task.projectId,
+          );
+
+          resolve(updated);
+          return;
+        }
+
+        // Only a genuinely completed primary run may escalate: a failed/stopped
+        // run has no trustworthy final answer to parse.
         const blockedInfo =
           !spawnError && outcome.status === "completed"
             ? parseBlockedResponse(summary.finalResponse, endedAt)
@@ -1369,12 +2431,15 @@ export class AgentRunner {
           task.taskId,
           (t) => {
             t.status = finalStatus;
+            t.activeStage = undefined;
+            t.stageBaseStatus = undefined;
             t.lastError = blockedInfo ? undefined : outcome.reason;
             t.blocked = blockedInfo ?? undefined;
             if (summary.sessionId) t.sessionId = summary.sessionId;
             if (sessionFile) t.sessionFile = sessionFile;
 
-            const run: RunRecord | undefined = t.runs[t.runs.length - 1];
+            const run: RunRecord | undefined =
+              t.runs.find((r) => r.runNumber === runNumber) ?? t.runs[t.runs.length - 1];
             if (run) {
               run.endedAt = endedAt;
               run.status = finalStatus;
@@ -1395,17 +2460,24 @@ export class AgentRunner {
           task.projectId,
         );
 
-        this.store.appendEvent(task.taskId, {
-          seq: Date.now(),
-          timestamp: endedAt,
-          kind: "system",
-          isError: blockedInfo ? false : outcome.status !== "completed",
-          message: blockedInfo
-            ? `Run #${runNumber} (${engine}) blocked (needs input): ${blockedInfo.question.slice(0, 240)}`
-            : outcome.status === "completed"
-              ? `Run #${runNumber} (${engine}) completed (${summary.toolCallCount} tool calls)`
-              : `Run #${runNumber} (${engine}) ${outcome.status}: ${outcome.reason ?? "unknown"}`,
-        }, task.projectId);
+        this.store.appendEvent(
+          task.taskId,
+          {
+            seq: Date.now(),
+            timestamp: endedAt,
+            kind: "system",
+            runNumber,
+            stage: opts.stage,
+            engine,
+            isError: blockedInfo ? false : outcome.status !== "completed",
+            message: blockedInfo
+              ? `Run #${runNumber} (${engine}) blocked (needs input): ${blockedInfo.question.slice(0, 240)}`
+              : outcome.status === "completed"
+                ? `Run #${runNumber} (${engine}) completed (${summary.toolCallCount} tool calls)`
+                : `Run #${runNumber} (${engine}) ${outcome.status}: ${outcome.reason ?? "unknown"}`,
+          },
+          task.projectId,
+        );
 
         resolve(updated);
       };

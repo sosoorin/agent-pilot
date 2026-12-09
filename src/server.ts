@@ -8,13 +8,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import {
+  AcceptableModelIdSchema,
   AgentPilotConfigPatchSchema,
+  AttachableStageSchema,
   ExecutionEngineSchema,
   MaxReviewRoundsSchema,
   ModelTierSchema,
+  RunStageSchema,
+  ThinkingLevelSchema,
 } from "./config.js";
 import { assertSafeProjectId } from "./project.js";
-import type { AgentRunner } from "./runner.js";
+import { buildAgyExecutionContext, type AgentRunner } from "./runner.js";
 import type {
   ExecutionEngine,
   ReviewDisposition,
@@ -24,6 +28,7 @@ import type {
   ReviewRound,
   ReviewVerdict,
   TaskRecord,
+  UsageSummary,
 } from "./types.js";
 
 export const CONSOLE_RESOURCE_URI = "ui://agent-pilot/console.html";
@@ -55,6 +60,36 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
   const lastReview = task.reviews[task.reviews.length - 1];
   const pmqaReviewCount = task.reviews.filter((r) => r.role === "PMQA").length;
   const securityReviewCount = task.reviews.filter((r) => r.role === "Security").length;
+  const activeRun =
+    task.status === "running"
+      ? ([...task.runs].reverse().find((r) => r.status === "running") ?? lastRun)
+      : undefined;
+  const activeEngine: ExecutionEngine | undefined =
+    task.status === "running" ? (activeRun?.engine ?? task.engine) : undefined;
+  const enginesUsed: ExecutionEngine[] = [];
+  const pushEngine = (eng?: ExecutionEngine) => {
+    if (eng && !enginesUsed.includes(eng)) enginesUsed.push(eng);
+  };
+  pushEngine(task.engine);
+  for (const run of task.runs) pushEngine(run.engine);
+  for (const review of task.reviews) pushEngine(review.reviewerEngine);
+
+  const totalToolCallCount = task.runs.reduce((acc, run) => acc + (run.toolCallCount ?? 0), 0);
+  const totalUsage: UsageSummary | null =
+    task.runs.length === 0
+      ? null
+      : task.runs.reduce<UsageSummary>(
+          (acc, run) => ({
+            input: acc.input + (run.usage?.input ?? 0),
+            output: acc.output + (run.usage?.output ?? 0),
+            cacheRead: acc.cacheRead + (run.usage?.cacheRead ?? 0),
+            cacheWrite: acc.cacheWrite + (run.usage?.cacheWrite ?? 0),
+            totalTokens: acc.totalTokens + (run.usage?.totalTokens ?? 0),
+            costTotal: acc.costTotal + (run.usage?.costTotal ?? 0),
+          }),
+          { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, costTotal: 0 },
+        );
+
   return {
     taskId: task.taskId,
     title: task.title,
@@ -63,6 +98,10 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
     model: task.model,
     modelTier: task.modelTier,
     modelSource: task.modelSource,
+    agyModel: task.agyModel,
+    activeStage: task.activeStage,
+    activeEngine,
+    enginesUsed,
     thinking: task.thinking,
     taskKind: task.taskKind,
     cwd: task.cwd,
@@ -89,8 +128,10 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
     runCount: task.runs.length,
     toolCallCount: lastRun?.toolCallCount ?? 0,
     toolErrorCount: lastRun?.toolErrorCount ?? 0,
+    totalToolCallCount,
     stopReason: lastRun?.stopReason,
     usage: lastRun?.usage ?? null,
+    totalUsage,
     finalResponsePreview: lastRun?.finalResponse
       ? lastRun.finalResponse.slice(0, 600)
       : undefined,
@@ -198,6 +239,12 @@ const sharedReviewInputFields: Record<string, z.ZodTypeAny> = {
     "Engine that performed the review (pi, claude, codex, or agy native).",
   ),
   reviewerModel: z.string().trim().max(512).optional().describe("Model used by the reviewer."),
+  runNumber: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe("Optional attached stage run number associated with this review round."),
   findings: z.array(z.object(reviewFindingFields)).max(100).optional(),
   nonBlocking: z.array(z.object(nonBlockingReviewFindingFields)).max(100).optional(),
 };
@@ -228,6 +275,7 @@ const PMQA_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
   dispositions: sharedReviewInputFields.dispositions,
   reviewerEngine: sharedReviewInputFields.reviewerEngine,
   reviewerModel: sharedReviewInputFields.reviewerModel,
+  runNumber: sharedReviewInputFields.runNumber,
   findings: sharedReviewInputFields.findings,
   nonBlocking: sharedReviewInputFields.nonBlocking,
 };
@@ -242,6 +290,7 @@ const SECURITY_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
   dispositions: sharedReviewInputFields.dispositions,
   reviewerEngine: sharedReviewInputFields.reviewerEngine,
   reviewerModel: sharedReviewInputFields.reviewerModel,
+  runNumber: sharedReviewInputFields.runNumber,
   findings: sharedReviewInputFields.findings,
   nonBlocking: sharedReviewInputFields.nonBlocking,
 };
@@ -258,6 +307,7 @@ interface ReviewToolArgs {
   dispositions?: ReviewDisposition[];
   reviewerEngine?: ExecutionEngine;
   reviewerModel?: string;
+  runNumber?: number;
   findings?: ReviewFinding[];
   nonBlocking?: ReviewFinding[];
 }
@@ -279,6 +329,7 @@ function toReviewRoundInput(
     nonBlocking: args.nonBlocking ?? [],
     reviewerEngine: args.reviewerEngine,
     reviewerModel: args.reviewerModel,
+    runNumber: args.runNumber,
     securitySurface: role === "PMQA" ? args.securitySurface : undefined,
     securitySurfaceReason: role === "PMQA" ? args.securitySurfaceReason : undefined,
     dispositions: args.dispositions,
@@ -364,26 +415,21 @@ export function createAgentPilotServer(
   server.registerTool(
     "pilot_dispatch",
     {
-      title: "Dispatch Task to CLI Worker",
+      title: "Dispatch Task Card",
       description:
-        "Dispatch a scoped coding or read-only research task to an isolated local CLI worker (pi, claude, or codex) with a frozen Git baseline, mandatory Git worktree isolation for all write-capable tasks, a structured brief, and live JSON event tracking. Write-capable tasks (toolProfile 'code' or 'custom') always run on an isolated agent-pilot/<taskId> worktree; toolProfile 'read_only' runs in-place by default.",
+        "Open a task card for either a local CLI worker (pi, claude, or codex) or a native Antigravity ('agy') host task with a frozen Git baseline, mandatory Git worktree isolation for all write-capable tasks, a structured brief, and live event tracking. Write-capable tasks (toolProfile 'code' or 'custom') always run on an isolated agent-pilot/<taskId> worktree; toolProfile 'read_only' runs in-place by default. For 'agy', returns the persisted task, workdir, brief, and agyExecution context so the host executes natively and reports status via pilot_update_task.",
       inputSchema: {
         title: z.string().min(1).describe("Short imperative task title."),
         cwd: z.string().trim().min(1).describe("Absolute path to the target project directory."),
         engine: ExecutionEngineSchema.optional().describe(
-          "Execution engine override ('pi' | 'claude' | 'codex' | 'agy'). 'agy' stages must be executed natively via Antigravity invoke_subagent, not through this server.",
+          "Execution engine override ('pi' | 'claude' | 'codex' | 'agy'). CLI engines spawn a worker subprocess; 'agy' opens a host-managed task card (with worktree isolation for write tasks) and returns agyExecution context.",
         ),
         tier: ModelTierSchema.optional().describe(
           "Configured model tier ('small' for routine edits, 'large' for complex tasks, 'research' for read-only exploration). Defaults to 'research' when toolProfile is 'read_only', otherwise config.defaultTier.",
         ),
-        model: z
-          .string()
-          .trim()
-          .max(512)
-          .optional()
-          .describe(
-            "Explicit model ID override (e.g. from pilot_list_engines). Overrides configured tier.",
-          ),
+        model: AcceptableModelIdSchema.optional().describe(
+          "Explicit model ID override (e.g. from pilot_list_engines). Overrides configured tier.",
+        ),
         toolProfile: z
           .enum(["code", "read_only", "custom"])
           .optional()
@@ -505,9 +551,18 @@ export function createAgentPilotServer(
             extraContext: args.extraContext,
           },
         });
+        const lastRun = task.runs[task.runs.length - 1];
+        const workdir = task.worktreePath ?? task.cwd;
         return jsonTextResult({
           task: summarizeTask(task, runner.getReviewGate(task)),
-          lastRun: task.runs[task.runs.length - 1],
+          lastRun,
+          workdir,
+          ...(task.engine === "agy" && lastRun
+            ? {
+                brief: runner.store.readBrief(task.taskId, task.projectId),
+                agyExecution: buildAgyExecutionContext(task, lastRun),
+              }
+            : {}),
         });
       } catch (err) {
         return errorResult(err);
@@ -519,9 +574,9 @@ export function createAgentPilotServer(
   server.registerTool(
     "pilot_resume",
     {
-      title: "Resume CLI Worker Session",
+      title: "Resume Task Session",
       description:
-        "Resume an existing worker task in-place on the same engine using its persisted session for targeted rework or follow-up instructions. Also use this to answer a `blocked` task's question and resume it in-place. Rejects if the task is still running. The task must belong to the project resolved from the required `cwd`.",
+        "Resume an existing task in-place on the same engine (CLI worker via its persisted session, or native 'agy' task via a new rework run) for targeted rework or follow-up instructions. Also use this to answer a `blocked` task's question and resume it in-place. Rejects if the task is still running. The task must belong to the project resolved from the required `cwd`.",
       inputSchema: {
         taskId: z.string().min(1).describe("Existing Agent Pilot task ID."),
         cwd: REQUIRED_CWD_FIELD,
@@ -532,12 +587,9 @@ export function createAgentPilotServer(
         tier: ModelTierSchema.optional().describe(
           "Optional tier override (e.g. 'large' to escalate rework to a stronger model).",
         ),
-        model: z
-          .string()
-          .trim()
-          .max(512)
-          .optional()
-          .describe("Optional explicit model override for this rework round."),
+        model: AcceptableModelIdSchema.optional().describe(
+          "Optional explicit model override for this rework round.",
+        ),
         thinking: z
           .enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
           .optional(),
@@ -549,9 +601,138 @@ export function createAgentPilotServer(
     async (args) => {
       try {
         const task = await runner.resume(args);
+        const lastRun = task.runs[task.runs.length - 1];
+        const workdir = task.worktreePath ?? task.cwd;
         return jsonTextResult({
           task: summarizeTask(task, runner.getReviewGate(task)),
-          lastRun: task.runs[task.runs.length - 1],
+          lastRun,
+          workdir,
+          ...(task.engine === "agy" && lastRun
+            ? { agyExecution: buildAgyExecutionContext(task, lastRun) }
+            : {}),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // 3b. pilot_run_stage
+  server.registerTool(
+    "pilot_run_stage",
+    {
+      title: "Attach Stage Run to Existing Task",
+      description:
+        "Attach a read-only sub-stage ('pmqa', 'security', 'plan', or 'research') to an existing parent task card instead of creating a separate task card. CLI engines execute in the parent's workdir with read_only tools and an isolated session directory; 'agy' opens a host-managed stage run and returns agyExecution context. Preserves the parent task's engine, model, session, and pre-stage status.",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        taskId: z.string().trim().min(1).max(512).describe("Parent Agent Pilot task ID."),
+        stage: AttachableStageSchema.describe(
+          "Stage to attach to the parent task ('pmqa' | 'security' | 'plan' | 'research').",
+        ),
+        prompt: z.string().min(1).describe("Instructions/prompt for the attached stage run."),
+        engine: ExecutionEngineSchema.optional().describe(
+          "Optional engine override ('pi' | 'claude' | 'codex' | 'agy'); defaults to configured stage engine.",
+        ),
+        model: AcceptableModelIdSchema.optional().describe(
+          "Optional explicit model override for this stage run.",
+        ),
+        thinking: ThinkingLevelSchema.optional().describe(
+          "Optional thinking/reasoning effort level for CLI stage runs.",
+        ),
+        isolateContext: z
+          .boolean()
+          .optional()
+          .describe("Isolate user-level context/extensions/MCP servers (inherits parent default)."),
+        keepProjectContext: z
+          .boolean()
+          .optional()
+          .describe("Keep repository AGENTS.md/CLAUDE.md (inherits parent default)."),
+        wait: z
+          .boolean()
+          .optional()
+          .describe("Wait for CLI stage run completion (default true)."),
+        waitTimeoutSeconds: z.number().int().min(1).max(1800).optional(),
+        maxRuntimeSeconds: z.number().int().min(10).max(7200).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await runner.runStage(args);
+        return jsonTextResult({
+          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          run: res.run,
+          workdir: res.workdir,
+          ...(res.agyExecution ? { agyExecution: res.agyExecution } : {}),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // 3c. pilot_update_task
+  server.registerTool(
+    "pilot_update_task",
+    {
+      title: "Update Host-Managed Task or Stage",
+      description:
+        "Report lifecycle transitions, summaries, blocked escalations, or timeline events for a native 'agy' task or an attached host-managed stage run. Refuses manual status overrides while a CLI subprocess is running or on CLI-managed primary runs (use eventMessage alone to append a timeline note on a CLI task).",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        taskId: z.string().trim().min(1).max(512).describe("Target Agent Pilot task ID."),
+        status: z
+          .enum(["running", "blocked", "completed", "failed", "stopped"])
+          .optional()
+          .describe("New lifecycle status for a host-managed task or attached stage run."),
+        stage: RunStageSchema.optional().describe(
+          "Optional stage ('implement' | 'rework' | 'pmqa' | 'security' | 'plan' | 'research') targeted by this update.",
+        ),
+        model: AcceptableModelIdSchema.optional().describe(
+          "Optional concrete model name used by the host execution.",
+        ),
+        summary: z
+          .string()
+          .trim()
+          .max(8000)
+          .optional()
+          .describe("Concise outcome summary stored on the run and emitted to the timeline."),
+        finalResponse: z
+          .string()
+          .max(64000)
+          .optional()
+          .describe("Full final response text for the run."),
+        error: z
+          .string()
+          .trim()
+          .max(4000)
+          .optional()
+          .describe("Failure or stop reason when status is 'failed' or 'stopped'."),
+        eventMessage: z
+          .string()
+          .trim()
+          .max(4000)
+          .optional()
+          .describe("Optional progress note appended as a system timeline event."),
+        blocked: z
+          .object({
+            reason: z
+              .enum(["forbidden_file", "ambiguous_requirement", "missing_prerequisite", "other"])
+              .optional(),
+            question: z.string().trim().min(1).max(2000),
+            options: z.array(z.string().trim().max(500)).max(10).optional(),
+            affectedFiles: z.array(z.string().trim().max(512)).max(50).optional(),
+          })
+          .optional()
+          .describe("Required escalation details when status is 'blocked'."),
+      },
+    },
+    async (args) => {
+      try {
+        const res = runner.updateTask(args);
+        return jsonTextResult({
+          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          run: res.run,
         });
       } catch (err) {
         return errorResult(err);
@@ -1148,6 +1329,15 @@ export function createAgentPilotServer(
     },
     async (args) => {
       try {
+        const existing = runner.assertTaskInProject(
+          args.taskId,
+          args.projectId ? { projectId: args.projectId } : {},
+        );
+        if (existing.engine === "agy") {
+          throw new Error(
+            `Task "${args.taskId}" uses the native "agy" engine and resumes natively via Antigravity ("Send to Chat") rather than spawning a CLI worker.`,
+          );
+        }
         const task = await runner.resume({
           taskId: args.taskId,
           message: args.message,

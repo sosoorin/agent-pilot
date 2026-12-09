@@ -16,11 +16,11 @@ description: >
 
 # Agent Pilot: Multi-CLI Orchestration with Cross-Engine Evidence Gates
 
-**Core Principle**: The Antigravity controller owns planning, baseline freezing, delivery self-check, and independent review. CLI workers (`pi`, `claude`, `codex`) or native `agy` subagents execute inside isolated sessions. Independent review is a two-key evidence gate: `PMQA` verifies the contract and engineering quality, `Security` verifies trust boundaries, and neither key may substitute for the other. Reviewers must be fresh, read-only, and ideally on a *different* engine than the coding worker. Never let a worker mark its own task as accepted.
+**Core Principle**: **1 Task = 1 Card.** The Antigravity controller owns planning, baseline freezing, delivery self-check, and independent review. Every top-level task — whether executed by a CLI worker (`pi`, `claude`, `codex`) or a native `agy` subagent — opens a single Task card via `pilot_dispatch` (with mandatory Git worktree isolation for write tasks), while sub-stages (`pmqa`, `security`, `plan`, `research`) on an existing task attach to that same parent card via `pilot_run_stage` instead of spawning detached `research` cards. Independent review is a two-key evidence gate: `PMQA` verifies the contract and engineering quality, `Security` verifies trust boundaries, and neither key may substitute for the other. Reviewers must be fresh, read-only, and ideally on a *different* engine than the coding worker. Never let a worker mark its own task as accepted.
 
-**Project Isolation (required `cwd`)**: every task belongs to exactly one project — the Git repository (or plain directory) resolved from the required `cwd`. All model-facing `pilot_*` task tools (`pilot_status`, `pilot_resume`, `pilot_wait`, `pilot_stop`, `pilot_diff`, `pilot_record_pmqa`, `pilot_record_security`, `pilot_commit`, `pilot_merge`, `pilot_cleanup`) **require a non-empty `cwd`** and strictly reject tasks from other projects (without leaking their metadata). Tasks, session data, and worktrees are stored per project under `<dataDir>/projects/<projectId>/`; a Git repository is identified by its canonical **main worktree root** (first entry of `git worktree list --porcelain`), so dispatching from a subdirectory or a linked worktree still lands in the same project. Only `pilot_console` and the `app_*` console tools accept optional `cwd`/`projectId` (the bare `pilot_console` entrypoint works and offers an "All Projects" view).
+**Project Isolation (required `cwd`)**: every task belongs to exactly one project — the Git repository (or plain directory) resolved from the required `cwd`. All model-facing `pilot_*` task tools (`pilot_dispatch`, `pilot_resume`, `pilot_run_stage`, `pilot_update_task`, `pilot_status`, `pilot_wait`, `pilot_stop`, `pilot_diff`, `pilot_record_pmqa`, `pilot_record_security`, `pilot_commit`, `pilot_merge`, `pilot_cleanup`) **require a non-empty `cwd`** and strictly reject tasks from other projects (without leaking their metadata). Tasks, session data, and worktrees are stored per project under `<dataDir>/projects/<projectId>/`; a Git repository is identified by its canonical **main worktree root** (first entry of `git worktree list --porcelain`), so dispatching from a subdirectory or a linked worktree still lands in the same project. Only `pilot_console` and the `app_*` console tools accept optional `cwd`/`projectId` (the bare `pilot_console` entrypoint works and offers an "All Projects" view).
 
-**Language Rule**: Always reply to the user in their language. Write all `pilot_dispatch` briefs, `pilot_resume` rework instructions, and review prompts in crisp **English** for maximum precision.
+**Language Rule**: Always reply to the user in their language. Write all `pilot_dispatch` briefs, `pilot_resume` rework instructions, and `pilot_run_stage` / review prompts in crisp **English** for maximum precision.
 
 ## Execution Engines
 
@@ -29,17 +29,21 @@ description: >
 | `pi` | CLI | `pilot_dispatch(engine: "pi")` | Model discovery via `pilot_list_engines`, thinking levels `off`..`max` |
 | `claude` | CLI | `pilot_dispatch(engine: "claude")` | Effort `low`..`max`, model presets `sonnet` / `opus` / `haiku` |
 | `codex` | CLI | `pilot_dispatch(engine: "codex")` | Reasoning effort `low`..`xhigh`, model presets `gpt-5-codex` / `o3` / `o4-mini` / `gpt-4.1` |
-| `agy` | Host | Native `invoke_subagent(...)` by Antigravity | Never spawn through `pilot_dispatch`; it is executed in-process |
+| `agy` | Host | `pilot_dispatch(engine: "agy")` → native `invoke_subagent(...)` inside `workdir` → `pilot_update_task(...)` | Opens a first-class task card + mandatory worktree for write tasks, freezes `baseCommit`, writes `brief.md`, returns `{ task, lastRun, workdir, brief, agyExecution }`; rework via `pilot_resume`, and shares the exact same `pilot_diff` / `pilot_commit` / review / `pilot_merge` lifecycle as CLI tasks |
 
 ## Tool Selection & Isolation Boundary
 
+**1 Task = 1 Card**: open a card with `pilot_dispatch` only for a **new top-level task** (including standalone top-level research). For any sub-invocation belonging to an existing task (`pmqa`, `security`, `plan`, `research`), ALWAYS attach to the parent card with `pilot_run_stage` — never call `pilot_dispatch`.
+
 | Scenario | Approach | Why |
 | --- | --- | --- |
-| Scoped implementation, bugfix, refactoring, heavy coding | `pilot_dispatch(engine: ...)` | Write-capable tasks always run on a **mandatory** isolated `agent-pilot/<taskId>` worktree; freezes `baseCommit`, tracks live timeline |
+| Scoped implementation, bugfix, refactoring, heavy coding (CLI or `agy`) | `pilot_dispatch(engine: ...)` | Opens one task card; write-capable tasks always run on a **mandatory** isolated `agent-pilot/<taskId>` worktree, freeze `baseCommit`, write `brief.md`, and track live timeline |
 | Parallel multi-module changes or high-risk experiments | `pilot_dispatch` (worktree is automatic) | Same mandatory worktree isolation; prevents overlap |
-| Codebase exploration / read-only audit | `pilot_dispatch(toolProfile: "read_only")` | Runs **in-place by default** (no worktree); auto-selects the `research` tier and a read-only tool allowlist |
-| Tiny 1-3 line edit or pure Q&A | Handle directly without dispatching | Subprocess overhead exceeds value |
-| Live dashboard | `pilot_console` | Tasks, engine badges, tool timeline, diffs, stop/resume, per-stage config |
+| Standalone top-level codebase exploration / read-only audit | `pilot_dispatch(toolProfile: "read_only")` | Opens a top-level read-only card **in-place by default** (no worktree); auto-selects the `research` tier and a read-only tool allowlist |
+| Attached review / plan / research sub-invocation on an existing task | `pilot_run_stage(taskId, cwd, stage: "pmqa" \| "security" \| "plan" \| "research", prompt: "...")` | Enforces **1 Task = 1 Card**: attaches a fresh read-only run inside the parent's `workdir` (isolated session dir for CLI; host-managed stage run for `agy`) without creating a detached `research` card; preserves parent engine, model, session, and pre-stage status |
+| Host-managed `agy` run settlement & progress reporting | `pilot_update_task(taskId, cwd, ...)` | Reports `completed` / `blocked` / `failed` / `stopped` transitions, `model`, `summary` / `finalResponse`, or timeline `eventMessage` notes for native `agy` tasks and attached host-managed stage runs |
+| Tiny 1-3 line edit or pure Q&A | Handle directly without dispatching | Subprocess and card overhead exceeds value |
+| Live dashboard | `pilot_console` | Tasks, engine badges, stage runs, tool timeline, diffs, stop/resume, per-stage config |
 
 ## 6-Step Distilled Workflow
 
@@ -55,25 +59,31 @@ description: >
 5. If routing is missing or wrong, update it with `pilot_config_set` (global) or edit the project `.agent-pilot.json`. Do not silently override configured engines.
 
 ### Step 2: Plan & Dispatch
-1. Choose the stage engine from config: planning via `agy` (native) or a CLI engine; coding via the tier configured for the task (`small` for routine, `large` for complex/high-risk, `research` for read-only).
+1. Choose the stage engine from config: planning via `agy` (native) or a CLI engine; coding via the tier configured for the task (`small` for routine, `large` for complex/high-risk, `research` for standalone read-only).
 2. Define explicit `allowedFiles`, `forbiddenFiles`, `contract`, `acceptanceCriteria`, and `verificationCommand`.
-3. For a **CLI** stage, call `pilot_dispatch(engine: <configured engine>)` with:
+3. **Both CLI and `agy` tasks open a single Task card via `pilot_dispatch(engine: <configured engine>, ...)`** with:
    - `title`, `cwd`, `tier` (`"small" | "large" | "research"`) or an explicit `model` override
    - `taskKind`: `"feature" | "bug" | "refactor" | "chore" | "research"`
    - `goal`, `allowedFiles`, `forbiddenFiles`, `contract`, `acceptanceCriteria`, `verificationCommand`
-   - `worktree` is **mandatory** for write-capable tasks (`code` / `custom`): do not pass `worktree: false` (the server rejects it) — the worker always runs on an isolated `agent-pilot/<taskId>` worktree branched from the repo's current branch
-   - `wait`: `true` for sequential work; `false` when fanning out parallel tasks
-4. For an **`agy`** stage, execute natively with `invoke_subagent(...)` using the configured `agyModel` (see AGY Compliance Rules). When `agyModel === "auto"`, resolve it yourself to a concrete `invoke_subagent` `Model` (`"flash_lite" | "flash" | "pro" | "inherit"`) per the complexity routing rule under AGY Compliance Rules — never pass `"auto"` literally — and record `reviewerModel: "auto-><chosen>"` (e.g. `"auto->pro"`) in `pilot_record_pmqa` / `pilot_record_security`.
-5. Optionally open `pilot_console` so the user can watch live tool calls and engine badges.
+   - `worktree` is **mandatory** for write-capable tasks (`code` / `custom`) across **all** engines including `agy`: do not pass `worktree: false` (the server rejects it) — the task always gets an isolated `agent-pilot/<taskId>` worktree branched from the repo's current branch, a frozen `baseCommit`, and a persisted `brief.md`
+   - `wait`: for CLI workers, `true` for sequential work or `false` when fanning out parallel tasks (`agy` returns immediately with host execution context)
+4. For an **`agy`** task:
+   - Read `workdir`, `brief`, and `agyExecution` from the `pilot_dispatch` response.
+   - Execute natively via `invoke_subagent(...)` operating strictly inside `workdir` (on `task.branch` for worktree-backed write tasks) using the configured `agyModel` (see AGY Compliance Rules). When `agyModel === "auto"`, resolve it yourself to a concrete `invoke_subagent` `Model` (`"flash_lite" | "flash" | "pro" | "inherit"`) per the complexity routing rule under AGY Compliance Rules — never pass `"auto"` literally.
+   - When the subagent finishes (or escalates / fails), settle the run with `pilot_update_task(taskId, cwd, status: "completed" | "blocked" | "failed", model: <resolved model>, summary: "...", finalResponse: "...")` (passing `blocked: { reason, question, options?, affectedFiles? }` for `"blocked"`, or `error` for `"failed"`). For `agyModel === "auto"`, record `model: "auto-><chosen>"` (e.g. `"auto->pro"`).
+   - Once settled, `agy` tasks share the exact same Step 4–6 lifecycle (`pilot_diff`, `pilot_commit`, `pilot_record_pmqa`, `pilot_record_security`, `pilot_merge` / `pilot_cleanup`) as CLI tasks.
+5. For any follow-up `plan` or `research` sub-invocation on an **existing** task card, use `pilot_run_stage(taskId, cwd, stage: "plan" | "research", prompt: "...")` instead of `pilot_dispatch` so all runs stay attached to the single parent card.
+6. Optionally open `pilot_console` so the user can watch live tool calls, stage runs, and engine badges.
 
 ### Step 3: Monitor & Wait
-- For async fan-out (`wait: false`), block with `pilot_wait(cwd, taskIds, timeoutSeconds)` instead of polling in a tight loop.
-- Never trust exit status alone: the runner validates each engine's completion semantics (e.g. pi `stopReason === "stop"` and `agent_settled.aborted === false`). If `status` is `"failed"` or `"stopped"`, inspect `pilot_status(cwd, taskId)` (timeline `events` + `stderrTail`) before deciding to resume or abort.
-- **Handle `status === "blocked"` (needs input)**:
+- For async CLI fan-out (`wait: false`), block with `pilot_wait(cwd, taskIds, timeoutSeconds)` instead of polling in a tight loop.
+- Never trust exit status alone: the runner validates each CLI engine's completion semantics (e.g. pi `stopReason === "stop"` and `agent_settled.aborted === false`). If `status` is `"failed"` or `"stopped"`, inspect `pilot_status(cwd, taskId)` (timeline `events` + `stderrTail`) before deciding to resume or abort.
+- **Handle `status === "blocked"` (needs input — both CLI and `agy` tasks)**:
+  - CLI workers enter `"blocked"` via the escalation sentinel; native `agy` tasks enter `"blocked"` via `pilot_update_task(taskId, cwd, status: "blocked", blocked: { reason, question, options?, affectedFiles? })`.
   - Never treat `"blocked"` as completed, and never proceed to Step 4 self-check or review while a task is blocked.
   - Immediately surface `task.blocked` to the user: `reason`, `question`, `options`, and `affectedFiles`. Prefer `ask_question` when the block provides clear discrete `options`.
-  - Resume the **same** worker session with `pilot_resume(taskId, cwd, message: "<user's decision>")` — do not dispatch a fresh task, and do not answer on the user's behalf.
-- `pilot_stop` cleanly terminates a runaway worker (`SIGTERM`, then `SIGKILL` fallback).
+  - Resume the **same** task card with `pilot_resume(taskId, cwd, message: "<user's decision>")` — for CLI workers this resumes the persisted session; for `agy` tasks it opens a new rework run on the same card (execute natively in `workdir` via `invoke_subagent` and settle with `pilot_update_task`). Do not dispatch a fresh task, and do not answer on the user's behalf.
+- `pilot_stop(taskId, cwd)` cleanly stops both CLI and `agy` tasks: for CLI workers it terminates the subprocess (`SIGTERM`, then `SIGKILL` fallback); for running `agy` tasks or attached `agy` stage runs it marks the active run `"stopped"` (and restores the parent task's pre-stage status for an attached stage run).
 
 ### Step 4: Controller Self-Check (Before Review)
 Never forward sloppy output into independent review:
@@ -92,11 +102,11 @@ Independent review is a **two-key evidence gate**, not a single pass/fail opinio
 Start from `pilot_diff.reviewWhitelist`:
 - **Not triggered** (`required === false` and no security / external-contract / test-relaxation change): you may skip *running* reviewers, but you must still account for both keys. Record each role as `N/A` with a concrete reason only when the role's policy allows it — since `review.pmqa.policy` defaults to `required`, PMQA must still run, or its policy must be changed to `auto` / `skip` via `pilot_config_set` (or `.agent-pilot.json`), before `PMQA: N/A` can be recorded. A `Security` role with policy `required` likewise must still run. Tell the user explicitly: `"Review whitelist not triggered; PMQA and Security accounted for (N/A where policy allows, otherwise reviewed)"` with `codeFiles` / `codeLines` counts.
 - **Triggered**: run Stage 1, then decide Stage 2 from its output and the diff signals.
-- Every reviewer is a **fresh, read-only reviewer isolated from the coding worker** — never resume the coding worker for review:
-  - **Stage engine is `agy`** → `invoke_subagent("research", Model=<configured agyModel>)` in a clean Antigravity context. When `agyModel === "auto"`, resolve it to a concrete `Model` (`"flash_lite" | "flash" | "pro" | "inherit"`) from the review complexity under AGY Compliance Rules — never pass `"auto"` literally — and record `reviewerModel: "auto-><chosen>"`.
-  - **Stage engine is `pi` / `claude` / `codex`** → `pilot_dispatch(engine: <stage engine>, toolProfile: "read_only", worktree: false, ...)`.
+- Every reviewer is a **fresh, read-only reviewer isolated from the coding worker** — never resume the coding worker for review, and **NEVER call `pilot_dispatch` for PMQA or Security reviews** (that would create a separate detached `research` card; always attach to the parent task card via `pilot_run_stage`):
+  - **Stage engine is `pi` / `claude` / `codex`** → `pilot_run_stage(taskId, cwd, stage: "pmqa" | "security", prompt: "...")`. This runs a fresh read-only CLI reviewer inside the parent task's `workdir` with an isolated stage session directory while preserving the parent task's engine, model, session, and pre-stage status.
+  - **Stage engine is `agy`** → optionally call `pilot_run_stage(taskId, cwd, stage: "pmqa" | "security", prompt: "...")` first so the Console shows the live review stage on the parent task card, then run `invoke_subagent("research", Model=<resolved agyModel>)` in a clean Antigravity context. When `agyModel === "auto"`, resolve it to a concrete `Model` (`"flash_lite" | "flash" | "pro" | "inherit"`) from the review complexity under AGY Compliance Rules — never pass `"auto"` literally — and record `reviewerModel: "auto-><chosen>"`. Recording the round with `pilot_record_pmqa` / `pilot_record_security` automatically settles any open matching `agy` review stage run and links its `runNumber`.
 - Give every reviewer: `workdir`, the rendered brief (`goal`, `contract`, `acceptanceCriteria`, `forbiddenFiles`), the `baseCommit..HEAD` diff/patch, and the Step 4 verification evidence.
-- Record each round with the role-specific tool — `pilot_record_pmqa` for Stage 1 and `pilot_record_security` for Stage 2 — including `reviewerEngine` / `reviewerModel`, so the console can show provenance (e.g. `Round 1 · PMQA · agy (inherit)`).
+- Record each round with the role-specific tool — `pilot_record_pmqa` for Stage 1 and `pilot_record_security` for Stage 2 — including `reviewerEngine` / `reviewerModel` (and optional `runNumber`, which auto-links to the latest matching stage run when omitted), so the console can show provenance (e.g. `Round 1 · PMQA · agy (inherit)`).
 
 #### Stage 1 · `PMQA` — rubric in `agent-pilot-pmqa`
 The detailed Stage 1 PMQA rubric lives in the dedicated **`agent-pilot-pmqa`** skill. Load it whenever you run or brief the PMQA reviewer.
@@ -157,7 +167,7 @@ The final report to the user MUST list every entry in `reviewGate.unresolvedItem
    - If **all** Must-fix items are purely mechanical (`documentation`, `dead-code`, or `redundant-test`), fix them directly (or have the original worker fix them), verify the mechanical evidence yourself, and record a fresh round without re-running the full reviewer.
    - Otherwise rework on the engine that wrote the code:
      - **CLI-authored task** → `pilot_resume(taskId, cwd, message: ...)` with exact `[ID] file:line`, trigger condition, and expected fix, plus a requirement to re-run `verificationCommand` (optionally `tier: "large"` to escalate complex rework).
-     - **AGY-authored task** → fix natively in a fresh `agy` subagent on the same configured `Model`; do not hand AGY code to a CLI worker silently.
+     - **AGY-authored task** → call `pilot_resume(taskId, cwd, message: ...)` to open a rework run on the same task card (returns `{ task, lastRun, workdir, agyExecution }`), fix natively inside `workdir` via `invoke_subagent` on the same configured `Model` (resolving `"auto"` per AGY Compliance Rules; do not hand AGY code to a CLI worker silently), then settle the rework run via `pilot_update_task(taskId, cwd, status: "completed", model: ..., summary: ...)`.
    - Re-run Step 4 self-check, then run an **incremental re-review** on `lastReviewedCommit..HEAD` of the failing role only (PMQA re-review for PMQA findings via `pilot_record_pmqa`, Security re-review for Security findings via `pilot_record_security`). Never re-audit untouched code, never reopen a passed role for another role's fixes, and never let Security-only fixes reopen a passed PMQA. Record the new round with the same role-specific tool, then re-read `reviewGate`.
 2. **Circuit Breaker (per role, configurable 1–5 rounds)**: If `reviewGate.circuitBreakerHit` is true (a role reached its `maxRounds` limit — `maxPmqaRounds` for PMQA or `maxSecurityRounds` for Security, configured via `review.pmqa.maxRounds` / `review.security.maxRounds`), stop immediately and ask the user whether to: escalate to a stronger engine/model (e.g. switch the tier to `large` on `claude` or `codex`), accept with documented risk, or take over manually. Documented acceptance is the only path that may close the gate with an unresolved risk.
 3. **Hard closure check before wrap-up**: re-read `reviewGate` from `pilot_status` / `pilot_diff`. Proceed only when `reviewGate.closed === true` (i.e. every role in `reviewGate.requiredRoles` is closed); otherwise follow `reviewGate.nextAction`, and if a role is genuinely not applicable record the explicit `N/A` first. An advisory role (`requiredForCompletion: false`) is reported but does not block closure.

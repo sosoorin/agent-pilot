@@ -18,17 +18,11 @@ does exactly what the brief asked — no more, no less — and that it is engine
 correctly. You are **not** the security reviewer and you do not have the authority to
 declare anything "security verified safe".
 
-**Independence**: Always run as a **fresh** reviewer isolated from the coding worker.
-Never resume the coding session for review. Prefer a different engine than the one that
-wrote the code.
+**Independence & 1 Task = 1 Card**: Always run as a **fresh** reviewer isolated from the coding worker. Never resume the coding session for review. Prefer a different engine than the one that wrote the code. **NEVER use `pilot_dispatch` for PMQA review** (it would create a separate detached `research` card); always attach the review run to the parent `taskId` via `pilot_run_stage`.
 
-- Stage engine `agy` → `invoke_subagent("research", Model=<configured agyModel>)` in a
-  clean Antigravity context. When `agyModel === "auto"`, resolve it to a concrete
-  `invoke_subagent` `Model` (`flash_lite` | `flash` | `pro` | `inherit`) based on the
-  complexity of this review (never pass `"auto"` literally), and record
-  `reviewerModel: "auto-><chosen>"` when reporting the round.
 - Stage engine `pi` / `claude` / `codex` →
-  `pilot_dispatch(engine: <stage engine>, toolProfile: "read_only", worktree: false, ...)`.
+  `pilot_run_stage(taskId, cwd, stage: "pmqa", prompt: "...")`. Runs a fresh read-only CLI reviewer inside the parent task's `workdir` with an isolated stage session directory while preserving the parent task's engine, model, session, and pre-stage status.
+- Stage engine `agy` → optionally call `pilot_run_stage(taskId, cwd, stage: "pmqa", prompt: "...")` first so the Console shows the live PMQA stage on the parent task card (returns `{ task, run, workdir, agyExecution }`), then run `invoke_subagent("research", Model=<configured agyModel>)` in a clean Antigravity context. When `agyModel === "auto"`, resolve it to a concrete `invoke_subagent` `Model` (`flash_lite` | `flash` | `pro` | `inherit`) based on the complexity of this review (never pass `"auto"` literally), and record `reviewerModel: "auto-><chosen>"` when reporting the round. Recording the verdict via `pilot_record_pmqa` automatically settles any open matching `agy` `pmqa` stage run and links its `runNumber`.
 
 **Language**: Write the review brief in crisp English and answer the user in their
 language.
@@ -170,6 +164,7 @@ Record the verdict exactly once per round with `pilot_record_pmqa`:
   "securitySurfaceReason": "parses untrusted request body at src/api/login.ts:18",
   "reviewerEngine": "codex",
   "reviewerModel": "gpt-5-codex",
+  "runNumber": 2,
   "findings": [
     { "id": "PMQA-1", "severity": "high", "location": "src/x.ts:42", "description": "..." }
   ],
@@ -185,7 +180,7 @@ Record the verdict exactly once per round with `pilot_record_pmqa`:
 The tool returns `{ task, circuitBreakerHit, reviewGate, roleGate }`, where `roleGate`
 is `reviewGate.pmqa` (`status`, `closed`, `requiredForCompletion`,
 `circuitBreakerHit`, `nextAction`, `roundCount`, `failCount`, `maxRounds`, `latestRound`, …). Round numbers are
-per-role ordinals (`1..n` within `PMQA`).
+per-role ordinals (`1..n` within `PMQA`). `runNumber` is optional — when omitted, the backend auto-links the latest attached `pmqa` stage run and auto-settles any open matching `agy` `pmqa` stage run.
 
 - Do not declare completion or run `pilot_cleanup` while `reviewGate.closed === false`.
 - Follow `reviewGate.nextAction`; report every `reviewGate.unresolvedItems` entry

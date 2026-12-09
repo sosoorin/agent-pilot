@@ -108,6 +108,8 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       "pilot_list_engines",
       "pilot_dispatch",
       "pilot_resume",
+      "pilot_run_stage",
+      "pilot_update_task",
       "pilot_status",
       "pilot_wait",
       "pilot_stop",
@@ -135,7 +137,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     ]) {
       assert.ok(names.includes(expected), `Missing tool: ${expected}`);
     }
-    assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 15);
+    assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 17);
     assert.equal(names.includes("pilot_record_review"), false);
     assert.equal(names.filter((n) => n.startsWith("app_")).length, 12);
 
@@ -143,6 +145,8 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     for (const [tool, args] of [
       ["pilot_status", {}],
       ["pilot_resume", { taskId: seededTaskId, message: "m" }],
+      ["pilot_run_stage", { taskId: seededTaskId, stage: "pmqa", prompt: "review" }],
+      ["pilot_update_task", { taskId: seededTaskId, eventMessage: "note" }],
       ["pilot_wait", { taskIds: [seededTaskId] }],
       ["pilot_stop", { taskId: seededTaskId }],
       ["pilot_diff", { taskId: seededTaskId }],
@@ -360,6 +364,8 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     // leaking the other project's metadata, and app_list_tasks honors cwd.
     const crossTaskArgs: Array<[string, Record<string, unknown>]> = [
       ["pilot_resume", { taskId: crossTaskId, message: "m", cwd: projectRoot }],
+      ["pilot_run_stage", { taskId: crossTaskId, stage: "pmqa", prompt: "review", cwd: projectRoot }],
+      ["pilot_update_task", { taskId: crossTaskId, eventMessage: "note", cwd: projectRoot }],
       ["pilot_stop", { taskId: crossTaskId, cwd: projectRoot }],
       ["pilot_diff", { taskId: crossTaskId, cwd: projectRoot }],
       ["pilot_record_pmqa", { taskId: crossTaskId, verdict: "PASS", summary: "s", cwd: projectRoot }],
@@ -868,20 +874,19 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.equal(worktreeOffCall.isError, true);
     assert.match(textOf(worktreeOffCall), /worktree isolation is mandatory/i);
 
-    // agy stages must be dispatched natively, not spawned by this server.
-    const agyDispatch = await client.callTool({
+    // Native agy write tasks still enforce mandatory worktree isolation.
+    const agyNoWorktree = await client.callTool({
       name: "pilot_dispatch",
       arguments: {
-        title: "Native agy stage",
+        title: "Native agy write without worktree",
         cwd: projectRoot,
         engine: "agy",
-        goal: "Do something natively",
+        worktree: false,
+        goal: "Must reject worktree=false for code profile",
       },
     });
-    assert.equal(agyDispatch.isError, true);
-    const agyText = (agyDispatch.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
-    assert.match(agyText, /agy/);
-    assert.match(agyText, /invoke_subagent/);
+    assert.equal(agyNoWorktree.isError, true);
+    assert.match(textOf(agyNoWorktree), /worktree isolation is mandatory/i);
 
     // --- Archive lifecycle & guarded delete (app-only tools) ---
     // Archiving a completed (open-gate) task succeeds and reports archivedAt.
@@ -1054,6 +1059,125 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     });
     assert.equal(detailGone.isError, true);
     assert.match(textOf(detailGone), /Task not found/);
+
+    // --- Native AGY read-only task + pilot_update_task + pilot_run_stage over MCP ---
+    const agyReadOnlyDispatch = await client.callTool({
+      name: "pilot_dispatch",
+      arguments: {
+        title: "Native agy research smoke",
+        cwd: projectRoot,
+        engine: "agy",
+        toolProfile: "read_only",
+        taskKind: "research",
+        goal: "Inspect server tool registrations",
+      },
+    });
+    assert.equal(agyReadOnlyDispatch.isError, undefined);
+    const agyDispatchPayload = agyReadOnlyDispatch.structuredContent as {
+      task?: {
+        taskId: string;
+        engine: string;
+        status: string;
+        activeStage?: string;
+        activeEngine?: string;
+        enginesUsed?: string[];
+        worktree: boolean;
+      };
+      workdir?: string;
+      brief?: string;
+      agyExecution?: { engine: string; stage: string; agyModel: string; workdir: string };
+    };
+    assert.ok(agyDispatchPayload.task?.taskId);
+    const agyTaskId = agyDispatchPayload.task.taskId;
+    assert.equal(agyDispatchPayload.task.engine, "agy");
+    assert.equal(agyDispatchPayload.task.status, "running");
+    assert.equal(agyDispatchPayload.task.activeStage, "research");
+    assert.equal(agyDispatchPayload.task.activeEngine, "agy");
+    assert.deepEqual(agyDispatchPayload.task.enginesUsed, ["agy"]);
+    assert.equal(agyDispatchPayload.task.worktree, false);
+    assert.equal(agyDispatchPayload.workdir, canonicalizeExistingPath(projectRoot));
+    assert.match(agyDispatchPayload.brief ?? "", /Inspect server tool registrations/);
+    assert.equal(agyDispatchPayload.agyExecution?.engine, "agy");
+    assert.equal(agyDispatchPayload.agyExecution?.stage, "research");
+
+    // Console app_resume_task refuses native agy tasks with a clear message.
+    const appResumeAgy = await client.callTool({
+      name: "app_resume_task",
+      arguments: {
+        taskId: agyTaskId,
+        message: "Follow up",
+        projectId: expectedIdentity.projectId,
+      },
+    });
+    assert.equal(appResumeAgy.isError, true);
+    assert.match(textOf(appResumeAgy), /Send to Chat|natively/i);
+
+    // Settle the AGY task via pilot_update_task.
+    const agyUpdate = await client.callTool({
+      name: "pilot_update_task",
+      arguments: {
+        taskId: agyTaskId,
+        cwd: projectRoot,
+        status: "completed",
+        summary: "Verified all 17 pilot tools",
+        eventMessage: "Inspected src/server.ts",
+      },
+    });
+    assert.equal(agyUpdate.isError, undefined);
+    const agyUpdatePayload = agyUpdate.structuredContent as {
+      task?: { status: string; activeStage?: string; activeEngine?: string; runCount: number };
+      run?: { runNumber: number; status: string; finalResponse?: string };
+    };
+    assert.equal(agyUpdatePayload.task?.status, "completed");
+    assert.equal(agyUpdatePayload.task?.activeStage, undefined);
+    assert.equal(agyUpdatePayload.task?.activeEngine, undefined);
+    assert.equal(agyUpdatePayload.task?.runCount, 1);
+    assert.equal(agyUpdatePayload.run?.finalResponse, "Verified all 17 pilot tools");
+
+    // Attach a host-managed plan stage via pilot_run_stage and settle via pilot_update_task.
+    const stageAttach = await client.callTool({
+      name: "pilot_run_stage",
+      arguments: {
+        taskId: agyTaskId,
+        cwd: projectRoot,
+        stage: "plan",
+        engine: "agy",
+        prompt: "Draft implementation plan",
+      },
+    });
+    assert.equal(stageAttach.isError, undefined);
+    const stageAttachPayload = stageAttach.structuredContent as {
+      task?: { status: string; activeStage?: string; runCount: number };
+      run?: { runNumber: number; kind: string; stage: string; engine: string };
+      agyExecution?: { engine: string; stage: string };
+    };
+    assert.equal(stageAttachPayload.task?.status, "running");
+    assert.equal(stageAttachPayload.task?.activeStage, "plan");
+    assert.equal(stageAttachPayload.task?.runCount, 2);
+    assert.equal(stageAttachPayload.run?.kind, "stage");
+    assert.equal(stageAttachPayload.run?.stage, "plan");
+    assert.equal(stageAttachPayload.agyExecution?.stage, "plan");
+
+    const stageSettle = await client.callTool({
+      name: "pilot_update_task",
+      arguments: {
+        taskId: agyTaskId,
+        cwd: projectRoot,
+        stage: "plan",
+        status: "completed",
+        summary: "Plan finalized",
+      },
+    });
+    assert.equal(stageSettle.isError, undefined);
+    const stageSettlePayload = stageSettle.structuredContent as {
+      task?: { status: string; activeStage?: string; runCount: number };
+      run?: { runNumber: number; status: string; finalResponse?: string };
+    };
+    assert.equal(stageSettlePayload.task?.status, "completed");
+    assert.equal(stageSettlePayload.task?.activeStage, undefined);
+    assert.equal(stageSettlePayload.task?.runCount, 2);
+    assert.equal(stageSettlePayload.run?.runNumber, 2);
+    assert.equal(stageSettlePayload.run?.finalResponse, "Plan finalized");
   } finally {
     await client.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

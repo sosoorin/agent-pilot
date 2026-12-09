@@ -303,6 +303,13 @@ export class TaskStore {
       }
       // Persisted legacy (pi-pilot era) records have no engine field.
       if (!task.engine) task.engine = "pi";
+      if (Array.isArray(task.runs)) {
+        for (const run of task.runs) {
+          if (run && !run.engine) {
+            run.engine = task.engine;
+          }
+        }
+      }
       // Legacy records stored a single shared maxReviewRounds limit; normalize
       // in-memory to per-role limits without mutating the file on disk.
       const legacyMax =
@@ -609,28 +616,73 @@ export class TaskStore {
     const now = new Date().toISOString();
     for (const task of this.listTasks()) {
       if (task.status === "running") {
-        task.status = "stopped";
-        task.updatedAt = now;
-        task.lastError = "Interrupted by MCP server restart";
         const lastRun = task.runs[task.runs.length - 1];
-        if (lastRun && lastRun.status === "running") {
-          lastRun.status = "stopped";
-          lastRun.endedAt = now;
-          lastRun.failureReason = "Interrupted by MCP server restart";
+        const isAttachedStage = lastRun?.kind === "stage";
+
+        if (isAttachedStage) {
+          if (lastRun.status === "running") {
+            lastRun.status = "stopped";
+            lastRun.endedAt = now;
+            lastRun.failureReason = "Interrupted by MCP server restart";
+          }
+          const hasPriorCompletedPrimary = task.runs.some(
+            (r) => r.kind !== "stage" && r.status === "completed",
+          );
+          const restoredStatus =
+            task.stageBaseStatus && task.stageBaseStatus !== "running"
+              ? task.stageBaseStatus
+              : hasPriorCompletedPrimary
+                ? "completed"
+                : "stopped";
+          task.status = restoredStatus;
+          task.activeStage = undefined;
+          task.stageBaseStatus = undefined;
+          task.updatedAt = now;
+          task.lastError = "Interrupted by MCP server restart";
+          this.writeTaskAtomic(task);
+          this.appendEvent(
+            task.taskId,
+            {
+              seq: Date.now(),
+              timestamp: now,
+              kind: "system",
+              isError: true,
+              runNumber: lastRun.runNumber,
+              stage: lastRun.stage,
+              engine: lastRun.engine,
+              message: "Interrupted by MCP server restart",
+            },
+            task.projectId,
+          );
+          fixed += 1;
+        } else {
+          task.status = "stopped";
+          task.activeStage = undefined;
+          task.stageBaseStatus = undefined;
+          task.updatedAt = now;
+          task.lastError = "Interrupted by MCP server restart";
+          if (lastRun && lastRun.status === "running") {
+            lastRun.status = "stopped";
+            lastRun.endedAt = now;
+            lastRun.failureReason = "Interrupted by MCP server restart";
+          }
+          this.writeTaskAtomic(task);
+          this.appendEvent(
+            task.taskId,
+            {
+              seq: Date.now(),
+              timestamp: now,
+              kind: "system",
+              isError: true,
+              runNumber: lastRun?.runNumber,
+              stage: lastRun?.stage,
+              engine: lastRun?.engine ?? task.engine,
+              message: "Interrupted by MCP server restart",
+            },
+            task.projectId,
+          );
+          fixed += 1;
         }
-        this.writeTaskAtomic(task);
-        this.appendEvent(
-          task.taskId,
-          {
-            seq: Date.now(),
-            timestamp: now,
-            kind: "system",
-            isError: true,
-            message: "Interrupted by MCP server restart",
-          },
-          task.projectId,
-        );
-        fixed += 1;
       }
     }
     return fixed;

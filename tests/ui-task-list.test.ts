@@ -2,14 +2,22 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   activePriorityRank,
+  aggregateTaskUsage,
   canDeleteTask,
+  collectEnginesUsed,
   doneTaskTrailingLabel,
+  filterEventsByRun,
   filterTasksByView,
+  formatLiveStageBadge,
+  formatModelDisplay,
   formatRelativeTime,
+  formatStageLabel,
   formatTasksTabLabel,
+  getAdditionalEngines,
   isTaskArchived,
   isTaskSettled,
   partitionTasks,
+  resolveRunStage,
   shouldExpandDoneSection,
   splitTasksByLifecycle,
   type TaskListEntry,
@@ -439,4 +447,129 @@ test("formatTasksTabLabel reflects active and non-archived counts", () => {
   assert.equal(formatTasksTabLabel(0, 5), "Tasks (0 active)");
   // Fully empty board (or only archived tasks): bare label.
   assert.equal(formatTasksTabLabel(0, 0), "Tasks");
+});
+
+test("formatStageLabel formats every run stage in full and compact forms", () => {
+  assert.equal(formatStageLabel("implement"), "Implement");
+  assert.equal(formatStageLabel("rework"), "Rework");
+  assert.equal(formatStageLabel("pmqa"), "PMQA");
+  assert.equal(formatStageLabel("security"), "Security");
+  assert.equal(formatStageLabel("security", true), "Sec");
+  assert.equal(formatStageLabel("plan"), "Plan");
+  assert.equal(formatStageLabel("research"), "Research");
+  assert.equal(formatStageLabel("custom-stage"), "custom-stage");
+  assert.equal(formatStageLabel(undefined), "");
+});
+
+test("formatLiveStageBadge combines stage and active engine concisely", () => {
+  assert.equal(formatLiveStageBadge("pmqa", "codex", "claude"), "PMQA · codex");
+  assert.equal(formatLiveStageBadge("security", "claude", "agy"), "Sec · claude");
+  assert.equal(formatLiveStageBadge("plan", "agy", "agy"), "Plan · agy");
+  assert.equal(formatLiveStageBadge("research", "pi", "pi"), "Research · pi");
+  // Implement / rework on the primary engine stay concise.
+  assert.equal(formatLiveStageBadge("implement", "claude", "claude"), "Implement");
+  assert.equal(formatLiveStageBadge("rework", "claude", "claude"), "Rework");
+  // Cross-engine override surfaces the active engine.
+  assert.equal(formatLiveStageBadge("rework", "codex", "claude"), "Rework · codex");
+  assert.equal(formatLiveStageBadge(undefined, "claude", "claude"), "");
+});
+
+test("resolveRunStage prefers explicit stage and falls back to run kind", () => {
+  assert.equal(resolveRunStage({ kind: "stage", stage: "pmqa" }), "pmqa");
+  assert.equal(resolveRunStage({ kind: "dispatch" }), "implement");
+  assert.equal(resolveRunStage({ kind: "resume" }), "rework");
+  assert.equal(resolveRunStage({ kind: "stage" }), "stage");
+});
+
+test("getAdditionalEngines and collectEnginesUsed deduplicate participating engines in order", () => {
+  assert.deepEqual(getAdditionalEngines("claude", ["claude"]), []);
+  assert.deepEqual(getAdditionalEngines("claude", ["claude", "codex", "agy", "codex"]), [
+    "codex",
+    "agy",
+  ]);
+  assert.deepEqual(getAdditionalEngines("claude", undefined), []);
+
+  assert.deepEqual(
+    collectEnginesUsed({
+      engine: "agy",
+      runs: [{ engine: "agy" }, { engine: "codex" }, { engine: "claude" }],
+      reviews: [{ reviewerEngine: "codex" }, { reviewerEngine: "pi" }],
+    }),
+    ["agy", "codex", "claude", "pi"],
+  );
+  assert.deepEqual(
+    collectEnginesUsed({
+      engine: "claude",
+      enginesUsed: ["claude", "codex"],
+    }),
+    ["claude", "codex"],
+  );
+});
+
+test("formatModelDisplay handles CLI models and native agy tiers cleanly", () => {
+  assert.equal(
+    formatModelDisplay({ engine: "claude", model: "anthropic/claude-sonnet-4" }),
+    "anthropic/claude-sonnet-4",
+  );
+  assert.equal(
+    formatModelDisplay(
+      { engine: "claude", model: "anthropic/claude-sonnet-4" },
+      { compact: true },
+    ),
+    "claude-sonnet-4",
+  );
+  assert.equal(formatModelDisplay({ engine: "agy", model: "auto", agyModel: "auto" }), "auto");
+  assert.equal(
+    formatModelDisplay({ engine: "agy", model: "pro", agyModel: "auto" }),
+    "auto->pro",
+  );
+  assert.equal(
+    formatModelDisplay({ engine: "agy", model: "auto->pro", agyModel: "auto" }),
+    "auto->pro",
+  );
+  assert.equal(
+    formatModelDisplay({ engine: "agy", model: "inherit", agyModel: "inherit" }),
+    "inherit",
+  );
+  assert.equal(formatModelDisplay({ engine: "agy", agyModel: "flash" }), "flash");
+  assert.equal(formatModelDisplay({ engine: "agy" }), "inherit");
+});
+
+test("aggregateTaskUsage prefers totalUsage and otherwise sums across runs", () => {
+  assert.equal(aggregateTaskUsage({}), null);
+  assert.equal(aggregateTaskUsage({ runs: [] }), null);
+  assert.deepEqual(
+    aggregateTaskUsage({
+      totalUsage: { input: 10, output: 5, totalTokens: 15, costTotal: 0.002 },
+      runs: [{ usage: { input: 1, output: 1, totalTokens: 2, costTotal: 0.001 } }],
+    }),
+    { input: 10, output: 5, totalTokens: 15, costTotal: 0.002 },
+  );
+  assert.deepEqual(
+    aggregateTaskUsage({
+      runs: [
+        { usage: { input: 100, output: 50, cacheRead: 10, cacheWrite: 0, totalTokens: 160, costTotal: 0.01 } },
+        { usage: { input: 200, output: 40, cacheRead: 20, cacheWrite: 5, totalTokens: 265, costTotal: 0.025 } },
+      ],
+    }),
+    { input: 300, output: 90, cacheRead: 30, cacheWrite: 5, totalTokens: 425, costTotal: 0.035 },
+  );
+});
+
+test("filterEventsByRun returns all events for null and filters by runNumber otherwise", () => {
+  const events = [
+    { seq: 1, runNumber: 1 },
+    { seq: 2, runNumber: 2 },
+    { seq: 3 },
+    { seq: 4, runNumber: 2 },
+  ];
+  const snapshot = [...events];
+  assert.deepEqual(filterEventsByRun(events, null), events);
+  assert.deepEqual(filterEventsByRun(events, 1), [{ seq: 1, runNumber: 1 }]);
+  assert.deepEqual(filterEventsByRun(events, 2), [
+    { seq: 2, runNumber: 2 },
+    { seq: 4, runNumber: 2 },
+  ]);
+  assert.deepEqual(filterEventsByRun(events, 3), []);
+  assert.deepEqual(events, snapshot);
 });

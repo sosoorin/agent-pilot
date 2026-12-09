@@ -1,9 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
+import { isAcceptableModelId, MAX_MODEL_ID_LEN } from "./adapters/stream-utils.js";
 import type {
   AgentPilotConfig,
   AgyModelTier,
+  AttachableStage,
   CliEngine,
   ExecutionEngine,
   ModelTier,
@@ -19,6 +21,17 @@ export const ExecutionEngineSchema = z.enum(["pi", "claude", "codex", "agy"]);
 export const CliEngineSchema = z.enum(["pi", "claude", "codex"]);
 
 export const AgyModelTierSchema = z.enum(["auto", "inherit", "pro", "flash", "flash_lite"]);
+
+export const RunStageSchema = z.enum([
+  "implement",
+  "rework",
+  "pmqa",
+  "security",
+  "plan",
+  "research",
+]);
+
+export const AttachableStageSchema = z.enum(["pmqa", "security", "plan", "research"]);
 
 export const ThinkingLevelSchema = z.enum([
   "off",
@@ -38,9 +51,26 @@ export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 
 export const MaxReviewRoundsSchema = z.number().int().min(1).max(5);
 
+const MODEL_ID_FORBIDDEN_RE =
+  /[`\u0080-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
+
+/**
+ * Validates a model ID from config files or MCP inputs: rejects leading `-`
+ * (CLI flag smuggling), whitespace, C0/C1 control characters, backticks,
+ * Unicode bidi overrides/isolates, and values longer than 256 characters.
+ */
+export const AcceptableModelIdSchema = z
+  .string()
+  .min(1)
+  .max(MAX_MODEL_ID_LEN)
+  .refine((val) => isAcceptableModelId(val) && !MODEL_ID_FORBIDDEN_RE.test(val), {
+    message:
+      "Model ID must not start with '-', exceed 256 characters, or contain whitespace, control characters, backticks, or Unicode bidi characters.",
+  });
+
 export const StageEngineConfigPatchSchema = z.object({
   engine: ExecutionEngineSchema.optional(),
-  model: z.union([z.string().trim().max(512), z.literal("")]).optional(),
+  model: z.union([AcceptableModelIdSchema, z.literal("")]).optional(),
   thinking: z.union([ThinkingLevelSchema, z.literal("")]).optional(),
   agyModel: z.union([AgyModelTierSchema, z.literal("")]).optional(),
 });
@@ -464,4 +494,142 @@ export function resolveExecutionTarget(
     input.explicitThinking ?? projectThinking ?? globalStage?.thinking ?? undefined;
 
   return { tier, engine, model, thinking, modelSource };
+}
+
+export interface ResolveStageTargetInput {
+  stage: AttachableStage;
+  explicitEngine?: ExecutionEngine;
+  explicitModel?: string;
+  explicitThinking?: ThinkingLevel;
+  effective: EffectiveConfigResult;
+  fallbackAutoModel: (engine: CliEngine) => string;
+}
+
+export interface ResolvedStageTarget {
+  stage: AttachableStage;
+  engine: ExecutionEngine;
+  model?: string;
+  thinking?: ThinkingLevel;
+  agyModel?: AgyModelTier;
+  modelSource: string;
+}
+
+function attachableStageFor(
+  effective: EffectiveConfigResult,
+  stage: AttachableStage,
+): {
+  project?: StageEngineConfigPatch;
+  global: StageEngineConfig;
+  defaultEngine: ExecutionEngine;
+} {
+  switch (stage) {
+    case "pmqa":
+      return {
+        project: effective.projectConfig?.review?.pmqa,
+        global: effective.globalConfig.review.pmqa,
+        defaultEngine: DEFAULT_CONFIG.review.pmqa.engine,
+      };
+    case "security":
+      return {
+        project: effective.projectConfig?.review?.security,
+        global: effective.globalConfig.review.security,
+        defaultEngine: DEFAULT_CONFIG.review.security.engine,
+      };
+    case "plan":
+      return {
+        project: effective.projectConfig?.plan,
+        global: effective.globalConfig.plan,
+        defaultEngine: DEFAULT_CONFIG.plan.engine,
+      };
+    case "research":
+      return {
+        project: effective.projectConfig?.tiers?.research,
+        global: effective.globalConfig.tiers.research,
+        defaultEngine: DEFAULT_CONFIG.tiers.research.engine,
+      };
+  }
+}
+
+/**
+ * Resolve the execution engine + model for an attachable stage
+ * (`pmqa` | `security` | `plan` | `research`) using precedence:
+ * explicit request > project overlay > global config > env > adapter auto.
+ */
+export function resolveStageExecutionTarget(
+  input: ResolveStageTargetInput,
+): ResolvedStageTarget {
+  const { project, global, defaultEngine } = attachableStageFor(input.effective, input.stage);
+
+  const engine: ExecutionEngine =
+    input.explicitEngine ?? project?.engine ?? global.engine ?? defaultEngine;
+
+  // Never leak another engine's configured model/thinking/agyModel when
+  // explicitEngine overrides the stage's configured engine.
+  const projectUsable =
+    input.explicitEngine === undefined ||
+    project === undefined ||
+    (project.engine ?? input.explicitEngine) === input.explicitEngine;
+  const globalUsable =
+    input.explicitEngine === undefined ||
+    (global.engine ?? input.explicitEngine) === input.explicitEngine;
+  const projectStage = projectUsable ? project : undefined;
+  const globalStage = globalUsable ? global : undefined;
+
+  if (engine === "agy") {
+    const projectAgy =
+      projectStage?.agyModel && (projectStage.agyModel as string) !== ""
+        ? (projectStage.agyModel as AgyModelTier)
+        : undefined;
+    const agyModel: AgyModelTier = (projectAgy ?? globalStage?.agyModel ?? "inherit") as AgyModelTier;
+    const modelSource =
+      input.explicitEngine === "agy" && !projectAgy && !globalStage?.agyModel
+        ? "explicit"
+        : projectStage?.engine || projectAgy
+          ? `project-config:${input.stage}`
+          : `global-config:${input.stage}`;
+    return {
+      stage: input.stage,
+      engine,
+      agyModel,
+      model: undefined,
+      thinking: undefined,
+      modelSource,
+    };
+  }
+
+  const projectModel = projectStage?.model?.trim();
+  const globalModel = globalStage?.model?.trim();
+  const explicit = input.explicitModel?.trim();
+  const envModel =
+    process.env.AGENT_PILOT_DEFAULT_MODEL?.trim() ||
+    (engine === "pi" ? process.env.PI_PILOT_DEFAULT_MODEL?.trim() : undefined);
+
+  let model: string | undefined;
+  let modelSource: string;
+
+  if (explicit) {
+    model = explicit;
+    modelSource = "explicit";
+  } else if (projectModel) {
+    model = projectModel;
+    modelSource = `project-config:${input.stage}`;
+  } else if (globalModel) {
+    model = globalModel;
+    modelSource = `global-config:${input.stage}`;
+  } else if (envModel) {
+    model = envModel;
+    modelSource = "env";
+  } else {
+    model = input.fallbackAutoModel(engine);
+    modelSource = "auto";
+  }
+
+  const projectThinking =
+    projectStage?.thinking && (projectStage.thinking as string) !== ""
+      ? (projectStage.thinking as ThinkingLevel)
+      : undefined;
+  const thinking: ThinkingLevel | undefined =
+    input.explicitThinking ?? projectThinking ?? globalStage?.thinking ?? undefined;
+
+  return { stage: input.stage, engine, model, thinking, modelSource };
 }

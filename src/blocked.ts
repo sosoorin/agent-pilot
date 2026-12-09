@@ -57,7 +57,7 @@ function skipOsc(input: string, start: number): number {
  * field allows multi-line text), and Unicode Bidi overrides/isolates from
  * untrusted worker text. Manual O(n) scan: no backtracking regexes.
  */
-function sanitizeWorkerText(input: string, allowNewline: boolean): string {
+export function sanitizeWorkerText(input: string, allowNewline: boolean): string {
   let out = "";
   for (let i = 0; i < input.length; i += 1) {
     const code = input.charCodeAt(i);

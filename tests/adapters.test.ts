@@ -642,7 +642,7 @@ test("CodexJsonStreamParser handles mcp_tool_call, file_change, web_search, and 
   assert.equal(summary.lastStopReason, "error");
 });
 
-test("CodexAdapter builds dispatch argv with sandbox profile and reasoning effort", () => {
+test("CodexAdapter builds dispatch argv with sandbox profile, reasoning effort, and -- prompt separator", () => {
   const readOnly = new CodexAdapter().buildDispatchCommand(
     dispatchCtx({ toolProfile: "read_only", model: "o3", thinking: "minimal" }),
   );
@@ -655,6 +655,7 @@ test("CodexAdapter builds dispatch argv with sandbox profile and reasoning effor
     "o3",
     "-c",
     'model_reasoning_effort="low"',
+    "--",
     "Fix the failing test",
   ]);
 
@@ -663,7 +664,17 @@ test("CodexAdapter builds dispatch argv with sandbox profile and reasoning effor
   );
   assert.equal(code.argv[code.argv.indexOf("--sandbox") + 1], "workspace-write");
   assert.equal(code.argv[code.argv.indexOf("-c") + 1], 'model_reasoning_effort="xhigh"');
+  assert.equal(code.argv[code.argv.length - 2], "--");
   assert.equal(code.argv[code.argv.length - 1], "Fix the failing test");
+
+  const flagPrompt = new CodexAdapter().buildDispatchCommand(
+    dispatchCtx({ prompt: "--dangerously-bypass-approvals-and-sandbox" }),
+  );
+  assert.equal(flagPrompt.argv[flagPrompt.argv.length - 2], "--");
+  assert.equal(
+    flagPrompt.argv[flagPrompt.argv.length - 1],
+    "--dangerously-bypass-approvals-and-sandbox",
+  );
 
   const noModel = new CodexAdapter().buildDispatchCommand(
     dispatchCtx({ model: "default", thinking: "off" }),
@@ -672,7 +683,7 @@ test("CodexAdapter builds dispatch argv with sandbox profile and reasoning effor
   assert.ok(!noModel.argv.includes("-c"));
 });
 
-test("CodexAdapter builds resume argv", () => {
+test("CodexAdapter builds resume argv with -- prompt separator", () => {
   const spec = new CodexAdapter().buildResumeCommand(
     resumeCtx({ sessionId: "codex-thread-9", model: "o4-mini" }),
   );
@@ -683,8 +694,21 @@ test("CodexAdapter builds resume argv", () => {
     "--json",
     "--model",
     "o4-mini",
+    "--",
     "Address review findings",
   ]);
+
+  const flagPrompt = new CodexAdapter().buildResumeCommand(
+    resumeCtx({
+      sessionId: "codex-thread-9",
+      prompt: "--dangerously-bypass-approvals-and-sandbox",
+    }),
+  );
+  assert.equal(flagPrompt.argv[flagPrompt.argv.length - 2], "--");
+  assert.equal(
+    flagPrompt.argv[flagPrompt.argv.length - 1],
+    "--dangerously-bypass-approvals-and-sandbox",
+  );
 });
 
 // ---------------------------------------------------------------------------

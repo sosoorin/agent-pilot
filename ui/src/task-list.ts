@@ -212,3 +212,165 @@ export function doneTaskTrailingLabel(
   if (task.taskKind === "research") return "research";
   return "done";
 }
+
+const ATTACHED_STAGES = new Set(["pmqa", "security", "plan", "research"]);
+
+/**
+ * Human-readable label for a run/stage identifier.
+ * When `compact` is true, shortens "Security" to "Sec" for tight card/timeline badges.
+ */
+export function formatStageLabel(stage: string | undefined, compact = false): string {
+  if (!stage) return "";
+  switch (stage) {
+    case "implement":
+      return "Implement";
+    case "rework":
+      return "Rework";
+    case "pmqa":
+      return "PMQA";
+    case "security":
+      return compact ? "Sec" : "Security";
+    case "plan":
+      return "Plan";
+    case "research":
+      return "Research";
+    default:
+      return stage;
+  }
+}
+
+/**
+ * Formats the live stage badge shown on a running task card (e.g.
+ * `PMQA · codex`, `Sec · claude`, `Rework`, `Implement`).
+ */
+export function formatLiveStageBadge(
+  activeStage: string | undefined,
+  activeEngine: string | undefined,
+  primaryEngine?: string,
+): string {
+  if (!activeStage) return "";
+  const label = formatStageLabel(activeStage, true);
+  const showEngine =
+    Boolean(activeEngine) &&
+    (ATTACHED_STAGES.has(activeStage) || (Boolean(primaryEngine) && activeEngine !== primaryEngine));
+  return showEngine ? `${label} · ${activeEngine}` : label;
+}
+
+/** Infers the logical stage for a run record (including legacy runs without `stage`). */
+export function resolveRunStage(run: { kind: string; stage?: string }): string {
+  if (run.stage) return run.stage;
+  if (run.kind === "resume") return "rework";
+  if (run.kind === "dispatch") return "implement";
+  return run.kind;
+}
+
+/** Returns additional participating engines excluding the primary engine, preserving order. */
+export function getAdditionalEngines(
+  primaryEngine: string,
+  enginesUsed?: readonly string[],
+): string[] {
+  if (!enginesUsed || enginesUsed.length === 0) return [];
+  const extra: string[] = [];
+  for (const eng of enginesUsed) {
+    if (eng && eng !== primaryEngine && !extra.includes(eng)) {
+      extra.push(eng);
+    }
+  }
+  return extra;
+}
+
+/**
+ * Collects all distinct engines that participated in a task (primary engine,
+ * precomputed `enginesUsed`, runs, and recorded reviews) in discovery order.
+ */
+export function collectEnginesUsed(task: {
+  engine: string;
+  enginesUsed?: readonly string[];
+  runs?: ReadonlyArray<{ engine?: string }>;
+  reviews?: ReadonlyArray<{ reviewerEngine?: string }>;
+}): string[] {
+  const out: string[] = [];
+  const push = (eng?: string) => {
+    if (eng && !out.includes(eng)) out.push(eng);
+  };
+  push(task.engine);
+  if (task.enginesUsed) {
+    for (const eng of task.enginesUsed) push(eng);
+  }
+  if (task.runs) {
+    for (const run of task.runs) push(run.engine);
+  }
+  if (task.reviews) {
+    for (const review of task.reviews) push(review.reviewerEngine);
+  }
+  return out;
+}
+
+/**
+ * Formats a task or run model cleanly for both CLI models and native `agy`
+ * model tiers (`auto`, `auto->pro`, `inherit`, etc.).
+ */
+export function formatModelDisplay(
+  input: { engine: string; model?: string; agyModel?: string },
+  options?: { compact?: boolean },
+): string {
+  const cleanModel = input.model?.trim() ?? "";
+  if (input.engine === "agy") {
+    const cleanAgy = input.agyModel?.trim() ?? "";
+    if (
+      cleanAgy === "auto" &&
+      cleanModel &&
+      cleanModel !== "auto" &&
+      !cleanModel.startsWith("auto->")
+    ) {
+      return `auto->${cleanModel}`;
+    }
+    return cleanModel || cleanAgy || "inherit";
+  }
+  if (!cleanModel) return "";
+  if (options?.compact) {
+    return cleanModel.split("/").pop() || cleanModel;
+  }
+  return cleanModel;
+}
+
+export interface TaskUsageLike {
+  input: number;
+  output: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  totalTokens: number;
+  costTotal: number;
+}
+
+/**
+ * Resolves aggregated usage across a task's runs: prefers precomputed
+ * `totalUsage` when available, otherwise sums across `runs`.
+ */
+export function aggregateTaskUsage(task: {
+  totalUsage?: TaskUsageLike | null;
+  runs?: ReadonlyArray<{ usage?: TaskUsageLike | null }>;
+}): TaskUsageLike | null {
+  if (task.totalUsage) return task.totalUsage;
+  if (!task.runs || task.runs.length === 0) return null;
+  return task.runs.reduce<TaskUsageLike>(
+    (acc, run) => ({
+      input: acc.input + (run.usage?.input ?? 0),
+      output: acc.output + (run.usage?.output ?? 0),
+      cacheRead: (acc.cacheRead ?? 0) + (run.usage?.cacheRead ?? 0),
+      cacheWrite: (acc.cacheWrite ?? 0) + (run.usage?.cacheWrite ?? 0),
+      totalTokens: acc.totalTokens + (run.usage?.totalTokens ?? 0),
+      costTotal: acc.costTotal + (run.usage?.costTotal ?? 0),
+    }),
+    { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, costTotal: 0 },
+  );
+}
+
+/** Filters timeline events by `runNumber`, or returns all events when `null`. */
+export function filterEventsByRun<T extends { runNumber?: number }>(
+  events: readonly T[],
+  selectedRunNumber: number | null,
+): T[] {
+  if (selectedRunNumber === null) return [...events];
+  return events.filter((ev) => ev.runNumber === selectedRunNumber);
+}

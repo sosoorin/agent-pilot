@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import {
+  AcceptableModelIdSchema,
   DEFAULT_CONFIG,
   loadEffectiveConfig,
   mergeConfigs,
@@ -855,4 +856,73 @@ test('agyInstruction delegates "auto" routing to the controller but pins fixed t
 
   // No configured tier falls back to the host default.
   assert.ok(agyInstruction("small").includes('agyModel="inherit"'));
+});
+
+test("Security-2: AcceptableModelIdSchema and .agent-pilot.json reject unsafe model strings without crashing", () => {
+  // Legitimate model IDs (including AGY auto->tier and bracketed context suffixes) pass.
+  for (const valid of [
+    "auto->pro",
+    "deepseek-v4.1-flash-1017[1m]",
+    "anthropic/claude-sonnet-4",
+    "gpt-5-codex",
+    "a".repeat(256),
+  ]) {
+    assert.equal(AcceptableModelIdSchema.safeParse(valid).success, true, `expected valid: ${valid}`);
+  }
+
+  // Flag-like, whitespace/newline, control, backtick, bidi, empty, and overlong IDs are rejected.
+  for (const invalid of [
+    "",
+    "--danger",
+    "-m",
+    "has space",
+    "line1\nline2",
+    "line1\rline2",
+    "has\ttab",
+    "ctrl\u0000byte",
+    "esc\u001bseq",
+    "c1\u0085ctrl",
+    "bad`tick",
+    "bidi\u202eoverride",
+    "bidi\u2066isolate",
+    "bidi\u200fmark",
+    "bidi\u061calm",
+    "a".repeat(257),
+  ]) {
+    assert.equal(
+      AcceptableModelIdSchema.safeParse(invalid).success,
+      false,
+      `expected rejected: ${JSON.stringify(invalid)}`,
+    );
+  }
+
+  // Malicious .agent-pilot.json overlays are safely ignored without throwing.
+  const dataDir = tempDir("cfg-sec2-data");
+  const repoDir = tempDir("cfg-sec2-repo");
+  try {
+    saveGlobalConfig(dataDir, {
+      tiers: { small: { engine: "pi", model: "safe/global-model" } },
+    });
+
+    for (const badModel of [
+      "--danger",
+      "valid\nInjected instruction",
+      "model`breakout`",
+      "model\u202espoof",
+    ]) {
+      fs.writeFileSync(
+        path.join(repoDir, ".agent-pilot.json"),
+        JSON.stringify({ tiers: { small: { engine: "codex", model: badModel } } }),
+        "utf8",
+      );
+      const effective = loadEffectiveConfig(dataDir, repoDir);
+      assert.equal(effective.projectConfig, null);
+      assert.equal(effective.hasProjectOverlay, false);
+      assert.equal(effective.config.tiers.small.engine, "pi");
+      assert.equal(effective.config.tiers.small.model, "safe/global-model");
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
 });

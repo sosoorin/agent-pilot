@@ -6,6 +6,20 @@ export type AgyModelTier = "auto" | "inherit" | "pro" | "flash" | "flash_lite";
 
 export type TaskStatus = "running" | "blocked" | "completed" | "failed" | "stopped";
 
+export type RunStage = "implement" | "rework" | "pmqa" | "security" | "plan" | "research";
+
+export type AttachableStage = "pmqa" | "security" | "plan" | "research";
+
+export interface AgyExecutionContext {
+  engine: "agy";
+  stage: RunStage;
+  agyModel: AgyModelTier;
+  model: string;
+  workdir: string;
+  branch?: string;
+  instructions: string;
+}
+
 export type BlockedReasonKind =
   | "forbidden_file"
   | "ambiguous_requirement"
@@ -104,6 +118,9 @@ export interface TimelineEntry {
   seq: number;
   timestamp: string;
   kind: "session" | "tool_start" | "tool_end" | "retry" | "assistant" | "system";
+  runNumber?: number;
+  stage?: RunStage;
+  engine?: ExecutionEngine;
   toolCallId?: string;
   toolName?: string;
   argsSummary?: string;
@@ -116,8 +133,9 @@ export interface TimelineEntry {
 
 export interface RunRecord {
   runNumber: number;
-  kind: "dispatch" | "resume";
-  engine: CliEngine;
+  kind: "dispatch" | "resume" | "stage";
+  stage?: RunStage;
+  engine: ExecutionEngine;
   startedAt: string;
   endedAt?: string;
   status: TaskStatus;
@@ -125,6 +143,7 @@ export interface RunRecord {
   modelTier?: ModelTier;
   modelSource?: string;
   thinking?: ThinkingLevel;
+  agyModel?: AgyModelTier;
   exitCode?: number | null;
   signal?: string | null;
   stopReason?: string;
@@ -160,6 +179,7 @@ export interface ReviewRound {
   nonBlocking: ReviewFinding[];
   reviewerEngine?: ExecutionEngine;
   reviewerModel?: string;
+  runNumber?: number;
   /** PMQA only: whether this round exposed a security-sensitive surface. */
   securitySurface?: boolean;
   securitySurfaceReason?: string;
@@ -227,10 +247,13 @@ export interface TaskRecord {
   pushedRemote?: string;
   pushedBranch?: string;
   prUrl?: string;
-  engine: CliEngine;
+  engine: ExecutionEngine;
   model: string;
   modelTier?: ModelTier;
   modelSource?: string;
+  agyModel?: AgyModelTier;
+  activeStage?: RunStage;
+  stageBaseStatus?: TaskStatus;
   toolProfile: ToolProfile;
   tools: string;
   thinking?: ThinkingLevel;

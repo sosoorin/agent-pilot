@@ -505,7 +505,7 @@ export class CodexAdapter implements CliAdapter {
     if (effort) {
       argv.push("-c", `model_reasoning_effort="${effort}"`);
     }
-    argv.push(ctx.prompt);
+    argv.push("--", ctx.prompt);
     return { binary: this.resolveBinary(), argv, env: { ...process.env } };
   }
 
@@ -519,7 +519,7 @@ export class CodexAdapter implements CliAdapter {
     if (model && model !== "default") {
       argv.push("--model", model);
     }
-    argv.push(ctx.prompt);
+    argv.push("--", ctx.prompt);
     return { binary: this.resolveBinary(), argv, env: { ...process.env } };
   }
 
