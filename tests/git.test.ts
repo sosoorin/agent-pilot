@@ -807,6 +807,80 @@ test("computeDiff falls back cleanly to repoRoot history after worktree cleanup 
   }
 });
 
+test("computeDiff falls back for read-only in-place tasks with removed cwd and fails closed for write/worktree tasks", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-git-ro-cwd-"));
+  const wtRoot = path.join(root, "_worktrees");
+  try {
+    const repo = makeRepo(root, "repo");
+    const baseCommit = git(repo, "rev-parse", "HEAD");
+    const wt = createWorktree(repo, baseCommit, "20261209-worker-0001", wtRoot);
+    cleanupWorktree(repo, wt.worktreePath, wt.branch, { deleteBranch: true });
+    assert.equal(fs.existsSync(wt.worktreePath), false);
+
+    const makeTask = (overrides: Partial<TaskRecord>): TaskRecord => ({
+      taskId: "20261209-ro-inplace-0001",
+      title: "Reviewer task",
+      status: "completed",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      cwd: wt.worktreePath,
+      projectId: deriveProjectId(repo),
+      projectName: "repo",
+      projectRoot: repo,
+      worktree: false,
+      worktreePath: undefined,
+      repoRoot: repo,
+      isGitRepo: true,
+      baseCommit,
+      engine: "pi",
+      model: "example-provider/example-model",
+      toolProfile: "read_only",
+      tools: "read,grep,find,ls",
+      isolateContext: true,
+      keepProjectContext: false,
+      sessionDir: path.join(root, "sessions"),
+      taskKind: "research",
+      allowedFiles: [],
+      forbiddenFiles: [],
+      overlapWarnings: [],
+      maxPmqaRounds: 3,
+      maxSecurityRounds: 3,
+      runs: [],
+      reviews: [],
+      ...overrides,
+    });
+
+    // 1. Read-only in-place task pointing at a removed worker worktree falls back cleanly.
+    const roInPlaceTask = makeTask({});
+    const roDiff = computeDiff(roInPlaceTask, { includePatch: true });
+    assert.equal(roDiff.isGitRepo, true);
+    assert.equal(roDiff.workdir, repo);
+    assert.deepEqual(roDiff.files, []);
+    assert.deepEqual(roDiff.forbiddenViolations, []);
+
+    // 2. Write-capable non-worktree task without cleanedUpAt still fails closed.
+    const writeInPlaceTask = makeTask({
+      taskId: "20261209-write-inplace-0002",
+      toolProfile: "code",
+      tools: "read,write,edit,bash",
+      taskKind: "bug",
+    });
+    assert.throws(() => computeDiff(writeInPlaceTask), /working directory no longer exists/i);
+
+    // 3. Worktree-owning read-only task without cleanedUpAt still fails closed.
+    const roWorktreeTask = makeTask({
+      taskId: "20261209-ro-wt-0003",
+      cwd: repo,
+      worktree: true,
+      worktreePath: wt.worktreePath,
+      toolProfile: "read_only",
+    });
+    assert.throws(() => computeDiff(roWorktreeTask), /working directory no longer exists/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("resolveMainWorktreeRoot and inspectRepo resolve the canonical main worktree root", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-git-mainroot-"));
   try {

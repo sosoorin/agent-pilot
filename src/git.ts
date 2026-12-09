@@ -622,11 +622,13 @@ export function computeDiff(
     };
   }
 
-  // Once a worktree has been cleaned up, fall back to the immutable commit
-  // range in repoRoot (or an empty summary) instead of failing with ENOENT.
-  // If the directory vanished without cleanup, still fail closed with a clear error.
+  // Once a worktree has been cleaned up—or when a read-only in-place task
+  // ran inside another task's now-removed worktree—fall back to the immutable
+  // commit range in repoRoot (or an empty summary) instead of failing with ENOENT.
+  // Write-capable tasks and worktree-owning tasks without cleanedUpAt still fail
+  // closed with a clear error if their working directory vanished.
   if (!fs.existsSync(workdir)) {
-    if (task.cleanedUpAt) {
+    if (Boolean(task.cleanedUpAt) || (!task.worktree && task.toolProfile === "read_only")) {
       return computeCleanedWorktreeDiff(task, workdir, options);
     }
     throw new Error(
