@@ -16,14 +16,15 @@ Missing or uninstalled CLIs are reported by `pilot_list_engines` and shown as `n
 ## Features
 
 - **Multi-CLI process orchestration**: Spawns each engine via `argv` arrays (no shell interpolation), isolates user-level extensions/context by default, and verifies true completion semantics per engine instead of trusting exit code `0`.
-- **Per-stage engine routing**: Route `plan`, `tiers.small`, `tiers.large`, `tiers.research`, `review.pmqa`, and `review.security` to any of the four engines, each with its own model/effort/tier controls.
+- **Per-stage engine routing**: Route `plan` (default `agy` with `agyModel: "pro"`), `plan_review` (dedicated reviewer or inherits `review.pmqa`), `tiers.small`, `tiers.large`, `tiers.research`, `review.pmqa`, and `review.security` to any of the four engines, each with its own model/effort/tier controls.
+- **Kander-inspired Plan Gate (Stage 0)**: `Plan → Plan Review (CARD_REVIEW) → User Approval (Intake Gate) → Implement` on **1 Task = 1 Card**. Under `plan.policy: "auto"` (default), complex/large write tasks require planning, independent read-only Plan Review (`PLAN-` findings + failed-round circuit breaker), and explicit user approval (`pilot_approve_plan` or Console **Plan** tab) before `pilot_dispatch(taskId, cwd)` freezes `plan.md`, creates the isolated worktree, and launches implementation. Under `required`, all write tasks go through the Plan Gate; under `skip` (or `small`/`read_only` under `auto`), direct dispatch records an explicit skipped-plan audit record.
 - **Project-level task isolation (Kander-style)**: Every task belongs to one **project** — the Git repository (or plain directory) resolved from a required `cwd`, identified by the canonical **main worktree root** (`git worktree list --porcelain` first entry). Tasks, sessions, and worktrees are stored physically separated per project under `<dataDir>/projects/<projectId>/`, legacy flat layouts migrate automatically on boot, and all model-facing `pilot_*` task tools require `cwd` and strictly reject cross-project task IDs (see [Project Isolation & Storage](#project-isolation--storage)).
 - **Mandatory Git worktree isolation**: Every write-capable task (`code` / `custom` tool profile) runs on an isolated `agent-pilot/<taskId>` worktree branched from the repo's current branch; `worktree: false` is rejected. Read-only tasks (`read_only`) run in-place by default. Includes active-task overlap warnings, frozen `baseCommit` diffs, a pre-review `pilot_commit` gate, a review-gated `pilot_merge` (local merge/squash/ff-only + cleanup), and strictly opt-in push / GitHub PR creation that never force-pushes.
-- **Task-centric cards (1 Task = 1 Card)**: Every top-level task — whether run by `pi`, `claude`, `codex`, or native `agy` — opens a single Task card via `pilot_dispatch` (with a mandatory Git worktree for write tasks, frozen `baseCommit`, and persisted `brief.md`). Native `agy` tasks execute in-process inside the returned `workdir`, report lifecycle updates via `pilot_update_task`, rework via `pilot_resume`, and share the exact same `pilot_diff` / `pilot_commit` / review / `pilot_merge` pipeline as CLI tasks. Sub-stages (`pmqa`, `security`, `plan`, `research`) on an existing task always attach to the parent card via `pilot_run_stage` instead of creating detached `research` cards.
+- **Task-centric cards (1 Task = 1 Card)**: Every top-level task — whether started in Planning via `pilot_plan` and promoted via `pilot_dispatch(taskId, cwd)`, or dispatched directly via `pilot_dispatch` — lives on one Task card across `Plan → Plan Review → User Approval → Implement → PMQA → Security → Merge` (with a mandatory Git worktree for write execution, frozen `baseCommit`, persisted `brief.md` and `plan.md`). Native `agy` tasks execute in-process inside the returned `workdir`, report lifecycle updates via `pilot_update_task`, rework via `pilot_resume`, and share the exact same `pilot_diff` / `pilot_commit` / review / `pilot_merge` pipeline as CLI tasks. Sub-stages (`pmqa`, `security`, `plan`, `plan_review`, `research`) on an existing task always attach to the parent card via `pilot_run_stage` instead of creating detached `research` cards.
 - **Cross-engine independent review**: The reviewer runs on the stage's configured engine — attached to the parent task card via `pilot_run_stage` (a fresh read-only CLI run with an isolated stage session directory for `pi`/`claude`/`codex`, or an optionally live-tracked `agy` `research` subagent whose stage run auto-settles when recorded) — always isolated from the coding session. Every round records `reviewerEngine`, `reviewerModel`, and optional `runNumber`.
 - **Two-stage review gate (Kander-inspired)**: `PMQA` (Stage 1: contract, architecture, correctness, regressions, tests) and `Security` (Stage 2: trust boundaries and end-to-end exploit chains) are tracked as **independent per-role gates** with `auto` / `required` / `skip` policies, a per-role `requiredForCompletion` flag, explicit `N/A` accounting, a PMQA-emitted `securitySurface` trigger, per-role rounds, a `reviewGate.nextAction` state machine, and mandatory unresolved-items reporting.
-- **Interactive Desktop Console (MCP App)**: Opens in Antigravity's side pane (`aux_pane`) and left sidebar (`global`) with live auto-refresh, a **Project Switcher** (`All Projects` view plus per-project task counts, running/blocked indicators, and the project root path), **Active / Done / Archived** lifecycle filters with a prioritized Active list and a collapsible **Done** drawer rendering settled tasks as compact muted rows, task archive/unarchive (plus batch-archiving settled tasks) and fail-closed guarded permanent delete, engine badges, `Timeline / Diff / Brief / Review` tabs, clickable changed files, stop/resume controls (including tier escalation), worktree cleanup, one-click `Send to Chat` (including the required `cwd` in the generated hints), and a **Config** view with a detected-engine strip and per-stage routing. The **Review** tab splits into independent `PMQA | Security` panels, each with its own gate card, unresolved items, and rounds.
-- **Workflow Skills**: Ship an English `agent-pilot` orchestration `SKILL.md` (engine discovery, stage routing, AGY compliance, self-checks, forbidden-file checks, review trigger whitelists, closure gate, incremental re-reviews, and a 2–3 round circuit breaker) plus dedicated `agent-pilot-pmqa` and `agent-pilot-security` reviewer skills carrying the full per-role rubrics and reviewer prompt templates.
+- **Interactive Desktop Console (MCP App)**: Opens in Antigravity's side pane (`aux_pane`) and left sidebar (`global`) with live auto-refresh, a **Project Switcher** (`All Projects` view plus per-project task counts, running/blocked indicators, and the project root path), **Active / Done / Archived / Planning** lifecycle & status filters with a prioritized Active list and a collapsible **Done** drawer rendering settled tasks as compact muted rows, task archive/unarchive (plus batch-archiving settled tasks) and fail-closed guarded permanent delete, engine badges, `Timeline / Diff / Brief / Plan / Review` tabs, clickable changed files, stop/resume controls (including tier escalation), worktree cleanup, one-click `Send to Chat` (including the required `cwd` in the generated hints), and a **Config** view with a detected-engine strip and per-stage routing. The **Plan** tab surfaces the Plan Gate banner, inline Intake Gate approval/revision form (with circuit-breaker override when hit), versioned `PlanSpec` viewer (`v1..vN`), and `CARD_REVIEW` rounds; the **Review** tab splits into independent `PMQA | Security` panels.
+- **Workflow Skills**: Ship an English `agent-pilot` orchestration `SKILL.md` (engine discovery, stage routing, AGY compliance, self-checks, forbidden-file checks, review trigger whitelists, closure gate, incremental re-reviews, and a 2–3 round circuit breaker) plus dedicated `agent-pilot-plan`, `agent-pilot-pmqa`, and `agent-pilot-security` skills carrying the full per-stage rubrics and prompt templates.
 
 ## Prerequisites
 
@@ -51,6 +52,7 @@ pnpm run deploy
 ├── mcp_config.json
 ├── assets/logo.svg
 ├── skills/agent-pilot/SKILL.md
+├── skills/agent-pilot-plan/SKILL.md
 ├── skills/agent-pilot-pmqa/SKILL.md
 ├── skills/agent-pilot-security/SKILL.md
 ├── dist/server.mjs
@@ -75,9 +77,13 @@ All `pilot_*` **task** tools below require a non-empty `cwd` and are strictly pr
 | Tool | Purpose |
 | --- | --- |
 | `pilot_list_engines` | Inspect `pi`, `claude`, `codex`, and `agy`: install state, version, capabilities, models/tiers |
-| `pilot_dispatch` | Open a task card with required autonomous `tier` (`small` / `large` / `research`) and optional `tierReason`: freeze `baseCommit`, create mandatory worktree (write tasks), render `brief.md`, and either spawn a CLI worker (`pi` / `claude` / `codex`) or return `{ workdir, brief, agyExecution }` for native `agy` execution |
+| `pilot_plan(cwd, title, goal, ...)` | Open a read-only planning task card (`status: "planning"` / `"running"`, default `agyModel: "pro"`) and persist initial `plan.md` |
+| `pilot_record_plan(cwd, taskId, ...)` | Record a drafted or revised `PlanSpec` (`v1`, `v2`, ...) on the planning card, sync scope/tier, render `plan.md`, and auto-settle any open `agy` `plan` run |
+| `pilot_record_plan_review(cwd, taskId, ...)` | Record an independent read-only `CARD_REVIEW` round (`PASS` / `FAIL`, `PLAN-` findings, dispositions) and auto-settle any open `agy` `plan_review` run |
+| `pilot_approve_plan(cwd, taskId, decision, ...)` | Record the user Intake Gate decision (`approve` / `reject`, with documented circuit-breaker override support) before promotion |
+| `pilot_dispatch` | Open a new task card (when `plan.policy` allows) or promote an approved `planning` card (`taskId`) onto a mandatory isolated worktree (`1 Task = 1 Card`): freeze `plan.frozenAt` + `baseCommit`, write `brief.md`, and launch CLI or `agy` execution |
 | `pilot_resume(cwd, ...)` | Resume an existing task in-place on the same engine (persisted CLI session or a new host-managed `agy` rework run; also answers `blocked` tasks) |
-| `pilot_run_stage(cwd, taskId, stage, prompt, ...)` | Attach a read-only sub-stage (`pmqa` / `security` / `plan` / `research`) to an existing parent task card in its `workdir` (**1 Task = 1 Card**; never creates a detached `research` card) |
+| `pilot_run_stage(cwd, taskId, stage, prompt, ...)` | Attach a read-only sub-stage (`pmqa` / `security` / `plan` / `plan_review` / `research`) to an existing parent task card in its `workdir` (**1 Task = 1 Card**; never creates a detached `research` card) |
 | `pilot_update_task(cwd, taskId, ...)` | Report lifecycle transitions (`running` / `blocked` / `completed` / `failed` / `stopped`), `model`, summaries, or timeline `eventMessage` notes for host-managed `agy` tasks and attached stage runs |
 | `pilot_status(cwd, taskId?)` | List the project's tasks, or inspect one task's timeline and stderr tail |
 | `pilot_wait(cwd, taskIds, ...)` | Block until asynchronous workers settle or the timeout elapses; every `taskId` is ownership-checked before waiting |
@@ -121,7 +127,17 @@ Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optional
 
 ```json
 {
-  "plan": { "engine": "agy", "agyModel": "inherit" },
+  "plan": {
+    "engine": "agy",
+    "agyModel": "pro",
+    "policy": "auto",
+    "requireApproval": true,
+    "requirePlanReview": true,
+    "maxPlanReviewRounds": 3,
+    "reviewEngine": "codex",
+    "reviewModel": "gpt-5-codex",
+    "reviewThinking": "high"
+  },
   "tiers": {
     "small":    { "engine": "claude", "model": "sonnet", "thinking": "low" },
     "large":    { "engine": "codex", "model": "gpt-5-codex", "thinking": "high" },
@@ -135,19 +151,28 @@ Stage routing is persisted globally in `${PLUGIN_DATA}/config.json` and optional
 }
 ```
 
-1. **Stages**: `plan` (planning), `tiers.small` (fast routine work), `tiers.large` (complex tasks & rework escalation), `tiers.research` (read-only exploration), `review.pmqa` and `review.security` (independent review).
-2. **Autonomous Tier Selection**: There is no global `defaultTier` setting — `pilot_dispatch` requires an explicit `tier` (`small` | `large` | `research`) chosen autonomously by the controller (with optional `tierReason` provenance surfaced in `brief.md`, task summaries, and the console). For write-capable tasks, the controller evaluates 5 Kander-inspired dimensions — **Scope**, **Contract**, **State**, **Security**, and **Uncertainty** — choosing `large` if any applies or when uncertain, `small` only when all five are bounded and low-risk, and `research` for standalone `read_only` tasks. Legacy `config.json` / `.agent-pilot.json` files that still contain `"defaultTier"` parse cleanly and drop the key when re-saved.
-3. **Per-stage fields**: `engine` (`pi` | `claude` | `codex` | `agy`), plus `model` and `thinking` for CLI engines, or `agyModel` (`auto` | `inherit` | `pro` | `flash` | `flash_lite`) for `agy`. Review stages additionally accept `policy` (`auto` | `required` | `skip`), defaulting to `required` for `pmqa` and `auto` for `security`, `requiredForCompletion` (default `true`), and `maxRounds` (`1`–`5`, default `3`, independent per-role failed-round circuit-breaker limit). Setting `requiredForCompletion: false` makes that role **advisory**: it is still evaluated and reported, but it does not block `reviewGate.closed` or `pilot_cleanup`. At least one role must remain required — `pilot_config_set` / `app_save_config` reject a config where both are `false`. Legacy `defaults.maxReviewRounds` is still honored as a fallback for both roles when per-role `maxRounds` is omitted.
-4. **Precedence**: `explicit model` > `project .agent-pilot.json` > `global config.json` > `AGENT_PILOT_DEFAULT_MODEL` > adapter auto model (first `pi --list-models` entry, or the CLI default for `claude` / `codex`).
-5. **Editing**: Click **Config** in the Agent Pilot console — the detected-engine strip shows what is installed, and each stage row renders engine-specific controls — or call `pilot_config_set`.
-6. **Mandatory worktree**: `defaults.worktree` is always `true` in-memory; legacy `config.json` / `.agent-pilot.json` files with `worktree: false` are upgraded silently, and `pilot_config_set` / `app_save_config` reject an explicit `defaults.worktree: false`.
+1. **Stages**: `plan` (planning + Plan Gate policy/reviewer routing), `tiers.small` (fast routine work), `tiers.large` (complex tasks & rework escalation), `tiers.research` (read-only exploration), `review.pmqa` and `review.security` (independent review).
+2. **Plan Gate (`plan.*`)**: `policy` (`"auto"` | `"required"` | `"skip"`, default `"auto"`), `requirePlanReview` (default `true`), `requireApproval` (default `true`), `maxPlanReviewRounds` (`1`–`5`, default `3`), and optional dedicated Plan Reviewer (`reviewEngine`, `reviewModel`, `reviewThinking`, `reviewAgyModel` — falls back to `review.pmqa` when omitted). Project overlays may tighten `policy`, `requirePlanReview`, or `requireApproval`, but never weaken them.
+3. **Autonomous Tier Selection**: There is no global `defaultTier` setting — `pilot_dispatch` requires an explicit `tier` (`small` | `large` | `research`) chosen autonomously by the controller (or derived from an approved plan's `recommendedTier`), with optional `tierReason` provenance surfaced in `brief.md`, task summaries, and the console. For write-capable tasks, the controller evaluates 5 Kander-inspired dimensions — **Scope**, **Contract**, **State**, **Security**, and **Uncertainty** — choosing `large` if any applies or when uncertain, `small` only when all five are bounded and low-risk, and `research` for standalone `read_only` tasks. Legacy `config.json` / `.agent-pilot.json` files that still contain `"defaultTier"` parse cleanly and drop the key when re-saved.
+4. **Per-stage fields**: `engine` (`pi` | `claude` | `codex` | `agy`), plus `model` and `thinking` for CLI engines, or `agyModel` (`auto` | `inherit` | `pro` | `flash` | `flash_lite`) for `agy` (`plan` defaults to `"pro"`; all other `agy` stages default to `"inherit"`). Review stages additionally accept `policy` (`auto` | `required` | `skip`), defaulting to `required` for `pmqa` and `auto` for `security`, `requiredForCompletion` (default `true`), and `maxRounds` (`1`–`5`, default `3`, independent per-role failed-round circuit-breaker limit). Setting `requiredForCompletion: false` makes that role **advisory**: it is still evaluated and reported, but it does not block `reviewGate.closed` or `pilot_cleanup`. At least one role must remain required — `pilot_config_set` / `app_save_config` reject a config where both are `false`. Legacy `defaults.maxReviewRounds` is still honored as a fallback for both roles when per-role `maxRounds` is omitted.
+5. **Precedence**: `explicit model` > `project .agent-pilot.json` > `global config.json` > `AGENT_PILOT_DEFAULT_MODEL` > adapter auto model (first `pi --list-models` entry, or the CLI default for `claude` / `codex`).
+6. **Editing**: Click **Config** in the Agent Pilot console — the detected-engine strip shows what is installed, and each stage row renders engine-specific controls — or call `pilot_config_set`.
+7. **Mandatory worktree**: `defaults.worktree` is always `true` in-memory; legacy `config.json` / `.agent-pilot.json` files with `worktree: false` are upgraded silently, and `pilot_config_set` / `app_save_config` reject an explicit `defaults.worktree: false`.
 
 ### AGY Compliance
 
-- Keep `agyModel` at `"inherit"` unless the user explicitly configured `auto`, `pro`, `flash`, or `flash_lite`.
+- `plan` defaults `agyModel` to `"pro"`; keep all other `agy` stages at `"inherit"` unless the user explicitly configured `auto`, `pro`, `flash`, or `flash_lite`.
 - Always pass the configured model to `invoke_subagent`. Fixed tiers (`inherit` / `pro` / `flash` / `flash_lite`) are passed verbatim, never upgraded or downgraded.
-- `auto` does controller-side complexity routing into `flash_lite` / `flash` / `pro` / `inherit` and is never passed literally to `invoke_subagent`; the resolved tier is recorded as `auto-><chosen>` (e.g. `auto->pro`) for review provenance.
+- `auto` does controller-side complexity routing into `flash_lite` / `flash` / `pro` / `inherit` (resolving to `"pro"` for complex planning) and is never passed literally to `invoke_subagent`; the resolved tier is recorded as `auto-><chosen>` (e.g. `auto->pro`) for audit provenance.
 - Never silently switch models on quota/availability errors — ask the user first.
+
+## Plan Stage & Gate (Stage 0)
+
+Before implementation begins on complex (`large`) or policy-`required` tasks, Agent Pilot runs a 3-step Plan Gate on the same card (`1 Task = 1 Card`):
+
+1. **Stage 0a · Draft Plan (`pilot_plan` → `pilot_record_plan`)**: Runs in-place with `read_only` tools on the configured `plan` stage (`agyModel: "pro"` by default). Persists versioned `PlanSpec` revisions (`v1`, `v2`, ...) and renders `plan.md`.
+2. **Stage 0b · Independent Plan Review (`pilot_run_stage(stage: "plan_review")` → `pilot_record_plan_review`)**: Fresh read-only `CARD_REVIEW` reviewer checks codebase grounding, contract completeness, scope boundaries, architecture/risks, tier/verification, and security boundaries (`PLAN-` IDs, `maxPlanReviewRounds` circuit breaker). Older-version reviews are automatically treated as stale when a new plan revision is recorded.
+3. **Stage 0c · User Approval & Freeze (`pilot_approve_plan` / Console Plan tab → `pilot_dispatch(taskId, cwd)`)**: Explicit user confirmation (with optional documented circuit-breaker override) freezes `plan.frozenAt`, creates the isolated `agent-pilot/<taskId>` worktree, writes `brief.md` referencing `Plan v<N>`, and launches implementation.
 
 ## Git Workflow
 

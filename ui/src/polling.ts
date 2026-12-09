@@ -44,6 +44,25 @@ export interface PollTaskSummary {
     nextAction: string;
     unresolvedCount: number;
   };
+  planVersion?: number;
+  planStatus?: string;
+  planGate?: {
+    required?: boolean;
+    policy?: string;
+    requireApproval?: boolean;
+    requirePlanReview?: boolean;
+    status: string;
+    readyForExecution: boolean;
+    planReviewPassed: boolean;
+    approved: boolean;
+    currentVersion: number;
+    reviewRoundCount: number;
+    reviewFailCount: number;
+    maxPlanReviewRounds?: number;
+    circuitBreakerHit: boolean;
+    nextAction: string;
+    unresolvedCount?: number;
+  };
 }
 
 /** Compact view of one project for the console switcher. */
@@ -115,6 +134,27 @@ export function taskSummarySignature(task: PollTaskSummary): string {
           securityTriggered: task.reviewGate.securityTriggered,
           nextAction: task.reviewGate.nextAction,
           unresolvedCount: task.reviewGate.unresolvedCount,
+        }
+      : null,
+    planVersion: task.planVersion ?? null,
+    planStatus: task.planStatus ?? null,
+    planGate: task.planGate
+      ? {
+          required: task.planGate.required ?? null,
+          policy: task.planGate.policy ?? null,
+          requireApproval: task.planGate.requireApproval ?? null,
+          requirePlanReview: task.planGate.requirePlanReview ?? null,
+          status: task.planGate.status,
+          readyForExecution: task.planGate.readyForExecution,
+          planReviewPassed: task.planGate.planReviewPassed,
+          approved: task.planGate.approved,
+          currentVersion: task.planGate.currentVersion,
+          reviewRoundCount: task.planGate.reviewRoundCount,
+          reviewFailCount: task.planGate.reviewFailCount,
+          maxPlanReviewRounds: task.planGate.maxPlanReviewRounds ?? null,
+          circuitBreakerHit: task.planGate.circuitBreakerHit,
+          nextAction: task.planGate.nextAction,
+          unresolvedCount: task.planGate.unresolvedCount ?? null,
         }
       : null,
   });
@@ -200,6 +240,7 @@ export function sanitizePromptValue(value: string, maxLen = 240): string {
 const SEND_TO_CHAT_ENGINES = new Set(["pi", "claude", "codex", "agy"]);
 
 const SEND_TO_CHAT_STATUSES = new Set([
+  "planning",
   "running",
   "blocked",
   "completed",
@@ -220,6 +261,7 @@ const SEND_TO_CHAT_STAGES = new Set([
   "pmqa",
   "security",
   "plan",
+  "plan_review",
   "research",
 ]);
 
@@ -235,6 +277,16 @@ export interface SendToChatInput {
   filesCount: number;
   blockedReason?: string;
   lastError?: string;
+  planVersion?: number;
+  planGate?: {
+    status: string;
+    currentVersion: number;
+    readyForExecution: boolean;
+    planReviewPassed: boolean;
+    approved: boolean;
+    nextAction: string;
+    circuitBreakerHit?: boolean;
+  };
 }
 
 /**
@@ -272,7 +324,25 @@ export function buildSendToChatMessage(input: SendToChatInput): string {
   const lastErrorJson = sanitizePromptValue(input.lastError || "None");
 
   let statusInstruction: string;
-  if (safeStatus === "completed") {
+  if (safeStatus === "planning") {
+    const rawVer = input.planGate?.currentVersion ?? input.planVersion ?? 0;
+    const ver =
+      typeof rawVer === "number" && Number.isFinite(rawVer)
+        ? Math.max(0, Math.floor(rawVer))
+        : 0;
+    const nextActionJson = sanitizePromptValue(
+      input.planGate?.nextAction || "Inspect plan state via pilot_status",
+    );
+    if (input.planGate?.readyForExecution) {
+      statusInstruction = `Plan v${ver} is approved and ready for execution. Call \`pilot_dispatch(taskId: ${taskIdJson}, cwd: ${cwdJson})\` to freeze the contract and launch implementation on an isolated worktree.`;
+    } else if (ver === 0) {
+      statusInstruction = `Planning stage is open (no revision recorded yet). Inspect via \`pilot_status(taskId: ${taskIdJson}, cwd: ${cwdJson})\`, draft the structured plan, and persist it with \`pilot_record_plan(taskId: ${taskIdJson}, cwd: ${cwdJson}, ...)\` (next action: ${nextActionJson}).`;
+    } else if (input.planGate && !input.planGate.planReviewPassed) {
+      statusInstruction = `Plan v${ver} requires Plan Review or revision. Inspect via \`pilot_status(taskId: ${taskIdJson}, cwd: ${cwdJson})\`, attach an independent read-only reviewer via \`pilot_run_stage(taskId: ${taskIdJson}, cwd: ${cwdJson}, stage: "plan_review", prompt: "...")\`, and record the verdict with \`pilot_record_plan_review(taskId: ${taskIdJson}, cwd: ${cwdJson}, ...)\` (next action: ${nextActionJson}).`;
+    } else {
+      statusInstruction = `Plan v${ver} is awaiting user confirmation. Inspect via \`pilot_status(taskId: ${taskIdJson}, cwd: ${cwdJson})\`, confirm with the user, and record via \`pilot_approve_plan(taskId: ${taskIdJson}, cwd: ${cwdJson}, decision: "approve" | "reject", ...)\` before promoting via \`pilot_dispatch(taskId: ${taskIdJson}, cwd: ${cwdJson})\` (next action: ${nextActionJson}).`;
+    }
+  } else if (safeStatus === "completed") {
     statusInstruction = `Please run the controller self-check (\`pilot_diff(taskId: ${taskIdJson}, cwd: ${cwdJson})\` + verification command), commit worktree changes cleanly via \`pilot_commit(taskId: ${taskIdJson}, cwd: ${cwdJson}, message: "...")\` before recording reviews, then attach independent review stages via \`pilot_run_stage(taskId: ${taskIdJson}, cwd: ${cwdJson}, stage: "pmqa", prompt: "...")\` (and \`stage: "security"\` if triggered) and record verdicts with \`pilot_record_pmqa(taskId: ${taskIdJson}, cwd: ${cwdJson}, ...)\` and \`pilot_record_security(taskId: ${taskIdJson}, cwd: ${cwdJson}, ...)\`; once \`reviewGate.closed\` is true, integrate with \`pilot_merge(taskId: ${taskIdJson}, cwd: ${cwdJson})\`.`;
   } else if (safeStatus === "blocked") {
     statusInstruction = isAgy

@@ -37,6 +37,7 @@ export type TaskFilterKind =
   | "active"
   | "done"
   | "archived"
+  | "planning"
   | "running"
   | "blocked"
   | "failed"
@@ -49,8 +50,8 @@ export function isTaskArchived(task: Pick<TaskListEntry, "archivedAt">): boolean
 
 /**
  * Sort priority for active/needs-attention tasks (lower = higher in the list):
- * blocked first, then running, failed, completed-pending-closeout, and finally
- * stopped or any other status.
+ * blocked first, then running, planning, failed, completed-pending-closeout,
+ * and finally stopped or any other status.
  */
 export function activePriorityRank(task: TaskListEntry): number {
   switch (task.status) {
@@ -58,12 +59,14 @@ export function activePriorityRank(task: TaskListEntry): number {
       return 0;
     case "running":
       return 1;
-    case "failed":
+    case "planning":
       return 2;
-    case "completed":
+    case "failed":
       return 3;
-    default:
+    case "completed":
       return 4;
+    default:
+      return 5;
   }
 }
 
@@ -213,11 +216,11 @@ export function doneTaskTrailingLabel(
   return "done";
 }
 
-const ATTACHED_STAGES = new Set(["pmqa", "security", "plan", "research"]);
+const ATTACHED_STAGES = new Set(["pmqa", "security", "plan", "plan_review", "research"]);
 
 /**
  * Human-readable label for a run/stage identifier.
- * When `compact` is true, shortens "Security" to "Sec" for tight card/timeline badges.
+ * When `compact` is true, shortens "Security" to "Sec" and "Plan Review" to "PlanRev" for tight card/timeline badges.
  */
 export function formatStageLabel(stage: string | undefined, compact = false): string {
   if (!stage) return "";
@@ -232,6 +235,8 @@ export function formatStageLabel(stage: string | undefined, compact = false): st
       return compact ? "Sec" : "Security";
     case "plan":
       return "Plan";
+    case "plan_review":
+      return compact ? "PlanRev" : "Plan Review";
     case "research":
       return "Research";
     default:
@@ -288,6 +293,10 @@ export function collectEnginesUsed(task: {
   enginesUsed?: readonly string[];
   runs?: ReadonlyArray<{ engine?: string }>;
   reviews?: ReadonlyArray<{ reviewerEngine?: string }>;
+  plan?: {
+    revisions?: ReadonlyArray<{ plannerEngine?: string }>;
+    reviews?: ReadonlyArray<{ reviewerEngine?: string }>;
+  };
 }): string[] {
   const out: string[] = [];
   const push = (eng?: string) => {
@@ -302,6 +311,12 @@ export function collectEnginesUsed(task: {
   }
   if (task.reviews) {
     for (const review of task.reviews) push(review.reviewerEngine);
+  }
+  if (task.plan?.revisions) {
+    for (const rev of task.plan.revisions) push(rev.plannerEngine);
+  }
+  if (task.plan?.reviews) {
+    for (const rev of task.plan.reviews) push(rev.reviewerEngine);
   }
   return out;
 }

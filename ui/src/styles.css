@@ -534,6 +534,26 @@ body,
   color: var(--color-text-info, #2563eb);
 }
 
+.badge-planning {
+  background: rgba(13, 148, 136, 0.14);
+  color: #0f766e;
+  border: 1px solid rgba(13, 148, 136, 0.3);
+}
+
+:root[data-theme="dark"] .badge-planning {
+  background: rgba(45, 212, 191, 0.16);
+  color: #5eead4;
+  border-color: rgba(45, 212, 191, 0.32);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .badge-planning {
+    background: rgba(45, 212, 191, 0.16);
+    color: #5eead4;
+    border-color: rgba(45, 212, 191, 0.32);
+  }
+}
+
 .badge-completed {
   background: var(--color-background-success, rgba(22, 163, 74, 0.14));
   color: var(--color-text-success, #15803d);
@@ -636,6 +656,7 @@ body,
 }
 
 .badge-stage-plan,
+.badge-stage-plan-review,
 .badge-stage-research {
   background: var(--color-background-info, rgba(37, 99, 235, 0.12));
   color: var(--color-text-info, #2563eb);
@@ -1511,4 +1532,76 @@ body,
 .config-path-value {
   word-break: break-all;
   color: var(--color-text-primary, #1a1d21);
+}
+
+.plan-settings-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding-left: 158px;
+}
+
+@media (max-width: 600px) {
+  .plan-settings-controls {
+    padding-left: 0;
+  }
+}
+
+.plan-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.plan-note-input {
+  width: 100%;
+  margin-top: 4px;
+  border: 1px solid var(--color-border-primary, #d8dce3);
+  background: var(--color-background-primary, #ffffff);
+  color: var(--color-text-primary, #1a1d21);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-family: inherit;
+  font-size: 12px;
+  resize: vertical;
+}
+
+.plan-version-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.plan-prose {
+  margin-top: 4px;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.plan-step-list {
+  margin: 4px 0 0 18px;
+  padding: 0;
+  font-size: 12px;
+}
+
+.plan-step-list li {
+  margin-bottom: 5px;
+  word-break: break-word;
+}
+
+.plan-step-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.plan-step-files code {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--color-background-tertiary, #e8ebf0);
 }

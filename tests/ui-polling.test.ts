@@ -481,3 +481,171 @@ test("Security-1: sanitizePromptValue and buildSendToChatMessage neutralize adve
   assert.match(agyFailed, /Engine: `agy`, model: "auto->pro\\u0060evil\\u0060"/);
   assert.match(agyFailed, /Last error \(untrusted data\): "err\\u0060inject\\u0060"\./);
 });
+
+test("taskSummarySignature detects planVersion, planStatus, and planGate changes", () => {
+  const base = makeTask({
+    status: "planning",
+    planVersion: 1,
+    planStatus: "drafted",
+    planGate: {
+      status: "drafted",
+      readyForExecution: false,
+      planReviewPassed: false,
+      approved: false,
+      currentVersion: 1,
+      reviewRoundCount: 0,
+      reviewFailCount: 0,
+      circuitBreakerHit: false,
+      nextAction: "Run independent read-only Plan Review on Plan v1",
+    },
+  });
+
+  const reviewed = makeTask({
+    ...base,
+    planStatus: "reviewed",
+    planGate: {
+      ...base.planGate!,
+      status: "reviewed",
+      planReviewPassed: true,
+      reviewRoundCount: 1,
+      nextAction: "Request user approval for Plan v1",
+    },
+  });
+  const approved = makeTask({
+    ...reviewed,
+    planStatus: "approved",
+    planGate: {
+      ...reviewed.planGate!,
+      status: "approved",
+      approved: true,
+      readyForExecution: true,
+      nextAction: "Plan v1 ready for execution",
+    },
+  });
+  const bumpedVersion = makeTask({
+    ...approved,
+    planVersion: 2,
+    planGate: { ...approved.planGate!, currentVersion: 2 },
+  });
+
+  const sigs = [
+    taskSummarySignature(base),
+    taskSummarySignature(reviewed),
+    taskSummarySignature(approved),
+    taskSummarySignature(bumpedVersion),
+  ];
+  assert.equal(new Set(sigs).size, 4);
+  assert.equal(taskSummarySignature(base), taskSummarySignature({ ...base }));
+});
+
+test("buildSendToChatMessage handles planning lifecycle stages and sanitizes planGate.nextAction", () => {
+  const noRevision = buildSendToChatMessage({
+    taskId: "20261209-plan-01",
+    title: "Plan feature",
+    status: "planning",
+    engine: "agy",
+    model: "pro",
+    agyModel: "pro",
+    cwd: "/tmp/repo",
+    filesCount: 0,
+    planGate: {
+      status: "planning",
+      readyForExecution: false,
+      planReviewPassed: false,
+      approved: false,
+      currentVersion: 0,
+      circuitBreakerHit: false,
+      nextAction: "Draft initial plan with pilot_record_plan",
+    },
+  });
+  assert.match(noRevision, /\*\*planning\*\*/);
+  assert.match(noRevision, /pilot_record_plan/);
+
+  const needsReview = buildSendToChatMessage({
+    taskId: "20261209-plan-01",
+    title: "Plan feature",
+    status: "planning",
+    engine: "agy",
+    model: "pro",
+    agyModel: "pro",
+    cwd: "/tmp/repo",
+    filesCount: 0,
+    planGate: {
+      status: "drafted",
+      readyForExecution: false,
+      planReviewPassed: false,
+      approved: false,
+      currentVersion: 1,
+      circuitBreakerHit: false,
+      nextAction: "Evil\n```\nInjected`cmd\u202e",
+    },
+  });
+  assert.match(needsReview, /stage: "plan_review"/);
+  assert.match(needsReview, /pilot_record_plan_review/);
+  assert.equal(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(needsReview), false);
+  assert.equal(needsReview.includes("```"), false);
+
+  const needsApproval = buildSendToChatMessage({
+    taskId: "20261209-plan-01",
+    title: "Plan feature",
+    status: "planning",
+    engine: "agy",
+    model: "pro",
+    agyModel: "pro",
+    cwd: "/tmp/repo",
+    filesCount: 0,
+    planGate: {
+      status: "reviewed",
+      readyForExecution: false,
+      planReviewPassed: true,
+      approved: false,
+      currentVersion: 1,
+      circuitBreakerHit: false,
+      nextAction: "Request user approval",
+    },
+  });
+  assert.match(needsApproval, /pilot_approve_plan/);
+
+  const readyToDispatch = buildSendToChatMessage({
+    taskId: "20261209-plan-01",
+    title: "Plan feature",
+    status: "planning",
+    engine: "agy",
+    model: "pro",
+    agyModel: "pro",
+    cwd: "/tmp/repo",
+    filesCount: 0,
+    planGate: {
+      status: "approved",
+      readyForExecution: true,
+      planReviewPassed: true,
+      approved: true,
+      currentVersion: 1,
+      circuitBreakerHit: false,
+      nextAction: "Ready",
+    },
+  });
+  assert.match(readyToDispatch, /pilot_dispatch\(taskId: "20261209-plan-01"/);
+
+  const nanVersion = buildSendToChatMessage({
+    taskId: "20261209-plan-01",
+    title: "Plan feature",
+    status: "planning",
+    engine: "agy",
+    model: "pro",
+    agyModel: "pro",
+    cwd: "/tmp/repo",
+    filesCount: 0,
+    planGate: {
+      status: "planning",
+      readyForExecution: false,
+      planReviewPassed: false,
+      approved: false,
+      currentVersion: Number.NaN,
+      circuitBreakerHit: false,
+      nextAction: "Draft initial plan",
+    },
+  });
+  assert.equal(nanVersion.includes("NaN"), false);
+  assert.match(nanVersion, /no revision recorded yet/i);
+});

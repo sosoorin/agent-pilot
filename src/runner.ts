@@ -13,6 +13,15 @@ import {
   type EffectiveConfigResult,
 } from "./config.js";
 import {
+  evaluatePlanGate,
+  planPolicyFor,
+  renderMarkdownCodeFence,
+  renderPlanMarkdown,
+  requirePlanApprovalFor,
+  requirePlanReviewFor,
+  validatePlanReviewInput,
+} from "./plan-gate.js";
+import {
   assertWorktreeOnTaskBranch,
   canonicalizeExistingPath,
   cleanupWorktree,
@@ -47,7 +56,15 @@ import type {
   ExecutionEngine,
   MergeStrategy,
   ModelTier,
+  PlanGateSummary,
+  PlanRecord,
+  PlanReviewRound,
+  PlanReviewVerdict,
+  PlanSpec,
+  PlanStep,
   ProjectIdentity,
+  ReviewDisposition,
+  ReviewFinding,
   ReviewGateSummary,
   ReviewRound,
   ReviewWhitelistResult,
@@ -62,7 +79,8 @@ import type {
 } from "./types.js";
 
 export interface DispatchParams {
-  title: string;
+  taskId?: string;
+  title?: string;
   cwd: string;
   engine?: ExecutionEngine;
   tier?: ModelTier;
@@ -81,7 +99,73 @@ export interface DispatchParams {
   maxSecurityRounds?: number;
   /** @deprecated Legacy shared circuit-breaker limit; applies to both roles if per-role limits are omitted. */
   maxReviewRounds?: number;
-  brief: BriefInput;
+  planSkipReason?: string;
+  brief?: Partial<BriefInput>;
+}
+
+export interface StartPlanParams {
+  title: string;
+  cwd: string;
+  goal: string;
+  engine?: ExecutionEngine;
+  model?: string;
+  thinking?: ThinkingLevel;
+  extraContext?: string;
+  taskKind?: BriefInput["taskKind"];
+  wait?: boolean;
+  waitTimeoutSeconds?: number;
+  maxRuntimeSeconds?: number;
+}
+
+export interface StartPlanResult {
+  task: TaskRecord;
+  lastRun?: RunRecord;
+  workdir: string;
+  agyExecution?: AgyExecutionContext;
+  planGate: PlanGateSummary;
+}
+
+export interface RecordPlanParams extends TaskScope {
+  taskId: string;
+  summary: string;
+  recommendedTier: ModelTier;
+  tierReason: string;
+  goal?: string;
+  taskKind?: TaskRecord["taskKind"];
+  steps: PlanStep[];
+  allowedFiles?: string[];
+  forbiddenFiles?: string[];
+  contract: string;
+  acceptanceCriteria: string[];
+  verificationCommand?: string;
+  risks?: string[];
+  openQuestions?: string[];
+  designDecisions?: string[];
+  extraContext?: string;
+  selfCheckSummary?: string;
+  plannerEngine?: ExecutionEngine;
+  plannerModel?: string;
+  runNumber?: number;
+}
+
+export interface RecordPlanReviewParams extends TaskScope {
+  taskId: string;
+  verdict: PlanReviewVerdict;
+  summary: string;
+  findings?: ReviewFinding[];
+  nonBlocking?: ReviewFinding[];
+  dispositions?: ReviewDisposition[];
+  reviewerEngine?: ExecutionEngine;
+  reviewerModel?: string;
+  runNumber?: number;
+}
+
+export interface ApprovePlanParams extends TaskScope {
+  taskId: string;
+  decision: "approve" | "reject";
+  note?: string;
+  overrideCircuitBreaker?: boolean;
+  planVersion?: number;
 }
 
 /**
@@ -174,6 +258,26 @@ const PROFILE_TOOLS: Record<Exclude<ToolProfile, "custom">, string> = {
   read_only: "read,grep,find,ls",
 };
 
+function sanitizeTierReason(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  return (
+    sanitizeWorkerText(raw.replace(/[\r\n]+/g, " "), false)
+      .trim()
+      .slice(0, 300) || undefined
+  );
+}
+
+function extractGoalFromBrief(briefMarkdown: string): string | undefined {
+  const marker = "## 1. Goal\n";
+  const start = briefMarkdown.indexOf(marker);
+  if (start === -1) return undefined;
+  const bodyStart = start + marker.length;
+  const nextHeading = briefMarkdown.indexOf("\n## ", bodyStart);
+  const section = nextHeading === -1 ? briefMarkdown.slice(bodyStart) : briefMarkdown.slice(bodyStart, nextHeading);
+  const trimmed = section.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function renderBriefMarkdown(
   title: string,
   brief: BriefInput,
@@ -183,18 +287,18 @@ export function renderBriefMarkdown(
     baseBranch?: string;
     tier?: ModelTier;
     tierReason?: string;
+    planVersion?: number;
   },
 ): string {
   const listOrNone = (items?: string[], fallback = "None specified") =>
     items && items.length > 0 ? items.map((i) => `- ${i}`).join("\n") : `- ${fallback}`;
 
-  const cleanTierReason = gitContext?.tierReason
-    ? sanitizeWorkerText(gitContext.tierReason.replace(/[\r\n]+/g, " "), false)
-        .trim()
-        .slice(0, 300) || undefined
-    : undefined;
+  const cleanTierReason = sanitizeTierReason(gitContext?.tierReason);
 
   const tierLineParts: string[] = [];
+  if (gitContext?.planVersion !== undefined && gitContext.planVersion > 0) {
+    tierLineParts.push(`**Plan:** \`Plan v${gitContext.planVersion}\``);
+  }
   if (gitContext?.tier) tierLineParts.push(`**Tier:** \`${gitContext.tier}\``);
   if (cleanTierReason) tierLineParts.push(`**Tier Reason:** ${cleanTierReason}`);
 
@@ -226,7 +330,7 @@ export function renderBriefMarkdown(
     "",
     "## 5. Verification Command & Reporting",
     brief.verificationCommand?.trim()
-      ? `Run before finishing:\n\`\`\`sh\n${brief.verificationCommand.trim()}\n\`\`\``
+      ? `Run before finishing:\n${renderMarkdownCodeFence(brief.verificationCommand, "sh")}`
       : "Run the relevant project build/test checks before finishing.",
     "",
     "When done, report:",
@@ -338,7 +442,11 @@ export function buildAgyExecutionContext(task: TaskRecord, run: RunRecord): AgyE
       ? "Record the review verdict via pilot_record_pmqa (which auto-settles this stage run) or settle via pilot_update_task."
       : stage === "security"
         ? "Record the review verdict via pilot_record_security (which auto-settles this stage run) or settle via pilot_update_task."
-        : `Report completion, failure, or blocked status via pilot_update_task(taskId="${task.taskId}", cwd="${task.cwd}", ...).`;
+        : stage === "plan"
+          ? "Record the drafted plan via pilot_record_plan (which auto-settles this stage run) or settle via pilot_update_task."
+          : stage === "plan_review"
+            ? "Record the Plan Review verdict via pilot_record_plan_review (which auto-settles this stage run) or settle via pilot_update_task."
+            : `Report completion, failure, or blocked status via pilot_update_task(taskId="${task.taskId}", cwd="${task.cwd}", ...).`;
   const branchNote = task.branch ? ` on branch "${task.branch}"` : "";
   const instructions = [
     `Execute stage "${stage}" (run #${run.runNumber}) for task "${task.taskId}" natively via Antigravity / invoke_subagent using ${modelGuidance}.`,
@@ -447,10 +555,808 @@ export class AgentRunner {
     return getCliAdapter(engine).fallbackAutoModel();
   }
 
-  async dispatch(params: DispatchParams): Promise<TaskRecord> {
-    const cwd = canonicalizeExistingPath(path.resolve(params.cwd));
+  private resolveLinkedRunNumber(
+    existing: TaskRecord,
+    opts: {
+      explicitRunNumber?: number;
+      matchingActiveAgyRun: boolean;
+      latestRun?: RunRecord;
+      expectedStage: RunStage;
+      usedRunNumbers: Set<number>;
+      targetLabel: string;
+      rejectReusedExplicit?: boolean;
+    },
+  ): number | undefined {
+    const {
+      explicitRunNumber,
+      matchingActiveAgyRun,
+      latestRun,
+      expectedStage,
+      usedRunNumbers,
+      targetLabel,
+      rejectReusedExplicit,
+    } = opts;
+    if (explicitRunNumber !== undefined) {
+      if (!existing.runs.some((r) => r.runNumber === explicitRunNumber)) {
+        throw new Error(
+          `Invalid runNumber ${explicitRunNumber}: task "${existing.taskId}" has no matching run.`,
+        );
+      }
+      if (rejectReusedExplicit && usedRunNumbers.has(explicitRunNumber)) {
+        throw new Error(
+          `Run #${explicitRunNumber} is already bound to another ${targetLabel}.`,
+        );
+      }
+      return explicitRunNumber;
+    }
+    if (matchingActiveAgyRun && latestRun) {
+      return latestRun.runNumber;
+    }
+    for (let i = existing.runs.length - 1; i >= 0; i -= 1) {
+      const run = existing.runs[i];
+      if (run.kind === "dispatch" || run.kind === "resume") {
+        break;
+      }
+      if (run.stage === expectedStage && !usedRunNumbers.has(run.runNumber)) {
+        return run.runNumber;
+      }
+    }
+    return undefined;
+  }
+
+  /** Evaluate the pre-execution Plan Gate for a persisted task. */
+  getPlanGate(task: TaskRecord): PlanGateSummary {
+    const effective = loadEffectiveConfig(this.store.dataDir, task.repoRoot);
+    return evaluatePlanGate(task, effective.config);
+  }
+
+  /**
+   * Open a task card in the Planning stage (1 Task = 1 Card) using the
+   * configured `plan` engine/model (`agyModel: "pro"` by default). Runs in-place
+   * with `read_only` tools until Plan Review + User Approval promote it to an
+   * isolated implementation worktree via `dispatch({ taskId, cwd })`.
+   */
+  async startPlan(params: StartPlanParams): Promise<StartPlanResult> {
+    const title = params.title.trim();
+    const goal = params.goal.trim();
+    if (!title) throw new Error("title is required.");
+    if (!goal) throw new Error("goal is required.");
+
+    if (!path.isAbsolute(params.cwd.trim())) {
+      throw new Error("cwd must be an absolute path inside the project.");
+    }
+    const cwd = canonicalizeExistingPath(path.resolve(params.cwd.trim()));
     const project = resolveProject(cwd);
-    const taskId = makeTaskId(params.title);
+    const taskId = makeTaskId(title);
+    const repo = inspectRepo(cwd);
+    const effective = loadEffectiveConfig(this.store.dataDir, repo.repoRoot);
+
+    const target = resolveStageExecutionTarget({
+      stage: "plan",
+      explicitEngine: params.engine,
+      explicitModel: params.model,
+      explicitThinking: params.thinking,
+      effective,
+      fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
+    });
+
+    const now = new Date().toISOString();
+    const isolateContext = effective.config.defaults.isolateContext;
+    const baseBranch = repo.branch && repo.branch !== "HEAD" ? repo.branch : undefined;
+    const initialPlan: PlanRecord = {
+      status: "planning",
+      policy: planPolicyFor(effective.config),
+      requireApproval: requirePlanApprovalFor(effective.config),
+      requirePlanReview: requirePlanReviewFor(effective.config),
+      maxPlanReviewRounds:
+        effective.config.plan.maxPlanReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
+      currentVersion: 0,
+      revisions: [],
+      reviews: [],
+    };
+
+    const briefMarkdown = renderBriefMarkdown(
+      title,
+      {
+        goal,
+        taskKind: params.taskKind,
+        extraContext: params.extraContext,
+      },
+      { worktree: false },
+    );
+    const planMarkdown = renderPlanMarkdown(title, initialPlan);
+
+    if (target.engine === "agy") {
+      const agyModel: AgyModelTier = target.agyModel ?? "inherit";
+      const explicitModel = params.model?.trim();
+      const model = explicitModel || agyModel;
+      const modelSource = explicitModel ? "explicit" : target.modelSource;
+      const initialRun: RunRecord = {
+        runNumber: 1,
+        kind: "stage",
+        stage: "plan",
+        engine: "agy",
+        startedAt: now,
+        status: "running",
+        model,
+        modelSource,
+        agyModel,
+        usage: zeroUsage(),
+        toolCallCount: 0,
+        toolErrorCount: 0,
+      };
+      const task: TaskRecord = {
+        taskId,
+        title,
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+        cwd,
+        projectId: project.projectId,
+        projectName: project.projectName,
+        projectRoot: project.projectRoot,
+        worktree: false,
+        baseBranch,
+        repoRoot: repo.repoRoot,
+        isGitRepo: repo.isGitRepo,
+        baseCommit: repo.headCommit,
+        engine: "agy",
+        model,
+        modelSource,
+        agyModel,
+        activeStage: "plan",
+        stageBaseStatus: "planning",
+        toolProfile: "read_only",
+        tools: PROFILE_TOOLS.read_only,
+        isolateContext,
+        keepProjectContext: false,
+        sessionDir: this.store.sessionsDir(taskId, project.projectId),
+        taskKind: params.taskKind ?? "feature",
+        allowedFiles: [],
+        forbiddenFiles: [],
+        overlapWarnings: [],
+        maxPmqaRounds: effective.config.review.pmqa.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
+        maxSecurityRounds:
+          effective.config.review.security.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
+        runs: [initialRun],
+        reviews: [],
+        plan: initialPlan,
+      };
+      this.store.createTask(task, briefMarkdown);
+      this.store.writePlanMarkdown(taskId, planMarkdown, project.projectId);
+      this.store.appendEvent(
+        taskId,
+        {
+          seq: Date.now(),
+          timestamp: now,
+          kind: "system",
+          runNumber: 1,
+          stage: "plan",
+          engine: "agy",
+          message: `Opened host-managed AGY planning task (stage: plan, model: ${model}) in ${cwd}`,
+        },
+        project.projectId,
+      );
+      const created = this.store.getTask(taskId, project.projectId)!;
+      const lastRun = created.runs[0];
+      return {
+        task: created,
+        lastRun,
+        workdir: cwd,
+        agyExecution: buildAgyExecutionContext(created, lastRun),
+        planGate: evaluatePlanGate(created, effective.config),
+      };
+    }
+
+    const cliEngine: CliEngine = target.engine;
+    const model = target.model ?? this.fallbackAutoModel(cliEngine);
+    const task: TaskRecord = {
+      taskId,
+      title,
+      status: "planning",
+      createdAt: now,
+      updatedAt: now,
+      cwd,
+      projectId: project.projectId,
+      projectName: project.projectName,
+      projectRoot: project.projectRoot,
+      worktree: false,
+      baseBranch,
+      repoRoot: repo.repoRoot,
+      isGitRepo: repo.isGitRepo,
+      baseCommit: repo.headCommit,
+      engine: cliEngine,
+      model,
+      modelSource: target.modelSource,
+      activeStage: "plan",
+      stageBaseStatus: "planning",
+      toolProfile: "read_only",
+      tools: PROFILE_TOOLS.read_only,
+      thinking: target.thinking,
+      isolateContext,
+      keepProjectContext: false,
+      sessionDir: this.store.sessionsDir(taskId, project.projectId),
+      taskKind: params.taskKind ?? "feature",
+      allowedFiles: [],
+      forbiddenFiles: [],
+      overlapWarnings: [],
+      maxPmqaRounds: effective.config.review.pmqa.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
+      maxSecurityRounds:
+        effective.config.review.security.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
+      runs: [],
+      reviews: [],
+      plan: initialPlan,
+    };
+
+    this.store.createTask(task, briefMarkdown);
+    this.store.writePlanMarkdown(taskId, planMarkdown, project.projectId);
+
+    const stageSessionDir = path.join(task.sessionDir, "stage-plan-run-1");
+    fs.mkdirSync(stageSessionDir, { recursive: true });
+
+    const prompt = [
+      briefMarkdown,
+      "",
+      "You are in the read-only Planning stage for this task. Inspect the repository without modifying files and produce a complete, concrete implementation plan covering:",
+      "- Summary and recommended worker tier ('small' or 'large' with concise tierReason)",
+      "- Ordered implementation steps with target files",
+      "- Allowed files and forbidden files",
+      "- Interface/behavior contract, acceptance criteria, and verificationCommand",
+      "- Key design decisions, risks, and open questions (plus a self-check summary).",
+    ].join("\n");
+
+    const proc = this.guardSpawn(
+      task,
+      () =>
+        this.spawnRun(task, {
+          kind: "stage",
+          stage: "plan",
+          engine: cliEngine,
+          prompt,
+          model,
+          modelSource: target.modelSource,
+          thinking: target.thinking,
+          maxRuntimeSeconds: params.maxRuntimeSeconds ?? 1800,
+          priorStatus: "planning",
+          stageSessionDir,
+          isolateContext,
+          keepProjectContext: false,
+        }),
+      { stage: "plan", engine: cliEngine, priorStatus: "planning" },
+    );
+
+    const finalTask =
+      params.wait === false
+        ? this.store.getTask(taskId, project.projectId)!
+        : await this.awaitWithTimeout(
+            taskId,
+            proc.completionPromise,
+            params.waitTimeoutSeconds ?? 300,
+            project.projectId,
+          );
+    return {
+      task: finalTask,
+      lastRun: finalTask.runs[finalTask.runs.length - 1],
+      workdir: cwd,
+      planGate: evaluatePlanGate(finalTask, effective.config),
+    };
+  }
+
+  /**
+   * Record a new drafted/revised plan revision (`v1`, `v2`, ...) on a planning
+   * task, auto-settling any active AGY `plan` stage run and invalidating any
+   * prior approval/review on older versions.
+   */
+  recordPlan(params: RecordPlanParams): {
+    task: TaskRecord;
+    plan: PlanRecord;
+    spec: PlanSpec;
+    planGate: PlanGateSummary;
+  } {
+    const existing = this.assertTaskInProject(params.taskId, params);
+    if (this.active.has(this.activeKey(existing.projectId, existing.taskId))) {
+      throw new Error(
+        `Cannot record plan while task "${params.taskId}" has an active running process. Wait for it to finish or stop it first.`,
+      );
+    }
+    if (existing.plan?.frozenAt) {
+      throw new Error(
+        `Cannot record plan for task "${params.taskId}": plan v${existing.plan.currentVersion} is already frozen at ${existing.plan.frozenAt}.`,
+      );
+    }
+
+    const latestRun = existing.runs[existing.runs.length - 1];
+    const matchingActiveAgyPlan =
+      existing.status === "running" &&
+      latestRun?.kind === "stage" &&
+      latestRun.engine === "agy" &&
+      latestRun.status === "running" &&
+      latestRun.stage === "plan";
+
+    if (existing.status === "running" && !matchingActiveAgyPlan) {
+      throw new Error(
+        `Cannot record plan while task "${params.taskId}" is running (${existing.activeStage ?? "implement"}). Settle or stop the running stage first.`,
+      );
+    }
+
+    const baseStatus = matchingActiveAgyPlan
+      ? (existing.stageBaseStatus ?? existing.status)
+      : existing.status;
+    if (baseStatus !== "planning") {
+      throw new Error(
+        `Cannot record plan for task "${params.taskId}": task status is "${baseStatus}", expected "planning".`,
+      );
+    }
+
+    const cleanTierReason = sanitizeTierReason(params.tierReason);
+    if (!cleanTierReason) {
+      throw new Error("tierReason must be a non-empty string.");
+    }
+
+    const summary = params.summary.trim();
+    const contract = params.contract.trim();
+    if (!summary) throw new Error("summary must be a non-empty string.");
+    if (!contract) throw new Error("contract must be a non-empty string.");
+
+    const usedRunNumbers = new Set(
+      (existing.plan?.revisions ?? [])
+        .map((r) => r.runNumber)
+        .filter((n): n is number => n !== undefined),
+    );
+    const linkedRunNumber = this.resolveLinkedRunNumber(existing, {
+      explicitRunNumber: params.runNumber,
+      matchingActiveAgyRun: matchingActiveAgyPlan,
+      latestRun,
+      expectedStage: "plan",
+      usedRunNumbers,
+      targetLabel: "plan revision",
+      rejectReusedExplicit: true,
+    });
+    const linkedRun =
+      linkedRunNumber !== undefined
+        ? existing.runs.find((r) => r.runNumber === linkedRunNumber)
+        : undefined;
+
+    const effective = loadEffectiveConfig(this.store.dataDir, existing.repoRoot);
+    const previousRevisions = existing.plan?.revisions ?? [];
+    const previousSpec = previousRevisions[previousRevisions.length - 1];
+    const resolvedGoal =
+      params.goal?.trim() ||
+      previousSpec?.goal ||
+      extractGoalFromBrief(this.store.readBrief(existing.taskId, existing.projectId)) ||
+      existing.title;
+
+    const plannerEngine = params.plannerEngine ?? linkedRun?.engine;
+    const plannerModel = params.plannerModel?.trim() || linkedRun?.model;
+    const now = new Date().toISOString();
+    const nextVersion = (existing.plan?.currentVersion ?? 0) + 1;
+
+    const spec: PlanSpec = {
+      version: nextVersion,
+      summary,
+      recommendedTier: params.recommendedTier,
+      tierReason: cleanTierReason,
+      goal: resolvedGoal,
+      taskKind: params.taskKind ?? previousSpec?.taskKind ?? existing.taskKind,
+      steps: params.steps.map((step) => ({
+        title: step.title.trim(),
+        description: step.description.trim(),
+        ...(step.files && step.files.length > 0 ? { files: step.files } : {}),
+      })),
+      allowedFiles: params.allowedFiles ?? [],
+      forbiddenFiles: params.forbiddenFiles ?? [],
+      contract,
+      acceptanceCriteria: params.acceptanceCriteria,
+      ...(params.verificationCommand?.trim()
+        ? { verificationCommand: params.verificationCommand.trim() }
+        : {}),
+      ...(params.risks && params.risks.length > 0 ? { risks: params.risks } : {}),
+      ...(params.openQuestions && params.openQuestions.length > 0
+        ? { openQuestions: params.openQuestions }
+        : {}),
+      ...(params.designDecisions && params.designDecisions.length > 0
+        ? { designDecisions: params.designDecisions }
+        : {}),
+      ...(params.extraContext?.trim() ? { extraContext: params.extraContext.trim() } : {}),
+      ...(plannerEngine ? { plannerEngine } : {}),
+      ...(plannerModel ? { plannerModel } : {}),
+      ...(linkedRunNumber !== undefined ? { runNumber: linkedRunNumber } : {}),
+      createdAt: now,
+      ...(params.selfCheckSummary?.trim()
+        ? { selfCheckSummary: params.selfCheckSummary.trim() }
+        : {}),
+    };
+
+    const updated = this.store.updateTask(
+      existing.taskId,
+      (task) => {
+        if (matchingActiveAgyPlan) {
+          const run = task.runs[task.runs.length - 1];
+          if (run && run.status === "running") {
+            run.status = "completed";
+            run.endedAt = now;
+            if (params.plannerModel?.trim()) {
+              run.model = params.plannerModel.trim();
+            }
+            if (!run.finalResponse) {
+              run.finalResponse = summary;
+            }
+          }
+          task.status = "planning";
+          task.activeStage = undefined;
+          task.stageBaseStatus = undefined;
+          task.lastError = undefined;
+        }
+
+        const plan: PlanRecord = task.plan ?? {
+          status: "planning",
+          policy: planPolicyFor(effective.config),
+          requireApproval: requirePlanApprovalFor(effective.config),
+          requirePlanReview: requirePlanReviewFor(effective.config),
+          maxPlanReviewRounds:
+            effective.config.plan.maxPlanReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
+          currentVersion: 0,
+          revisions: [],
+          reviews: [],
+        };
+        plan.currentVersion = nextVersion;
+        plan.revisions.push(spec);
+        plan.status = "drafted";
+        plan.approval = undefined;
+        task.plan = plan;
+
+        task.allowedFiles = [...spec.allowedFiles];
+        task.forbiddenFiles = [...spec.forbiddenFiles];
+        task.verificationCommand = spec.verificationCommand;
+        if (spec.taskKind) task.taskKind = spec.taskKind;
+        task.modelTier = spec.recommendedTier;
+        task.tierReason = spec.tierReason;
+      },
+      existing.projectId,
+    );
+
+    this.store.writePlanMarkdown(
+      updated.taskId,
+      renderPlanMarkdown(updated.title, updated.plan!),
+      updated.projectId,
+    );
+
+    if (matchingActiveAgyPlan && latestRun) {
+      this.store.appendEvent(
+        updated.taskId,
+        {
+          seq: Date.now(),
+          timestamp: now,
+          kind: "system",
+          runNumber: latestRun.runNumber,
+          stage: "plan",
+          engine: "agy",
+          message: `Stage "plan" run #${latestRun.runNumber} (agy) completed via Plan v${nextVersion}`,
+        },
+        updated.projectId,
+      );
+    }
+
+    this.store.appendEvent(
+      updated.taskId,
+      {
+        seq: Date.now() + 1,
+        timestamp: now,
+        kind: "system",
+        ...(linkedRunNumber !== undefined ? { runNumber: linkedRunNumber } : {}),
+        stage: "plan",
+        ...(plannerEngine ? { engine: plannerEngine } : {}),
+        message: `Recorded Plan v${nextVersion} (recommended tier: ${spec.recommendedTier})`,
+      },
+      updated.projectId,
+    );
+
+    return {
+      task: updated,
+      plan: updated.plan!,
+      spec,
+      planGate: evaluatePlanGate(updated, effective.config),
+    };
+  }
+
+  /**
+   * Record an independent read-only Plan Review (`CARD_REVIEW`) round against
+   * the current plan revision. Auto-settles any active AGY `plan_review` stage run.
+   */
+  recordPlanReview(params: RecordPlanReviewParams): {
+    task: TaskRecord;
+    plan: PlanRecord;
+    planGate: PlanGateSummary;
+    circuitBreakerHit: boolean;
+  } {
+    const existing = this.assertTaskInProject(params.taskId, params);
+    if (this.active.has(this.activeKey(existing.projectId, existing.taskId))) {
+      throw new Error(
+        `Cannot record Plan Review while task "${params.taskId}" has an active running process. Wait for it to finish or stop it first.`,
+      );
+    }
+    if (!existing.plan || existing.plan.currentVersion <= 0) {
+      throw new Error(
+        `Cannot record Plan Review for task "${params.taskId}": no plan revision has been recorded yet. Call pilot_record_plan first.`,
+      );
+    }
+    if (existing.plan.frozenAt) {
+      throw new Error(
+        `Cannot record Plan Review for task "${params.taskId}": plan v${existing.plan.currentVersion} is already frozen at ${existing.plan.frozenAt}.`,
+      );
+    }
+
+    const latestRun = existing.runs[existing.runs.length - 1];
+    const matchingActiveAgyPlanReview =
+      existing.status === "running" &&
+      latestRun?.kind === "stage" &&
+      latestRun.engine === "agy" &&
+      latestRun.status === "running" &&
+      latestRun.stage === "plan_review";
+
+    if (existing.status === "running" && !matchingActiveAgyPlanReview) {
+      throw new Error(
+        `Cannot record Plan Review while task "${params.taskId}" is running (${existing.activeStage ?? "implement"}). Settle or stop the running stage first.`,
+      );
+    }
+
+    validatePlanReviewInput({
+      verdict: params.verdict,
+      findings: params.findings,
+      nonBlocking: params.nonBlocking,
+    });
+
+    const usedRunNumbers = new Set(
+      existing.plan.reviews
+        .map((r) => r.runNumber)
+        .filter((n): n is number => n !== undefined),
+    );
+    const linkedRunNumber = this.resolveLinkedRunNumber(existing, {
+      explicitRunNumber: params.runNumber,
+      matchingActiveAgyRun: matchingActiveAgyPlanReview,
+      latestRun,
+      expectedStage: "plan_review",
+      usedRunNumbers,
+      targetLabel: "plan review round",
+      rejectReusedExplicit: true,
+    });
+    const linkedRun =
+      linkedRunNumber !== undefined
+        ? existing.runs.find((r) => r.runNumber === linkedRunNumber)
+        : undefined;
+
+    const effective = loadEffectiveConfig(this.store.dataDir, existing.repoRoot);
+    const requireApproval = requirePlanApprovalFor(effective.config);
+    const reviewerEngine = params.reviewerEngine ?? linkedRun?.engine;
+    const reviewerModel = params.reviewerModel?.trim() || linkedRun?.model;
+    const now = new Date().toISOString();
+    const summary = params.summary.trim();
+
+    const updated = this.store.updateTask(
+      existing.taskId,
+      (task) => {
+        if (matchingActiveAgyPlanReview) {
+          const run = task.runs[task.runs.length - 1];
+          if (run && run.status === "running") {
+            run.status = "completed";
+            run.endedAt = now;
+            if (params.reviewerModel?.trim()) {
+              run.model = params.reviewerModel.trim();
+            }
+            if (!run.finalResponse) {
+              run.finalResponse = summary;
+            }
+          }
+          const restoredStatus =
+            task.stageBaseStatus && task.stageBaseStatus !== "running"
+              ? task.stageBaseStatus
+              : "planning";
+          task.status = restoredStatus;
+          task.activeStage = undefined;
+          task.stageBaseStatus = undefined;
+          if (restoredStatus === "planning" || restoredStatus === "completed") {
+            task.lastError = undefined;
+          }
+        }
+
+        const plan = task.plan!;
+        const roundNumber = plan.reviews.length + 1;
+        const round: PlanReviewRound = {
+          round: roundNumber,
+          planVersion: plan.currentVersion,
+          verdict: params.verdict,
+          recordedAt: now,
+          summary,
+          findings: params.findings ?? [],
+          nonBlocking: params.nonBlocking ?? [],
+          ...(params.dispositions && params.dispositions.length > 0
+            ? { dispositions: params.dispositions }
+            : {}),
+          ...(reviewerEngine ? { reviewerEngine } : {}),
+          ...(reviewerModel ? { reviewerModel } : {}),
+          ...(linkedRunNumber !== undefined ? { runNumber: linkedRunNumber } : {}),
+        };
+        plan.reviews.push(round);
+
+        if (params.verdict === "FAIL") {
+          plan.status = "review_failed";
+          plan.approval = undefined;
+        } else if (
+          plan.approval?.status === "rejected" &&
+          plan.approval.planVersion === plan.currentVersion
+        ) {
+          plan.status = "drafted";
+        } else if (!requireApproval) {
+          plan.status = "approved";
+          plan.approval = {
+            status: "approved",
+            decidedAt: now,
+            planVersion: plan.currentVersion,
+            approvedBy: "auto",
+            note: "Auto-approved after Plan Review PASS (requireApproval=false)",
+          };
+        } else {
+          plan.status = "reviewed";
+        }
+      },
+      existing.projectId,
+    );
+
+    this.store.writePlanMarkdown(
+      updated.taskId,
+      renderPlanMarkdown(updated.title, updated.plan!),
+      updated.projectId,
+    );
+
+    const latestRound = updated.plan!.reviews[updated.plan!.reviews.length - 1];
+    if (matchingActiveAgyPlanReview && latestRun) {
+      this.store.appendEvent(
+        updated.taskId,
+        {
+          seq: Date.now(),
+          timestamp: now,
+          kind: "system",
+          runNumber: latestRun.runNumber,
+          stage: "plan_review",
+          engine: "agy",
+          message: `Stage "plan_review" run #${latestRun.runNumber} (agy) completed via Plan Review (${params.verdict})`,
+        },
+        updated.projectId,
+      );
+    }
+
+    this.store.appendEvent(
+      updated.taskId,
+      {
+        seq: Date.now() + 1,
+        timestamp: now,
+        kind: "system",
+        ...(linkedRunNumber !== undefined ? { runNumber: linkedRunNumber } : {}),
+        stage: "plan_review",
+        ...(reviewerEngine ? { engine: reviewerEngine } : {}),
+        isError: params.verdict === "FAIL",
+        message: `Plan Review round #${latestRound.round} (Plan v${latestRound.planVersion}): ${params.verdict}`,
+      },
+      updated.projectId,
+    );
+
+    const planGate = evaluatePlanGate(updated, effective.config);
+    return {
+      task: updated,
+      plan: updated.plan!,
+      planGate,
+      circuitBreakerHit: planGate.circuitBreakerHit,
+    };
+  }
+
+  /**
+   * Record the user's explicit Intake Gate confirmation (`approve` or `reject`)
+   * on the current plan revision.
+   */
+  approvePlan(params: ApprovePlanParams): {
+    task: TaskRecord;
+    plan: PlanRecord;
+    planGate: PlanGateSummary;
+  } {
+    const existing = this.assertTaskInProject(params.taskId, params);
+    if (
+      this.active.has(this.activeKey(existing.projectId, existing.taskId)) ||
+      existing.status === "running"
+    ) {
+      throw new Error(
+        `Cannot ${params.decision} plan while task "${params.taskId}" is running (${existing.activeStage ?? "plan"}). Wait for it to settle or stop it first.`,
+      );
+    }
+    if (!existing.plan || existing.plan.currentVersion <= 0) {
+      throw new Error(
+        `Cannot ${params.decision} plan for task "${params.taskId}": no plan revision has been recorded yet.`,
+      );
+    }
+    if (existing.plan.frozenAt) {
+      throw new Error(
+        `Cannot ${params.decision} plan for task "${params.taskId}": plan v${existing.plan.currentVersion} is already frozen at ${existing.plan.frozenAt}.`,
+      );
+    }
+    if (params.planVersion !== undefined && params.planVersion !== existing.plan.currentVersion) {
+      throw new Error(
+        `Plan version mismatch: expected v${params.planVersion}, current is v${existing.plan.currentVersion}. Refresh and review the latest plan first.`,
+      );
+    }
+
+    const effective = loadEffectiveConfig(this.store.dataDir, existing.repoRoot);
+    const currentGate = evaluatePlanGate(existing, effective.config);
+    const note = params.note?.trim() || undefined;
+
+    if (params.decision === "approve" && currentGate.requirePlanReview && !currentGate.planReviewPassed) {
+      if (currentGate.circuitBreakerHit) {
+        if (params.overrideCircuitBreaker !== true) {
+          throw new Error(
+            `Plan Review circuit breaker hit (${currentGate.reviewFailCount}/${currentGate.maxPlanReviewRounds} failed rounds). Pass overrideCircuitBreaker=true with a non-empty note to override, or revise the plan.`,
+          );
+        }
+        if (!note) {
+          throw new Error(
+            "Overriding the Plan Review circuit breaker requires a non-empty note documenting the rationale.",
+          );
+        }
+      } else {
+        throw new Error(
+          `Cannot approve Plan v${currentGate.currentVersion}: Plan Review must pass first (${currentGate.nextAction}).`,
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const updated = this.store.updateTask(
+      existing.taskId,
+      (task) => {
+        const plan = task.plan!;
+        plan.approval = {
+          status: params.decision === "approve" ? "approved" : "rejected",
+          decidedAt: now,
+          planVersion: plan.currentVersion,
+          ...(note ? { note } : {}),
+          approvedBy: "user",
+        };
+        plan.status = params.decision === "approve" ? "approved" : "drafted";
+      },
+      existing.projectId,
+    );
+
+    this.store.writePlanMarkdown(
+      updated.taskId,
+      renderPlanMarkdown(updated.title, updated.plan!),
+      updated.projectId,
+    );
+
+    this.store.appendEvent(
+      updated.taskId,
+      {
+        seq: Date.now(),
+        timestamp: now,
+        kind: "system",
+        stage: "plan",
+        message:
+          params.decision === "approve"
+            ? `User approved Plan v${updated.plan!.currentVersion}${note ? `: ${note.slice(0, 240)}` : ""}`
+            : `User requested revision for Plan v${updated.plan!.currentVersion}${note ? `: ${note.slice(0, 240)}` : ""}`,
+      },
+      updated.projectId,
+    );
+
+    return {
+      task: updated,
+      plan: updated.plan!,
+      planGate: evaluatePlanGate(updated, effective.config),
+    };
+  }
+
+  async dispatch(params: DispatchParams): Promise<TaskRecord> {
+    if (!path.isAbsolute(params.cwd.trim())) {
+      throw new Error("cwd must be an absolute path inside the project.");
+    }
+    const cwd = canonicalizeExistingPath(path.resolve(params.cwd.trim()));
+    const project = resolveProject(cwd);
     const repo = inspectRepo(cwd);
     const effective = loadEffectiveConfig(this.store.dataDir, repo.repoRoot);
     const toolProfile: ToolProfile = params.toolProfile ?? "code";
@@ -477,6 +1383,370 @@ export class AgentRunner {
       );
     }
 
+    // Branch A: Promote an approved planning task onto an isolated worktree (1 Task = 1 Card).
+    if (params.taskId !== undefined) {
+      const existing = this.assertTaskInProject(params.taskId, { cwd });
+      if (
+        this.active.has(this.activeKey(existing.projectId, existing.taskId)) ||
+        existing.status === "running"
+      ) {
+        throw new Error(
+          `Task "${params.taskId}" is currently running (${existing.activeStage ?? "plan"}). Settle or stop it before dispatching execution.`,
+        );
+      }
+      if (existing.status !== "planning" || !existing.plan) {
+        throw new Error(
+          `Task "${params.taskId}" cannot be promoted from a plan (status: ${existing.status}).`,
+        );
+      }
+      if (existing.plan.frozenAt) {
+        throw new Error(
+          `Plan for task "${params.taskId}" is already frozen at ${existing.plan.frozenAt}.`,
+        );
+      }
+
+      const planGate = evaluatePlanGate(existing, effective.config);
+      if (!planGate.readyForExecution) {
+        throw new Error(planGate.nextAction);
+      }
+
+      const spec =
+        existing.plan.revisions.find((r) => r.version === existing.plan!.currentVersion) ??
+        existing.plan.revisions[existing.plan.revisions.length - 1];
+      if (!spec) {
+        throw new Error(`Task "${params.taskId}" has no recorded plan revision.`);
+      }
+
+      if (!isReadOnly && spec.recommendedTier === "large" && params.tier !== undefined && params.tier !== "large") {
+        throw new Error(
+          `Cannot downgrade approved Plan v${spec.version} recommendedTier from "large" to "${params.tier}" during pilot_dispatch(taskId). Revise the plan via pilot_record_plan and re-approve instead.`,
+        );
+      }
+      const resolvedTier: ModelTier = isReadOnly
+        ? (params.tier ?? "research")
+        : (params.tier ?? spec.recommendedTier);
+      const tierReason =
+        sanitizeTierReason(params.tierReason) ?? sanitizeTierReason(spec.tierReason);
+      const target = resolveExecutionTarget({
+        explicitEngine: params.engine,
+        explicitModel: params.model,
+        explicitThinking: params.thinking,
+        tier: resolvedTier,
+        effective,
+        fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
+      });
+
+      const sameStringList = (a?: string[], b?: string[]): boolean => {
+        const na = (a ?? []).map((item) => item.trim());
+        const nb = (b ?? []).map((item) => item.trim());
+        return na.length === nb.length && na.every((item, idx) => item === nb[idx]);
+      };
+      const contractConflicts: string[] = [];
+      const approvedTaskKind = spec.taskKind ?? existing.taskKind;
+      if (params.brief?.goal !== undefined && params.brief.goal.trim() !== spec.goal.trim()) {
+        contractConflicts.push("goal");
+      }
+      if (
+        params.brief?.taskKind !== undefined &&
+        approvedTaskKind !== undefined &&
+        params.brief.taskKind !== approvedTaskKind
+      ) {
+        contractConflicts.push("taskKind");
+      }
+      if (
+        params.brief?.allowedFiles !== undefined &&
+        !sameStringList(params.brief.allowedFiles, spec.allowedFiles)
+      ) {
+        contractConflicts.push("allowedFiles");
+      }
+      if (
+        params.brief?.forbiddenFiles !== undefined &&
+        !sameStringList(params.brief.forbiddenFiles, spec.forbiddenFiles)
+      ) {
+        contractConflicts.push("forbiddenFiles");
+      }
+      if (
+        params.brief?.contract !== undefined &&
+        params.brief.contract.trim() !== spec.contract.trim()
+      ) {
+        contractConflicts.push("contract");
+      }
+      if (
+        params.brief?.acceptanceCriteria !== undefined &&
+        !sameStringList(params.brief.acceptanceCriteria, spec.acceptanceCriteria)
+      ) {
+        contractConflicts.push("acceptanceCriteria");
+      }
+      if (
+        params.brief?.verificationCommand !== undefined &&
+        (params.brief.verificationCommand.trim() || undefined) !==
+          (spec.verificationCommand?.trim() || undefined)
+      ) {
+        contractConflicts.push("verificationCommand");
+      }
+      if (contractConflicts.length > 0) {
+        throw new Error(
+          `Cannot override approved Plan v${spec.version} contract field(s) (${contractConflicts.join(", ")}) during pilot_dispatch(taskId). Revise the plan via pilot_record_plan and re-approve instead.`,
+        );
+      }
+
+      const resolvedTaskKind = params.brief?.taskKind ?? approvedTaskKind;
+      if (!isReadOnly && resolvedTaskKind === "research") {
+        throw new Error(
+          'Cannot dispatch write-capable worktree execution with taskKind "research"; use toolProfile "read_only" or a write taskKind.',
+        );
+      }
+
+      const title = params.title?.trim() || existing.title;
+      const allowedFiles = spec.allowedFiles ?? [];
+      const forbiddenFiles = spec.forbiddenFiles ?? [];
+      const finalBrief: BriefInput = {
+        goal: spec.goal,
+        taskKind: resolvedTaskKind,
+        allowedFiles,
+        forbiddenFiles,
+        contract: spec.contract,
+        acceptanceCriteria: spec.acceptanceCriteria,
+        verificationCommand: spec.verificationCommand,
+        extraContext: params.brief?.extraContext?.trim() || spec.extraContext,
+      };
+
+      const overlapWarnings = findOverlappingActiveTasks(
+        this.store.listTasks(project.projectId),
+        repo.repoRoot,
+        cwd,
+        allowedFiles,
+        useWorktree,
+      );
+
+      let worktreePath: string | undefined;
+      let branch: string | undefined;
+      if (useWorktree && repo.repoRoot && repo.headCommit) {
+        const wt = createWorktree(
+          repo.repoRoot,
+          repo.headCommit,
+          existing.taskId,
+          this.store.projectWorktreesRoot(project.projectId),
+        );
+        worktreePath = wt.worktreePath;
+        branch = wt.branch;
+      }
+
+      const tools = resolveToolsArg(toolProfile, params.customTools);
+      const isolateContext =
+        params.isolateContext ?? effective.config.defaults.isolateContext;
+      const keepProjectContext = Boolean(params.keepProjectContext);
+      const now = new Date().toISOString();
+      const baseBranch = repo.branch && repo.branch !== "HEAD" ? repo.branch : undefined;
+      const initialStage: RunStage = isReadOnly ? "research" : "implement";
+
+      const briefMarkdown = renderBriefMarkdown(title, finalBrief, {
+        worktree: useWorktree,
+        branch,
+        baseBranch,
+        tier: target.tier,
+        tierReason,
+        planVersion: spec.version,
+      });
+
+      fs.writeFileSync(
+        this.store.briefPath(existing.taskId, existing.projectId),
+        briefMarkdown,
+        "utf8",
+      );
+
+      if (target.engine === "agy") {
+        const agyModel: AgyModelTier = target.agyModel ?? "inherit";
+        const explicitModel = params.model?.trim();
+        const model = explicitModel || agyModel;
+        const modelSource = explicitModel ? "explicit" : target.modelSource;
+        const runNumber = existing.runs.length + 1;
+        const updated = this.store.updateTask(
+          existing.taskId,
+          (t) => {
+            t.title = title;
+            t.cwd = cwd;
+            t.status = "running";
+            t.worktree = useWorktree;
+            t.worktreePath = worktreePath;
+            t.branch = branch;
+            t.baseBranch = baseBranch;
+            t.repoRoot = repo.repoRoot;
+            t.isGitRepo = repo.isGitRepo;
+            t.baseCommit = repo.headCommit;
+            t.engine = "agy";
+            t.model = model;
+            t.modelTier = target.tier;
+            t.tierReason = tierReason;
+            t.modelSource = modelSource;
+            t.agyModel = agyModel;
+            t.thinking = undefined;
+            t.activeStage = initialStage;
+            t.stageBaseStatus = undefined;
+            t.toolProfile = toolProfile;
+            t.tools = tools;
+            t.isolateContext = isolateContext;
+            t.keepProjectContext = keepProjectContext;
+            t.taskKind = finalBrief.taskKind ?? t.taskKind;
+            t.allowedFiles = allowedFiles;
+            t.forbiddenFiles = forbiddenFiles;
+            t.verificationCommand = finalBrief.verificationCommand;
+            t.overlapWarnings = overlapWarnings;
+            t.maxPmqaRounds =
+              params.maxPmqaRounds ??
+              params.maxReviewRounds ??
+              t.maxPmqaRounds ??
+              effective.config.review.pmqa.maxRounds ??
+              DEFAULT_MAX_REVIEW_ROUNDS;
+            t.maxSecurityRounds =
+              params.maxSecurityRounds ??
+              params.maxReviewRounds ??
+              t.maxSecurityRounds ??
+              effective.config.review.security.maxRounds ??
+              DEFAULT_MAX_REVIEW_ROUNDS;
+            t.lastError = undefined;
+            t.blocked = undefined;
+            if (t.plan) {
+              t.plan.frozenAt = now;
+            }
+            t.runs.push({
+              runNumber,
+              kind: "dispatch",
+              stage: initialStage,
+              engine: "agy",
+              startedAt: now,
+              status: "running",
+              model,
+              modelTier: target.tier,
+              modelSource,
+              agyModel,
+              usage: zeroUsage(),
+              toolCallCount: 0,
+              toolErrorCount: 0,
+            });
+          },
+          existing.projectId,
+        );
+        this.store.writePlanMarkdown(
+          updated.taskId,
+          renderPlanMarkdown(updated.title, updated.plan!),
+          updated.projectId,
+        );
+        const workdir = worktreePath ?? cwd;
+        this.store.appendEvent(
+          updated.taskId,
+          {
+            seq: Date.now(),
+            timestamp: now,
+            kind: "system",
+            runNumber,
+            stage: initialStage,
+            engine: "agy",
+            message: `Frozen Plan v${spec.version} and opened host-managed AGY implementation (stage: ${initialStage}, model: ${model}) in ${workdir}`,
+          },
+          updated.projectId,
+        );
+        return updated;
+      }
+
+      const cliEngine: CliEngine = target.engine;
+      const model = target.model ?? this.fallbackAutoModel(cliEngine);
+      const updated = this.store.updateTask(
+        existing.taskId,
+        (t) => {
+          t.title = title;
+          t.cwd = cwd;
+          t.worktree = useWorktree;
+          t.worktreePath = worktreePath;
+          t.branch = branch;
+          t.baseBranch = baseBranch;
+          t.repoRoot = repo.repoRoot;
+          t.isGitRepo = repo.isGitRepo;
+          t.baseCommit = repo.headCommit;
+          t.engine = cliEngine;
+          t.model = model;
+          t.modelTier = target.tier;
+          t.tierReason = tierReason;
+          t.modelSource = target.modelSource;
+          t.agyModel = undefined;
+          t.thinking = target.thinking;
+          t.stageBaseStatus = undefined;
+          t.toolProfile = toolProfile;
+          t.tools = tools;
+          t.isolateContext = isolateContext;
+          t.keepProjectContext = keepProjectContext;
+          t.taskKind = finalBrief.taskKind ?? t.taskKind;
+          t.allowedFiles = allowedFiles;
+          t.forbiddenFiles = forbiddenFiles;
+          t.verificationCommand = finalBrief.verificationCommand;
+          t.overlapWarnings = overlapWarnings;
+          t.maxPmqaRounds =
+            params.maxPmqaRounds ??
+            params.maxReviewRounds ??
+            t.maxPmqaRounds ??
+            effective.config.review.pmqa.maxRounds ??
+            DEFAULT_MAX_REVIEW_ROUNDS;
+          t.maxSecurityRounds =
+            params.maxSecurityRounds ??
+            params.maxReviewRounds ??
+            t.maxSecurityRounds ??
+            effective.config.review.security.maxRounds ??
+            DEFAULT_MAX_REVIEW_ROUNDS;
+          t.lastError = undefined;
+          t.blocked = undefined;
+          if (t.plan) {
+            t.plan.frozenAt = now;
+          }
+        },
+        existing.projectId,
+      );
+      this.store.writePlanMarkdown(
+        updated.taskId,
+        renderPlanMarkdown(updated.title, updated.plan!),
+        updated.projectId,
+      );
+
+      const prompt = [
+        briefMarkdown,
+        "",
+        "Execute the task described above in the current working directory and report the requested summary.",
+      ].join("\n");
+
+      const proc = this.guardSpawn(updated, () =>
+        this.spawnRun(updated, {
+          kind: "dispatch",
+          stage: initialStage,
+          engine: cliEngine,
+          prompt,
+          model,
+          modelTier: target.tier,
+          modelSource: target.modelSource,
+          thinking: target.thinking,
+          maxRuntimeSeconds: params.maxRuntimeSeconds ?? 1800,
+        }),
+      );
+
+      if (params.wait === false) {
+        return this.store.getTask(updated.taskId, existing.projectId)!;
+      }
+      return this.awaitWithTimeout(
+        updated.taskId,
+        proc.completionPromise,
+        params.waitTimeoutSeconds ?? 300,
+        existing.projectId,
+      );
+    }
+
+    // Branch B: Direct dispatch without an existing planning card.
+    const title = params.title?.trim();
+    const goal = params.brief?.goal?.trim();
+    if (!title) {
+      throw new Error("title is required when taskId is omitted.");
+    }
+    if (!goal) {
+      throw new Error("goal is required when taskId is omitted.");
+    }
+
     let resolvedTier: ModelTier;
     if (isReadOnly) {
       resolvedTier = params.tier ?? "research";
@@ -489,12 +1759,47 @@ export class AgentRunner {
       resolvedTier = params.tier;
     }
 
-    const tierReason = params.tierReason
-      ? sanitizeWorkerText(params.tierReason.replace(/[\r\n]+/g, " "), false)
-          .trim()
-          .slice(0, 300) || undefined
-      : undefined;
+    const planPolicy = planPolicyFor(effective.config);
+    const requireApproval = requirePlanApprovalFor(effective.config);
+    const requirePlanReview = requirePlanReviewFor(effective.config);
+    const maxPlanReviewRounds =
+      effective.config.plan.maxPlanReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
 
+    if (!isReadOnly) {
+      if (planPolicy === "required") {
+        throw new Error(
+          'Plan policy is "required": start with pilot_plan, complete Plan Review + User Approval, and promote via pilot_dispatch(taskId, cwd).',
+        );
+      }
+      if (planPolicy === "auto" && resolvedTier === "large") {
+        throw new Error(
+          'Plan policy is "auto" and tier is "large": complex/large write tasks require planning first via pilot_plan -> Plan Review -> User Approval before pilot_dispatch(taskId, cwd).',
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const skippedPlan: PlanRecord = {
+      status: "skipped",
+      policy: planPolicy,
+      requireApproval,
+      requirePlanReview,
+      maxPlanReviewRounds,
+      skipReason:
+        params.planSkipReason?.trim() ||
+        (isReadOnly
+          ? "Read-only inspection task"
+          : planPolicy === "skip"
+            ? "Plan policy is skip"
+            : `Small localized task (${resolvedTier}) under auto plan policy`),
+      skippedAt: now,
+      currentVersion: 0,
+      revisions: [],
+      reviews: [],
+    };
+
+    const taskId = makeTaskId(title);
+    const tierReason = sanitizeTierReason(params.tierReason);
     const target = resolveExecutionTarget({
       explicitEngine: params.engine,
       explicitModel: params.model,
@@ -504,8 +1809,12 @@ export class AgentRunner {
       fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
     });
 
-    const allowedFiles = params.brief.allowedFiles ?? [];
-    const forbiddenFiles = params.brief.forbiddenFiles ?? [];
+    const brief: BriefInput = {
+      ...params.brief,
+      goal,
+    };
+    const allowedFiles = brief.allowedFiles ?? [];
+    const forbiddenFiles = brief.forbiddenFiles ?? [];
     const overlapWarnings = findOverlappingActiveTasks(
       this.store.listTasks(project.projectId),
       repo.repoRoot,
@@ -530,11 +1839,10 @@ export class AgentRunner {
     const tools = resolveToolsArg(toolProfile, params.customTools);
     const isolateContext = params.isolateContext ?? effective.config.defaults.isolateContext;
     const keepProjectContext = Boolean(params.keepProjectContext);
-    const now = new Date().toISOString();
     const baseBranch = repo.branch && repo.branch !== "HEAD" ? repo.branch : undefined;
     const initialStage: RunStage = isReadOnly ? "research" : "implement";
 
-    const briefMarkdown = renderBriefMarkdown(params.title, params.brief, {
+    const briefMarkdown = renderBriefMarkdown(title, brief, {
       worktree: useWorktree,
       branch,
       baseBranch,
@@ -564,7 +1872,7 @@ export class AgentRunner {
       };
       const task: TaskRecord = {
         taskId,
-        title: params.title,
+        title,
         status: "running",
         createdAt: now,
         updatedAt: now,
@@ -591,10 +1899,10 @@ export class AgentRunner {
         isolateContext,
         keepProjectContext,
         sessionDir: this.store.sessionsDir(taskId, project.projectId),
-        taskKind: params.brief.taskKind ?? "feature",
+        taskKind: brief.taskKind ?? "feature",
         allowedFiles,
         forbiddenFiles,
-        verificationCommand: params.brief.verificationCommand,
+        verificationCommand: brief.verificationCommand,
         overlapWarnings,
         maxPmqaRounds:
           params.maxPmqaRounds ??
@@ -608,6 +1916,7 @@ export class AgentRunner {
           DEFAULT_MAX_REVIEW_ROUNDS,
         runs: [initialRun],
         reviews: [],
+        plan: skippedPlan,
       };
       this.store.createTask(task, briefMarkdown);
       const workdir = worktreePath ?? cwd;
@@ -632,7 +1941,7 @@ export class AgentRunner {
 
     const task: TaskRecord = {
       taskId,
-      title: params.title,
+      title,
       status: "running",
       createdAt: now,
       updatedAt: now,
@@ -659,10 +1968,10 @@ export class AgentRunner {
       isolateContext,
       keepProjectContext,
       sessionDir: this.store.sessionsDir(taskId, project.projectId),
-      taskKind: params.brief.taskKind ?? "feature",
+      taskKind: brief.taskKind ?? "feature",
       allowedFiles,
       forbiddenFiles,
-      verificationCommand: params.brief.verificationCommand,
+      verificationCommand: brief.verificationCommand,
       overlapWarnings,
       maxPmqaRounds:
         params.maxPmqaRounds ??
@@ -676,6 +1985,7 @@ export class AgentRunner {
         DEFAULT_MAX_REVIEW_ROUNDS,
       runs: [],
       reviews: [],
+      plan: skippedPlan,
     };
 
     this.store.createTask(task, briefMarkdown);
@@ -719,6 +2029,11 @@ export class AgentRunner {
     ) {
       throw new Error(
         `Task "${params.taskId}" is currently running. Stop it or wait for it to finish before resuming.`,
+      );
+    }
+    if (task.status === "planning") {
+      throw new Error(
+        `Cannot resume task "${params.taskId}" while it is in "planning" status. Complete the Plan Gate and promote via pilot_dispatch(taskId, cwd) first.`,
       );
     }
 
@@ -1030,9 +2345,21 @@ export class AgentRunner {
       );
     }
 
+    if (params.status === "planning") {
+      throw new Error(
+        'Status "planning" cannot be set manually via pilot_update_task; start planning tasks with pilot_plan.',
+      );
+    }
+
     const now = new Date().toISOString();
     const lastRun = existing.runs[existing.runs.length - 1];
-    const attachableStages: readonly RunStage[] = ["pmqa", "security", "plan", "research"];
+    const attachableStages: readonly RunStage[] = [
+      "pmqa",
+      "security",
+      "plan",
+      "plan_review",
+      "research",
+    ];
     const isExplicitAttachableStage =
       params.stage !== undefined &&
       attachableStages.includes(params.stage) &&
@@ -1045,6 +2372,37 @@ export class AgentRunner {
     const isActiveAgyStage =
       lastRun?.kind === "stage" && lastRun.engine === "agy" && lastRun.status === "running";
     const isAttachedStageUpdate = isExplicitAttachableStage || isActiveAgyStage;
+
+    if (existing.status === "planning" && !isAttachedStageUpdate) {
+      if (params.status !== undefined) {
+        throw new Error(
+          `Cannot transition planning task "${params.taskId}" directly to status "${params.status}". Record/review/approve the plan and promote via pilot_dispatch, or pass an attachable stage ('plan' | 'plan_review' | 'research').`,
+        );
+      }
+      const hasRunFields =
+        Boolean(summaryText) ||
+        (typeof finalRespText === "string" && finalRespText.trim().length > 0) ||
+        Boolean(modelText);
+      if (eventMsg && !hasRunFields) {
+        this.store.appendEvent(
+          existing.taskId,
+          {
+            seq: Date.now(),
+            timestamp: now,
+            kind: "system",
+            runNumber: lastRun?.runNumber,
+            stage: lastRun?.stage ?? "plan",
+            engine: lastRun?.engine ?? existing.engine,
+            message: eventMsg,
+          },
+          existing.projectId,
+        );
+        return { task: existing, run: lastRun };
+      }
+      throw new Error(
+        `Cannot apply run updates (summary, finalResponse, or model) to planning task "${params.taskId}" without specifying an attachable stage ('plan' | 'plan_review' | 'research').`,
+      );
+    }
 
     // Case 1: Attached host-managed stage run.
     if (isAttachedStageUpdate) {
@@ -1365,7 +2723,7 @@ export class AgentRunner {
     // Case 3: CLI-managed task with no active AGY stage and no attachable stage.
     if (params.status !== undefined) {
       throw new Error(
-        `Cannot manually override status of CLI-managed task "${params.taskId}" (engine: ${existing.engine}). Pass an attachable stage ('pmqa' | 'security' | 'plan' | 'research') for host stage updates, or omit status to append an eventMessage.`,
+        `Cannot manually override status of CLI-managed task "${params.taskId}" (engine: ${existing.engine}). Pass an attachable stage ('pmqa' | 'security' | 'plan' | 'plan_review' | 'research') for host stage updates, or omit status to append an eventMessage.`,
       );
     }
     if (!eventMsg) {
@@ -1558,6 +2916,11 @@ export class AgentRunner {
         `Cannot record ${review.role} review while task "${taskId}" has an active running process. Wait for it to finish or stop it first.`,
       );
     }
+    if (existing.status === "planning") {
+      throw new Error(
+        `Cannot record ${review.role} review while task "${taskId}" is still in "planning" status. Complete Plan Review + Approval and promote to implementation via pilot_dispatch first.`,
+      );
+    }
 
     const expectedStage: AttachableStage = review.role === "PMQA" ? "pmqa" : "security";
     const latestRun = existing.runs[existing.runs.length - 1];
@@ -1614,32 +2977,19 @@ export class AgentRunner {
     const whitelist = computeDiff(existing).reviewWhitelist;
     validateReviewRecord(existing, effective.config, effectiveReview, whitelist);
 
-    let linkedRunNumber = effectiveReview.runNumber;
-    if (linkedRunNumber !== undefined) {
-      if (!existing.runs.some((r) => r.runNumber === linkedRunNumber)) {
-        throw new Error(
-          `Invalid runNumber ${linkedRunNumber}: task "${taskId}" has no matching run.`,
-        );
-      }
-    } else if (matchingActiveAgyReview && latestRun) {
-      linkedRunNumber = latestRun.runNumber;
-    } else {
-      const usedRunNumbers = new Set(
-        existing.reviews
-          .filter((r) => r.role === effectiveReview.role && r.runNumber !== undefined)
-          .map((r) => r.runNumber as number),
-      );
-      for (let i = existing.runs.length - 1; i >= 0; i -= 1) {
-        const run = existing.runs[i];
-        if (run.kind === "dispatch" || run.kind === "resume") {
-          break;
-        }
-        if (run.stage === expectedStage && !usedRunNumbers.has(run.runNumber)) {
-          linkedRunNumber = run.runNumber;
-          break;
-        }
-      }
-    }
+    const usedRunNumbers = new Set(
+      existing.reviews
+        .filter((r) => r.role === effectiveReview.role && r.runNumber !== undefined)
+        .map((r) => r.runNumber as number),
+    );
+    const linkedRunNumber = this.resolveLinkedRunNumber(existing, {
+      explicitRunNumber: effectiveReview.runNumber,
+      matchingActiveAgyRun: matchingActiveAgyReview,
+      latestRun,
+      expectedStage,
+      usedRunNumbers,
+      targetLabel: `${effectiveReview.role} review round`,
+    });
     if (linkedRunNumber !== undefined) {
       effectiveReview = { ...effectiveReview, runNumber: linkedRunNumber };
     }
@@ -2412,7 +3762,7 @@ export class AgentRunner {
               t.stageBaseStatus = undefined;
 
               if (outcome.status === "completed") {
-                if (restoredStatus === "completed") {
+                if (restoredStatus === "completed" || restoredStatus === "planning") {
                   t.lastError = undefined;
                 }
               } else {

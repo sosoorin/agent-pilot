@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import assert from "node:assert/strict";
@@ -106,6 +107,10 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     const names = toolsRes.tools.map((t) => t.name);
     for (const expected of [
       "pilot_list_engines",
+      "pilot_plan",
+      "pilot_record_plan",
+      "pilot_record_plan_review",
+      "pilot_approve_plan",
       "pilot_dispatch",
       "pilot_resume",
       "pilot_run_stage",
@@ -133,16 +138,32 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       "app_merge_task",
       "app_archive_task",
       "app_archive_completed",
+      "app_approve_plan",
       "app_delete_task",
     ]) {
       assert.ok(names.includes(expected), `Missing tool: ${expected}`);
     }
-    assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 17);
+    assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 21);
     assert.equal(names.includes("pilot_record_review"), false);
-    assert.equal(names.filter((n) => n.startsWith("app_")).length, 12);
+    assert.equal(names.filter((n) => n.startsWith("app_")).length, 13);
 
     // Every model-facing pilot_* task tool REQUIRES a non-empty cwd.
     for (const [tool, args] of [
+      ["pilot_plan", { title: "Plan", goal: "Goal" }],
+      [
+        "pilot_record_plan",
+        {
+          taskId: seededTaskId,
+          summary: "s",
+          recommendedTier: "small",
+          tierReason: "r",
+          steps: [{ title: "Step", description: "Desc" }],
+          contract: "c",
+          acceptanceCriteria: ["a"],
+        },
+      ],
+      ["pilot_record_plan_review", { taskId: seededTaskId, verdict: "PASS", summary: "s" }],
+      ["pilot_approve_plan", { taskId: seededTaskId, decision: "approve" }],
       ["pilot_status", {}],
       ["pilot_resume", { taskId: seededTaskId, message: "m" }],
       ["pilot_run_stage", { taskId: seededTaskId, stage: "pmqa", prompt: "review" }],
@@ -363,6 +384,27 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     // Every remaining pilot_* task tool rejects a cross-project taskId without
     // leaking the other project's metadata, and app_list_tasks honors cwd.
     const crossTaskArgs: Array<[string, Record<string, unknown>]> = [
+      [
+        "pilot_record_plan",
+        {
+          taskId: crossTaskId,
+          cwd: projectRoot,
+          summary: "s",
+          recommendedTier: "small",
+          tierReason: "r",
+          steps: [{ title: "Step", description: "Desc" }],
+          contract: "c",
+          acceptanceCriteria: ["a"],
+        },
+      ],
+      [
+        "pilot_record_plan_review",
+        { taskId: crossTaskId, cwd: projectRoot, verdict: "PASS", summary: "s" },
+      ],
+      [
+        "pilot_approve_plan",
+        { taskId: crossTaskId, cwd: projectRoot, decision: "approve" },
+      ],
       ["pilot_resume", { taskId: crossTaskId, message: "m", cwd: projectRoot }],
       ["pilot_run_stage", { taskId: crossTaskId, stage: "pmqa", prompt: "review", cwd: projectRoot }],
       ["pilot_update_task", { taskId: crossTaskId, eventMessage: "note", cwd: projectRoot }],
@@ -1250,6 +1292,259 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.equal(stageSettlePayload.task?.runCount, 2);
     assert.equal(stageSettlePayload.run?.runNumber, 2);
     assert.equal(stageSettlePayload.run?.finalResponse, "Plan finalized");
+
+    // --- Kander-style Plan Stage wire smoke test (pilot_plan -> pilot_record_plan -> plan_review -> app_approve_plan -> pilot_dispatch(taskId)) ---
+    // Verify pilot_dispatch still enforces title/goal when taskId is omitted.
+    const missingTitleCall = await client.callTool({
+      name: "pilot_dispatch",
+      arguments: { cwd: projectRoot, tier: "small", goal: "No title" },
+    });
+    assert.equal(missingTitleCall.isError, true);
+    assert.match(textOf(missingTitleCall), /title is required/i);
+
+    // Use an isolated temporary Git repo so worktree promotion never touches the host repo branches.
+    const planRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-mcp-plan-repo-"));
+    try {
+      execFileSync("git", ["init", "-b", "main"], { cwd: planRepoDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: planRepoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: planRepoDir });
+      fs.writeFileSync(path.join(planRepoDir, "README.md"), "# Plan Smoke\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: planRepoDir });
+      execFileSync("git", ["commit", "-m", "chore: init"], { cwd: planRepoDir });
+      const planIdentity = resolveProject(planRepoDir);
+
+      const startedPlanCall = await client.callTool({
+        name: "pilot_plan",
+        arguments: {
+          cwd: planRepoDir,
+          title: "MCP plan wire smoke",
+          goal: "Document plan gate over MCP",
+          taskKind: "feature",
+        },
+      });
+      assert.equal(startedPlanCall.isError, undefined);
+      const startedPlanPayload = startedPlanCall.structuredContent as {
+        task?: { taskId: string; status: string; activeStage?: string; planStatus?: string };
+        agyExecution?: { agyModel?: string; stage?: string };
+        planGate?: { status: string; readyForExecution: boolean };
+      };
+      const planTaskId = startedPlanPayload.task?.taskId ?? "";
+      assert.ok(planTaskId);
+      assert.equal(startedPlanPayload.task?.status, "running");
+      assert.equal(startedPlanPayload.task?.activeStage, "plan");
+      assert.equal(startedPlanPayload.agyExecution?.stage, "plan");
+      assert.equal(startedPlanPayload.agyExecution?.agyModel, "pro");
+      assert.equal(startedPlanPayload.planGate?.readyForExecution, false);
+
+      const recPlan1 = await client.callTool({
+        name: "pilot_record_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          summary: "Update README note",
+          recommendedTier: "large",
+          tierReason: "Exercises large tier plan gate over MCP",
+          steps: [{ title: "Step 1", description: "Edit README.md", files: ["README.md"] }],
+          allowedFiles: ["README.md"],
+          contract: "Keep README valid markdown",
+          acceptanceCriteria: ["README updated"],
+        },
+      });
+      assert.equal(recPlan1.isError, undefined);
+      const recPlan1Payload = recPlan1.structuredContent as {
+        task?: { status: string; planVersion?: number; planStatus?: string };
+        planGate?: { planReviewPassed: boolean; approved: boolean; readyForExecution: boolean };
+      };
+      assert.equal(recPlan1Payload.task?.status, "planning");
+      assert.equal(recPlan1Payload.task?.planVersion, 1);
+      assert.equal(recPlan1Payload.task?.planStatus, "drafted");
+      assert.equal(recPlan1Payload.planGate?.planReviewPassed, false);
+
+      const revStageCall = await client.callTool({
+        name: "pilot_run_stage",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          stage: "plan_review",
+          prompt: "Audit Plan v1",
+        },
+      });
+      assert.equal(revStageCall.isError, undefined);
+      const revStagePayload = revStageCall.structuredContent as {
+        run?: { stage?: string; kind?: string };
+        task?: { activeStage?: string };
+      };
+      assert.equal(revStagePayload.task?.activeStage, "plan_review");
+      assert.equal(revStagePayload.run?.stage, "plan_review");
+
+      const recRev1 = await client.callTool({
+        name: "pilot_record_plan_review",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          verdict: "PASS",
+          summary: "Contract complete and scoped to README.md",
+          reviewerEngine: "agy",
+          reviewerModel: "flash",
+        },
+      });
+      assert.equal(recRev1.isError, undefined);
+      const recRev1Payload = recRev1.structuredContent as {
+        task?: { status: string; planStatus?: string };
+        planGate?: { planReviewPassed: boolean; approved: boolean };
+      };
+      assert.equal(recRev1Payload.task?.status, "planning");
+      assert.equal(recRev1Payload.task?.planStatus, "reviewed");
+      assert.equal(recRev1Payload.planGate?.planReviewPassed, true);
+
+      const detailCall = await client.callTool({
+        name: "app_get_task_detail",
+        arguments: { taskId: planTaskId, projectId: planIdentity.projectId },
+      });
+      assert.equal(detailCall.isError, undefined);
+      const detailPayload = detailCall.structuredContent as {
+        planMarkdown?: string;
+        planGate?: { planReviewPassed: boolean };
+      };
+      assert.match(detailPayload.planMarkdown ?? "", /## Plan v1/);
+      assert.match(detailPayload.planMarkdown ?? "", /Contract complete and scoped/);
+      assert.equal(detailPayload.planGate?.planReviewPassed, true);
+
+      const rejectViaPilot = await client.callTool({
+        name: "pilot_approve_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          decision: "reject",
+          note: "Add explicit test expectation",
+        },
+      });
+      assert.equal(rejectViaPilot.isError, undefined);
+      assert.equal(
+        (rejectViaPilot.structuredContent as { planGate?: { approved: boolean } }).planGate?.approved,
+        false,
+      );
+
+      // Record v2, pass Plan Review, and approve via app_approve_plan before promoting.
+      const recPlan2 = await client.callTool({
+        name: "pilot_record_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          summary: "Update README note (v2)",
+          recommendedTier: "large",
+          tierReason: "Verified large tier plan revision",
+          steps: [{ title: "Step 1", description: "Edit README.md", files: ["README.md"] }],
+          allowedFiles: ["README.md"],
+          contract: "Keep README valid markdown with header",
+          acceptanceCriteria: ["README updated cleanly"],
+        },
+      });
+      assert.equal(recPlan2.isError, undefined);
+      const recRev2 = await client.callTool({
+        name: "pilot_record_plan_review",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          verdict: "PASS",
+          summary: "Plan v2 approved by reviewer",
+        },
+      });
+      assert.equal(recRev2.isError, undefined);
+
+      const appApprove = await client.callTool({
+        name: "app_approve_plan",
+        arguments: {
+          taskId: planTaskId,
+          projectId: planIdentity.projectId,
+          decision: "approve",
+          note: "Approved in Console",
+          planVersion: 1,
+        },
+      });
+      assert.equal(appApprove.isError, true, "stale planVersion=1 must be rejected on v2");
+      assert.match(textOf(appApprove), /Plan version mismatch/i);
+
+      // Security-2 & Security-5 checks over MCP wire: reject relative cwd and unsafe model IDs.
+      const relPlanCall = await client.callTool({
+        name: "pilot_plan",
+        arguments: { cwd: ".", title: "Bad", goal: "Relative cwd" },
+      });
+      assert.equal(relPlanCall.isError, true);
+      assert.match(textOf(relPlanCall), /absolute/i);
+
+      const unsafePlannerModel = await client.callTool({
+        name: "pilot_record_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          summary: "Bad model",
+          recommendedTier: "small",
+          tierReason: "test",
+          steps: [{ title: "s", description: "d" }],
+          contract: "c",
+          acceptanceCriteria: ["a"],
+          plannerModel: "--danger-flag",
+        },
+      });
+      assert.equal(unsafePlannerModel.isError, true);
+
+      const unsafeReviewerModel = await client.callTool({
+        name: "pilot_record_plan_review",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          verdict: "PASS",
+          summary: "Bad reviewer model",
+          reviewerModel: "bad`model",
+        },
+      });
+      assert.equal(unsafeReviewerModel.isError, true);
+
+      const appApproveV2 = await client.callTool({
+        name: "app_approve_plan",
+        arguments: {
+          taskId: planTaskId,
+          projectId: planIdentity.projectId,
+          decision: "approve",
+          note: "Approved in Console",
+          planVersion: 2,
+        },
+      });
+      assert.equal(appApproveV2.isError, undefined);
+      assert.equal(
+        (appApproveV2.structuredContent as { planGate?: { readyForExecution: boolean } }).planGate?.readyForExecution,
+        true,
+      );
+
+      const promotedCall = await client.callTool({
+        name: "pilot_dispatch",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: planTaskId,
+          engine: "agy",
+        },
+      });
+      assert.equal(promotedCall.isError, undefined);
+      const promotedPayload = promotedCall.structuredContent as {
+        task?: { taskId: string; status: string; activeStage?: string; worktree: boolean; modelTier?: string };
+        brief?: string;
+      };
+      assert.equal(promotedPayload.task?.taskId, planTaskId);
+      assert.equal(promotedPayload.task?.status, "running");
+      assert.equal(promotedPayload.task?.activeStage, "implement");
+      assert.equal(promotedPayload.task?.worktree, true);
+      assert.equal(promotedPayload.task?.modelTier, "large");
+      assert.match(promotedPayload.brief ?? "", /\*\*Plan:\*\* `Plan v2`/);
+
+      const stopPromoted = await client.callTool({
+        name: "pilot_stop",
+        arguments: { cwd: planRepoDir, taskId: planTaskId },
+      });
+      assert.equal(stopPromoted.isError, undefined);
+    } finally {
+      fs.rmSync(planRepoDir, { recursive: true, force: true });
+    }
   } finally {
     await client.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

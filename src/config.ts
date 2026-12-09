@@ -9,6 +9,8 @@ import type {
   CliEngine,
   ExecutionEngine,
   ModelTier,
+  PlanPolicy,
+  PlanStageConfig,
   ReviewPolicy,
   ReviewStageConfig,
   StageEngineConfig,
@@ -27,10 +29,17 @@ export const RunStageSchema = z.enum([
   "pmqa",
   "security",
   "plan",
+  "plan_review",
   "research",
 ]);
 
-export const AttachableStageSchema = z.enum(["pmqa", "security", "plan", "research"]);
+export const AttachableStageSchema = z.enum([
+  "pmqa",
+  "security",
+  "plan",
+  "plan_review",
+  "research",
+]);
 
 export const ThinkingLevelSchema = z.enum([
   "off",
@@ -45,6 +54,8 @@ export const ThinkingLevelSchema = z.enum([
 export const ModelTierSchema = z.enum(["small", "large", "research"]);
 
 export const ReviewPolicySchema = z.enum(["auto", "required", "skip"]);
+
+export const PlanPolicySchema = z.enum(["auto", "required", "skip"]);
 
 export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 
@@ -80,8 +91,19 @@ export const ReviewStageConfigPatchSchema = StageEngineConfigPatchSchema.extend(
   maxRounds: MaxReviewRoundsSchema.optional(),
 });
 
+export const PlanStageConfigPatchSchema = StageEngineConfigPatchSchema.extend({
+  policy: PlanPolicySchema.optional(),
+  requireApproval: z.boolean().optional(),
+  requirePlanReview: z.boolean().optional(),
+  reviewEngine: z.union([ExecutionEngineSchema, z.literal("")]).optional(),
+  reviewModel: z.union([AcceptableModelIdSchema, z.literal("")]).optional(),
+  reviewThinking: z.union([ThinkingLevelSchema, z.literal("")]).optional(),
+  reviewAgyModel: z.union([AgyModelTierSchema, z.literal("")]).optional(),
+  maxPlanReviewRounds: MaxReviewRoundsSchema.optional(),
+});
+
 export const AgentPilotConfigPatchSchema = z.object({
-  plan: StageEngineConfigPatchSchema.optional(),
+  plan: PlanStageConfigPatchSchema.optional(),
   tiers: z
     .object({
       small: StageEngineConfigPatchSchema.optional(),
@@ -107,6 +129,7 @@ export const AgentPilotConfigPatchSchema = z.object({
 
 export type StageEngineConfigPatch = z.infer<typeof StageEngineConfigPatchSchema>;
 export type ReviewStageConfigPatch = z.infer<typeof ReviewStageConfigPatchSchema>;
+export type PlanStageConfigPatch = z.infer<typeof PlanStageConfigPatchSchema>;
 export type AgentPilotConfigPatch = z.infer<typeof AgentPilotConfigPatchSchema>;
 
 export interface MergeConfigOptions {
@@ -133,7 +156,14 @@ export function stricterReviewPolicy(a: ReviewPolicy, b: ReviewPolicy): ReviewPo
 export type TierModelConfig = StageEngineConfig;
 
 export const DEFAULT_CONFIG: AgentPilotConfig = {
-  plan: { engine: "agy", agyModel: "inherit" },
+  plan: {
+    engine: "agy",
+    agyModel: "pro",
+    policy: "auto",
+    requireApproval: true,
+    requirePlanReview: true,
+    maxPlanReviewRounds: DEFAULT_MAX_REVIEW_ROUNDS,
+  },
   tiers: {
     small: { engine: "pi" },
     large: { engine: "pi" },
@@ -283,6 +313,95 @@ export function mergeReviewStageEntry(
   return merged;
 }
 
+/**
+ * Merge a planning stage entry while enforcing fail-closed policy/gate defaults:
+ * project overlays (`allowReviewPolicyRelaxation: false`) may tighten
+ * `policy` (`required` > `auto` > `skip`), `requireApproval`, or
+ * `requirePlanReview`, but never weaken them.
+ */
+export function mergePlanStageEntry(
+  base: PlanStageConfig,
+  patch?: PlanStageConfigPatch,
+  options: MergeConfigOptions = {},
+): PlanStageConfig {
+  const merged: PlanStageConfig = mergeStageEntry(base, patch);
+  const basePolicy: PlanPolicy = base.policy ?? "auto";
+  const requestedPolicy: PlanPolicy = patch?.policy ?? basePolicy;
+  merged.policy = options.allowReviewPolicyRelaxation
+    ? requestedPolicy
+    : stricterReviewPolicy(basePolicy, requestedPolicy);
+
+  const baseRequireApproval = base.requireApproval ?? true;
+  const requestedRequireApproval = patch?.requireApproval ?? baseRequireApproval;
+  merged.requireApproval = options.allowReviewPolicyRelaxation
+    ? requestedRequireApproval
+    : baseRequireApproval || requestedRequireApproval;
+
+  const baseRequirePlanReview = base.requirePlanReview ?? true;
+  const requestedRequirePlanReview = patch?.requirePlanReview ?? baseRequirePlanReview;
+  merged.requirePlanReview = options.allowReviewPolicyRelaxation
+    ? requestedRequirePlanReview
+    : baseRequirePlanReview || requestedRequirePlanReview;
+
+  if (base.reviewEngine !== undefined) merged.reviewEngine = base.reviewEngine;
+  if (base.reviewModel !== undefined) merged.reviewModel = base.reviewModel;
+  if (base.reviewThinking !== undefined) merged.reviewThinking = base.reviewThinking;
+  if (base.reviewAgyModel !== undefined) merged.reviewAgyModel = base.reviewAgyModel;
+
+  if (patch) {
+    if (patch.reviewEngine === "") {
+      delete merged.reviewEngine;
+      delete merged.reviewModel;
+      delete merged.reviewThinking;
+      delete merged.reviewAgyModel;
+    } else {
+      if (patch.reviewEngine !== undefined) {
+        merged.reviewEngine = patch.reviewEngine;
+      }
+
+      if (patch.reviewModel !== undefined) {
+        const trimmed = patch.reviewModel.trim();
+        if (trimmed) {
+          merged.reviewModel = trimmed;
+        } else {
+          delete merged.reviewModel;
+        }
+      }
+
+      if (patch.reviewThinking !== undefined) {
+        if (patch.reviewThinking === "") {
+          delete merged.reviewThinking;
+        } else {
+          merged.reviewThinking = patch.reviewThinking;
+        }
+      }
+
+      if (patch.reviewAgyModel !== undefined) {
+        if (patch.reviewAgyModel === "") {
+          delete merged.reviewAgyModel;
+        } else {
+          merged.reviewAgyModel = patch.reviewAgyModel;
+        }
+      }
+
+      if (merged.reviewEngine === "agy") {
+        if (!merged.reviewAgyModel) merged.reviewAgyModel = "inherit";
+      } else if (merged.reviewEngine !== undefined) {
+        if (patch.reviewAgyModel === undefined || patch.reviewAgyModel === "") {
+          delete merged.reviewAgyModel;
+        }
+      }
+    }
+  } else if (merged.reviewEngine === "agy" && !merged.reviewAgyModel) {
+    merged.reviewAgyModel = "inherit";
+  }
+
+  merged.maxPlanReviewRounds =
+    patch?.maxPlanReviewRounds ?? base.maxPlanReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
+
+  return merged;
+}
+
 export function mergeConfigs(
   base: AgentPilotConfig,
   override?: AgentPilotConfigPatch | null,
@@ -290,7 +409,7 @@ export function mergeConfigs(
 ): AgentPilotConfig {
   const legacyMaxRounds = override?.defaults?.maxReviewRounds;
   return {
-    plan: mergeStageEntry(base.plan, override?.plan),
+    plan: mergePlanStageEntry(base.plan, override?.plan, options),
     tiers: {
       small: mergeStageEntry(base.tiers.small, override?.tiers?.small),
       large: mergeStageEntry(base.tiers.large, override?.tiers?.large),
@@ -534,6 +653,47 @@ function attachableStageFor(
         global: effective.globalConfig.plan,
         defaultEngine: DEFAULT_CONFIG.plan.engine,
       };
+    case "plan_review": {
+      const projectPlan = effective.projectConfig?.plan;
+      const globalPlan = effective.globalConfig.plan;
+      const hasPlanReviewFields = (
+        entry?: PlanStageConfigPatch | PlanStageConfig,
+      ): boolean =>
+        Boolean(
+          entry &&
+            (entry.reviewEngine ||
+              entry.reviewModel ||
+              entry.reviewThinking ||
+              entry.reviewAgyModel),
+        );
+      if (hasPlanReviewFields(projectPlan) || hasPlanReviewFields(globalPlan)) {
+        const pmqa = effective.globalConfig.review.pmqa;
+        const resolvedGlobalEngine = globalPlan.reviewEngine ?? pmqa.engine;
+        const globalMatchesPmqa = !globalPlan.reviewEngine || globalPlan.reviewEngine === pmqa.engine;
+        return {
+          project: hasPlanReviewFields(projectPlan)
+            ? {
+                engine: projectPlan?.reviewEngine ? projectPlan.reviewEngine : undefined,
+                model: projectPlan?.reviewModel,
+                thinking: projectPlan?.reviewThinking,
+                agyModel: projectPlan?.reviewAgyModel,
+              }
+            : undefined,
+          global: {
+            engine: resolvedGlobalEngine,
+            model: globalPlan.reviewModel ?? (globalMatchesPmqa ? pmqa.model : undefined),
+            thinking: globalPlan.reviewThinking ?? (globalMatchesPmqa ? pmqa.thinking : undefined),
+            agyModel: globalPlan.reviewAgyModel ?? (globalMatchesPmqa ? pmqa.agyModel : undefined),
+          },
+          defaultEngine: DEFAULT_CONFIG.review.pmqa.engine,
+        };
+      }
+      return {
+        project: effective.projectConfig?.review?.pmqa,
+        global: effective.globalConfig.review.pmqa,
+        defaultEngine: DEFAULT_CONFIG.review.pmqa.engine,
+      };
+    }
     case "research":
       return {
         project: effective.projectConfig?.tiers?.research,
@@ -557,14 +717,10 @@ export function resolveStageExecutionTarget(
     input.explicitEngine ?? project?.engine ?? global.engine ?? defaultEngine;
 
   // Never leak another engine's configured model/thinking/agyModel when
-  // explicitEngine overrides the stage's configured engine.
+  // explicitEngine or project overlay changes the stage's resolved engine.
   const projectUsable =
-    input.explicitEngine === undefined ||
-    project === undefined ||
-    (project.engine ?? input.explicitEngine) === input.explicitEngine;
-  const globalUsable =
-    input.explicitEngine === undefined ||
-    (global.engine ?? input.explicitEngine) === input.explicitEngine;
+    project !== undefined && (project.engine ?? global.engine ?? defaultEngine) === engine;
+  const globalUsable = (global.engine ?? defaultEngine) === engine;
   const projectStage = projectUsable ? project : undefined;
   const globalStage = globalUsable ? global : undefined;
 

@@ -172,6 +172,10 @@ export class TaskStore {
     return path.join(this.resolveTaskDir(taskId, projectId), "brief.md");
   }
 
+  planPath(taskId: string, projectId?: string): string {
+    return path.join(this.resolveTaskDir(taskId, projectId), "plan.md");
+  }
+
   stderrPath(taskId: string, projectId?: string): string {
     return path.join(this.resolveTaskDir(taskId, projectId), "stderr.log");
   }
@@ -572,6 +576,20 @@ export class TaskStore {
 
   readBrief(taskId: string, projectId?: string): string {
     const file = this.briefPath(taskId, projectId);
+    if (!fs.existsSync(file)) return "";
+    return fs.readFileSync(file, "utf8");
+  }
+
+  writePlanMarkdown(taskId: string, markdown: string, projectId?: string): void {
+    const target = this.planPath(taskId, projectId);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, markdown, "utf8");
+    fs.renameSync(tmp, target);
+  }
+
+  readPlanMarkdown(taskId: string, projectId?: string): string {
+    const file = this.planPath(taskId, projectId);
     if (!fs.existsSync(file)) return "";
     return fs.readFileSync(file, "utf8");
   }

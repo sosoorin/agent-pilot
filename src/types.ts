@@ -4,11 +4,24 @@ export type CliEngine = "pi" | "claude" | "codex";
 
 export type AgyModelTier = "auto" | "inherit" | "pro" | "flash" | "flash_lite";
 
-export type TaskStatus = "running" | "blocked" | "completed" | "failed" | "stopped";
+export type TaskStatus =
+  | "planning"
+  | "running"
+  | "blocked"
+  | "completed"
+  | "failed"
+  | "stopped";
 
-export type RunStage = "implement" | "rework" | "pmqa" | "security" | "plan" | "research";
+export type RunStage =
+  | "implement"
+  | "rework"
+  | "pmqa"
+  | "security"
+  | "plan"
+  | "plan_review"
+  | "research";
 
-export type AttachableStage = "pmqa" | "security" | "plan" | "research";
+export type AttachableStage = "pmqa" | "security" | "plan" | "plan_review" | "research";
 
 export interface AgyExecutionContext {
   engine: "agy";
@@ -74,8 +87,38 @@ export interface ReviewStageConfig extends StageEngineConfig {
   maxRounds?: number;
 }
 
+/**
+ * Pre-execution planning gate policy.
+ * - `auto`: large/complex write tasks require a plan; small/routine or read-only tasks may dispatch directly.
+ * - `required`: every write-capable task must pass through Plan -> Plan Review -> User Approval before implementation.
+ * - `skip`: planning is optional and may be skipped on direct dispatch.
+ */
+export type PlanPolicy = "auto" | "required" | "skip";
+
+export type PlanStatus =
+  | "none"
+  | "planning"
+  | "drafted"
+  | "review_failed"
+  | "reviewed"
+  | "approved"
+  | "skipped";
+
+export type PlanReviewVerdict = "PASS" | "FAIL";
+
+export interface PlanStageConfig extends StageEngineConfig {
+  policy?: PlanPolicy;
+  requireApproval?: boolean;
+  requirePlanReview?: boolean;
+  reviewEngine?: ExecutionEngine;
+  reviewModel?: string;
+  reviewThinking?: ThinkingLevel;
+  reviewAgyModel?: AgyModelTier;
+  maxPlanReviewRounds?: number;
+}
+
 export interface AgentPilotConfig {
-  plan: StageEngineConfig;
+  plan: PlanStageConfig;
   tiers: {
     small: StageEngineConfig;
     large: StageEngineConfig;
@@ -89,6 +132,100 @@ export interface AgentPilotConfig {
     worktree: boolean;
     isolateContext: boolean;
   };
+}
+
+export interface PlanStep {
+  title: string;
+  description: string;
+  files?: string[];
+}
+
+export interface PlanSpec {
+  version: number;
+  summary: string;
+  recommendedTier: ModelTier;
+  tierReason: string;
+  goal: string;
+  taskKind?: TaskRecord["taskKind"];
+  steps: PlanStep[];
+  allowedFiles: string[];
+  forbiddenFiles: string[];
+  contract: string;
+  acceptanceCriteria: string[];
+  verificationCommand?: string;
+  risks?: string[];
+  openQuestions?: string[];
+  designDecisions?: string[];
+  extraContext?: string;
+  plannerEngine?: ExecutionEngine;
+  plannerModel?: string;
+  runNumber?: number;
+  createdAt: string;
+  selfCheckSummary?: string;
+}
+
+export interface PlanReviewRound {
+  round: number;
+  planVersion: number;
+  verdict: PlanReviewVerdict;
+  recordedAt: string;
+  summary: string;
+  findings: ReviewFinding[];
+  nonBlocking: ReviewFinding[];
+  dispositions?: ReviewDisposition[];
+  reviewerEngine?: ExecutionEngine;
+  reviewerModel?: string;
+  runNumber?: number;
+}
+
+export interface PlanApproval {
+  status: "approved" | "rejected";
+  decidedAt: string;
+  planVersion: number;
+  note?: string;
+  approvedBy: "user" | "auto";
+}
+
+export interface PlanRecord {
+  status: PlanStatus;
+  policy: PlanPolicy;
+  requireApproval: boolean;
+  requirePlanReview: boolean;
+  maxPlanReviewRounds: number;
+  skipReason?: string;
+  skippedAt?: string;
+  currentVersion: number;
+  revisions: PlanSpec[];
+  reviews: PlanReviewRound[];
+  approval?: PlanApproval;
+  frozenAt?: string;
+}
+
+export interface PlanUnresolvedItem {
+  role: "PlanReview";
+  id: string;
+  severity: ReviewSeverity;
+  location: string;
+  description: string;
+  kind: "open_finding" | "non_blocking" | "retained_risk";
+}
+
+export interface PlanGateSummary {
+  required: boolean;
+  policy: PlanPolicy;
+  requireApproval: boolean;
+  requirePlanReview: boolean;
+  status: PlanStatus;
+  readyForExecution: boolean;
+  planReviewPassed: boolean;
+  approved: boolean;
+  currentVersion: number;
+  reviewRoundCount: number;
+  reviewFailCount: number;
+  maxPlanReviewRounds: number;
+  circuitBreakerHit: boolean;
+  nextAction: string;
+  unresolvedItems: PlanUnresolvedItem[];
 }
 
 export type ReviewRole = "PMQA" | "Security";
@@ -273,6 +410,7 @@ export interface TaskRecord {
   maxReviewRounds?: number;
   runs: RunRecord[];
   reviews: ReviewRound[];
+  plan?: PlanRecord;
   lastError?: string;
   blocked?: BlockedInfo;
   cleanedUpAt?: string;

@@ -77,13 +77,14 @@ test("isTaskSettled for non-worktree tasks follows the review gate only", () => 
   );
 });
 
-test("activePriorityRank orders blocked, running, failed, completed, stopped/unknown", () => {
+test("activePriorityRank orders blocked, running, planning, failed, completed, stopped/unknown", () => {
   assert.equal(activePriorityRank(makeTask({ status: "blocked" })), 0);
   assert.equal(activePriorityRank(makeTask({ status: "running" })), 1);
-  assert.equal(activePriorityRank(makeTask({ status: "failed" })), 2);
-  assert.equal(activePriorityRank(makeTask({ status: "completed" })), 3);
-  assert.equal(activePriorityRank(makeTask({ status: "stopped" })), 4);
-  assert.equal(activePriorityRank(makeTask({ status: "something-else" })), 4);
+  assert.equal(activePriorityRank(makeTask({ status: "planning" })), 2);
+  assert.equal(activePriorityRank(makeTask({ status: "failed" })), 3);
+  assert.equal(activePriorityRank(makeTask({ status: "completed" })), 4);
+  assert.equal(activePriorityRank(makeTask({ status: "stopped" })), 5);
+  assert.equal(activePriorityRank(makeTask({ status: "something-else" })), 5);
 });
 
 test("partitionTasks separates settled done from active pending-closeout tasks", () => {
@@ -456,6 +457,8 @@ test("formatStageLabel formats every run stage in full and compact forms", () =>
   assert.equal(formatStageLabel("security"), "Security");
   assert.equal(formatStageLabel("security", true), "Sec");
   assert.equal(formatStageLabel("plan"), "Plan");
+  assert.equal(formatStageLabel("plan_review"), "Plan Review");
+  assert.equal(formatStageLabel("plan_review", true), "PlanRev");
   assert.equal(formatStageLabel("research"), "Research");
   assert.equal(formatStageLabel("custom-stage"), "custom-stage");
   assert.equal(formatStageLabel(undefined), "");
@@ -465,6 +468,7 @@ test("formatLiveStageBadge combines stage and active engine concisely", () => {
   assert.equal(formatLiveStageBadge("pmqa", "codex", "claude"), "PMQA · codex");
   assert.equal(formatLiveStageBadge("security", "claude", "agy"), "Sec · claude");
   assert.equal(formatLiveStageBadge("plan", "agy", "agy"), "Plan · agy");
+  assert.equal(formatLiveStageBadge("plan_review", "codex", "agy"), "PlanRev · codex");
   assert.equal(formatLiveStageBadge("research", "pi", "pi"), "Research · pi");
   // Implement / rework on the primary engine stay concise.
   assert.equal(formatLiveStageBadge("implement", "claude", "claude"), "Implement");
@@ -494,6 +498,10 @@ test("getAdditionalEngines and collectEnginesUsed deduplicate participating engi
       engine: "agy",
       runs: [{ engine: "agy" }, { engine: "codex" }, { engine: "claude" }],
       reviews: [{ reviewerEngine: "codex" }, { reviewerEngine: "pi" }],
+      plan: {
+        revisions: [{ plannerEngine: "agy" }],
+        reviews: [{ reviewerEngine: "claude" }],
+      },
     }),
     ["agy", "codex", "claude", "pi"],
   );
@@ -572,4 +580,28 @@ test("filterEventsByRun returns all events for null and filters by runNumber oth
   ]);
   assert.deepEqual(filterEventsByRun(events, 3), []);
   assert.deepEqual(events, snapshot);
+});
+
+test("filterTasksByView and partitionTasks place planning tasks in planning and active views", () => {
+  const planning = makeTask({ taskId: "plan-1", status: "planning" });
+  const running = makeTask({ taskId: "run-1", status: "running" });
+  const done = makeTask({ taskId: "done-1", status: "completed", reviewGate: { closed: true } });
+
+  assert.deepEqual(
+    filterTasksByView([planning, running, done], "planning").map((t) => t.taskId),
+    ["plan-1"],
+  );
+  const partitioned = partitionTasks([planning, running, done]);
+  assert.deepEqual(
+    partitioned.active.map((t) => t.taskId),
+    ["run-1", "plan-1"],
+  );
+  assert.deepEqual(
+    partitioned.done.map((t) => t.taskId),
+    ["done-1"],
+  );
+  assert.deepEqual(
+    filterTasksByView([planning, running, done], "active").map((t) => t.taskId),
+    ["run-1", "plan-1", "done-1"],
+  );
 });

@@ -21,6 +21,7 @@ import { assertSafeProjectId } from "./project.js";
 import { buildAgyExecutionContext, type AgentRunner } from "./runner.js";
 import type {
   ExecutionEngine,
+  PlanGateSummary,
   ReviewDisposition,
   ReviewFinding,
   ReviewGateSummary,
@@ -55,7 +56,11 @@ const OPTIONAL_PROJECT_ID_FIELD = z
     "Optional owning projectId. When provided, the task must belong to this project.",
   );
 
-function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
+function summarizeTask(
+  task: TaskRecord,
+  reviewGate?: ReviewGateSummary,
+  planGate?: PlanGateSummary,
+) {
   const lastRun = task.runs[task.runs.length - 1];
   const lastReview = task.reviews[task.reviews.length - 1];
   const pmqaReviewCount = task.reviews.filter((r) => r.role === "PMQA").length;
@@ -73,6 +78,8 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
   pushEngine(task.engine);
   for (const run of task.runs) pushEngine(run.engine);
   for (const review of task.reviews) pushEngine(review.reviewerEngine);
+  for (const rev of task.plan?.revisions ?? []) pushEngine(rev.plannerEngine);
+  for (const rev of task.plan?.reviews ?? []) pushEngine(rev.reviewerEngine);
 
   const totalToolCallCount = task.runs.reduce((acc, run) => acc + (run.toolCallCount ?? 0), 0);
   const totalUsage: UsageSummary | null =
@@ -172,6 +179,28 @@ function summarizeTask(task: TaskRecord, reviewGate?: ReviewGateSummary) {
           securityTriggered: reviewGate.securityTriggered,
           nextAction: reviewGate.nextAction,
           unresolvedCount: reviewGate.unresolvedItems.length,
+        }
+      : undefined,
+    planVersion: task.plan?.currentVersion ?? 0,
+    planStatus:
+      task.plan?.status ?? (task.toolProfile === "read_only" ? "skipped" : "none"),
+    planGate: planGate
+      ? {
+          required: planGate.required,
+          policy: planGate.policy,
+          requireApproval: planGate.requireApproval,
+          requirePlanReview: planGate.requirePlanReview,
+          status: planGate.status,
+          readyForExecution: planGate.readyForExecution,
+          planReviewPassed: planGate.planReviewPassed,
+          approved: planGate.approved,
+          currentVersion: planGate.currentVersion,
+          reviewRoundCount: planGate.reviewRoundCount,
+          reviewFailCount: planGate.reviewFailCount,
+          maxPlanReviewRounds: planGate.maxPlanReviewRounds,
+          circuitBreakerHit: planGate.circuitBreakerHit,
+          nextAction: planGate.nextAction,
+          unresolvedCount: planGate.unresolvedItems.length,
         }
       : undefined,
   };
@@ -361,6 +390,17 @@ export function createAgentPilotServer(
     },
   );
 
+  const summarize = (
+    task: TaskRecord,
+    reviewGate?: ReviewGateSummary,
+    planGate?: PlanGateSummary,
+  ) =>
+    summarizeTask(
+      task,
+      reviewGate ?? runner.getReviewGate(task),
+      planGate ?? runner.getPlanGate(task),
+    );
+
   // Register the interactive MCP App HTML resource
   registerAppResource(
     server,
@@ -412,21 +452,261 @@ export function createAgentPilotServer(
     },
   );
 
+  // 1b. pilot_plan, pilot_record_plan, pilot_record_plan_review, pilot_approve_plan
+  server.registerTool(
+    "pilot_plan",
+    {
+      title: "Start Planning Stage",
+      description:
+        "Open a task card in the read-only Planning stage (1 Task = 1 Card) routed to the configured `plan` engine (defaults to native `agy` with `agyModel: \"pro\"`). Runs in-place with `read_only` tools before Plan Review (`pilot_record_plan_review`) and User Approval (`pilot_approve_plan`) promote the task into an isolated execution worktree via `pilot_dispatch(taskId, cwd)`.",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        title: z.string().trim().min(1).max(500).describe("Short imperative task title."),
+        goal: z
+          .string()
+          .trim()
+          .min(1)
+          .max(16000)
+          .describe("Clear description of the desired change or goal to plan."),
+        engine: ExecutionEngineSchema.optional().describe(
+          "Optional planner engine override ('pi' | 'claude' | 'codex' | 'agy'); defaults to config.plan.engine.",
+        ),
+        model: AcceptableModelIdSchema.optional().describe("Optional explicit model ID override."),
+        thinking: ThinkingLevelSchema.optional().describe("Optional thinking/reasoning effort level."),
+        extraContext: z
+          .string()
+          .max(32000)
+          .optional()
+          .describe("Additional background context or constraints."),
+        taskKind: z
+          .enum(["feature", "bug", "refactor", "chore", "research"])
+          .optional()
+          .describe("Task category (default 'feature')."),
+        wait: z.boolean().optional().describe("Wait for CLI planning completion (default true)."),
+        waitTimeoutSeconds: z.number().int().min(1).max(1800).optional(),
+        maxRuntimeSeconds: z.number().int().min(10).max(7200).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await runner.startPlan(args);
+        return jsonTextResult({
+          task: summarize(res.task, undefined, res.planGate),
+          lastRun: res.lastRun,
+          workdir: res.workdir,
+          planGate: res.planGate,
+          ...(res.agyExecution
+            ? {
+                brief: runner.store.readBrief(res.task.taskId, res.task.projectId),
+                agyExecution: res.agyExecution,
+              }
+            : {}),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "pilot_record_plan",
+    {
+      title: "Record Drafted Plan Revision",
+      description:
+        "Persist a structured plan revision (`v1`, `v2`, ...) on a planning task card, auto-settling any active host-managed `agy` `plan` run, updating `plan.md`, and invalidating prior approvals/older reviews. The task must belong to `cwd`'s project and not be frozen.",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        taskId: z.string().trim().min(1).max(512).describe("Planning task ID."),
+        summary: z
+          .string()
+          .trim()
+          .min(1)
+          .max(4000)
+          .describe("Concise executive summary of the plan."),
+        recommendedTier: ModelTierSchema.describe(
+          "Recommended execution tier ('small' | 'large' | 'research').",
+        ),
+        tierReason: z
+          .string()
+          .trim()
+          .min(1)
+          .max(300)
+          .describe("Concise 1-sentence rationale for the recommended tier."),
+        goal: z
+          .string()
+          .trim()
+          .min(1)
+          .max(16000)
+          .optional()
+          .describe("Refined task goal (defaults to prior goal)."),
+        taskKind: z
+          .enum(["feature", "bug", "refactor", "chore", "research"])
+          .optional()
+          .describe("Task category."),
+        steps: z
+          .array(
+            z.object({
+              title: z.string().trim().min(1).max(300),
+              description: z.string().trim().min(1).max(4000),
+              files: z.array(z.string().trim().min(1).max(512)).max(100).optional(),
+            }),
+          )
+          .min(1)
+          .max(100)
+          .describe("Ordered implementation steps."),
+        allowedFiles: z.array(z.string().trim().min(1).max(512)).max(200).optional(),
+        forbiddenFiles: z.array(z.string().trim().min(1).max(512)).max(200).optional(),
+        contract: z
+          .string()
+          .trim()
+          .min(1)
+          .max(16000)
+          .describe("Frozen interface, schema, and behavior contract."),
+        acceptanceCriteria: z
+          .array(z.string().trim().min(1).max(2000))
+          .min(1)
+          .max(100)
+          .describe("Testable acceptance criteria."),
+        verificationCommand: z.string().trim().max(2000).optional(),
+        risks: z.array(z.string().trim().min(1).max(2000)).max(50).optional(),
+        openQuestions: z.array(z.string().trim().min(1).max(2000)).max(50).optional(),
+        designDecisions: z.array(z.string().trim().min(1).max(2000)).max(50).optional(),
+        extraContext: z.string().max(32000).optional(),
+        selfCheckSummary: z.string().trim().max(4000).optional(),
+        plannerEngine: ExecutionEngineSchema.optional(),
+        plannerModel: AcceptableModelIdSchema.optional(),
+        runNumber: z.number().int().min(1).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = runner.recordPlan(args);
+        return jsonTextResult({
+          task: summarize(res.task, undefined, res.planGate),
+          plan: res.plan,
+          spec: res.spec,
+          planGate: res.planGate,
+          planMarkdown: runner.store.readPlanMarkdown(res.task.taskId, res.task.projectId),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "pilot_record_plan_review",
+    {
+      title: "Record Plan Review Verdict",
+      description:
+        "Record an independent read-only Plan Review (`CARD_REVIEW`) verdict (`PASS` or `FAIL`) on the current plan revision. Auto-settles any open `agy` `plan_review` stage run and tracks the failed-round circuit breaker.",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        taskId: z.string().trim().min(1).max(512).describe("Planning task ID."),
+        verdict: z.enum(["PASS", "FAIL"]).describe("Plan Review verdict."),
+        summary: z
+          .string()
+          .trim()
+          .min(1)
+          .max(4000)
+          .describe("2-4 sentence Plan Review summary with concrete evidence."),
+        findings: z.array(z.object(reviewFindingFields)).max(100).optional(),
+        nonBlocking: z.array(z.object(nonBlockingReviewFindingFields)).max(100).optional(),
+        dispositions: sharedReviewInputFields.dispositions,
+        reviewerEngine: ExecutionEngineSchema.optional(),
+        reviewerModel: AcceptableModelIdSchema.optional(),
+        runNumber: z.number().int().min(1).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = runner.recordPlanReview(args);
+        return jsonTextResult({
+          task: summarize(res.task, undefined, res.planGate),
+          plan: res.plan,
+          planGate: res.planGate,
+          circuitBreakerHit: res.circuitBreakerHit,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "pilot_approve_plan",
+    {
+      title: "Approve or Reject Plan (Intake Gate)",
+      description:
+        "Record the user's explicit confirmation (`approve` or `reject`) for the current reviewed plan revision before promoting the task to execution with `pilot_dispatch(taskId, cwd)`.",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        taskId: z.string().trim().min(1).max(512).describe("Planning task ID."),
+        decision: z.enum(["approve", "reject"]).describe("User decision for the current plan revision."),
+        note: z
+          .string()
+          .trim()
+          .max(4000)
+          .optional()
+          .describe(
+            "Optional approval note or requested revision details (required when overriding circuit breaker).",
+          ),
+        overrideCircuitBreaker: z
+          .boolean()
+          .optional()
+          .describe(
+            "Set true alongside a non-empty `note` to approve when the Plan Review circuit breaker has been hit.",
+          ),
+        planVersion: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Expected plan version being approved or rejected (fails closed if stale)."),
+      },
+    },
+    async (args) => {
+      try {
+        const res = runner.approvePlan(args);
+        return jsonTextResult({
+          task: summarize(res.task, undefined, res.planGate),
+          plan: res.plan,
+          planGate: res.planGate,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
   // 2. pilot_dispatch
   server.registerTool(
     "pilot_dispatch",
     {
       title: "Dispatch Task Card",
       description:
-        "Open a task card for either a local CLI worker (pi, claude, or codex) or a native Antigravity ('agy') host task with a frozen Git baseline, mandatory Git worktree isolation for all write-capable tasks, a structured brief, and live event tracking. Write-capable tasks (toolProfile 'code' or 'custom') always run on an isolated agent-pilot/<taskId> worktree; toolProfile 'read_only' runs in-place by default. For 'agy', returns the persisted task, workdir, brief, and agyExecution context so the host executes natively and reports status via pilot_update_task.",
+        "Open a new task card or promote an approved `planning` task card (`taskId`) onto an isolated execution worktree (1 Task = 1 Card). Under plan policy `required` (or `auto` with tier `large`), write tasks must pass `pilot_plan -> Plan Review -> User Approval` before `pilot_dispatch(taskId, cwd)`. Write-capable tasks always run on an isolated `agent-pilot/<taskId>` worktree; `read_only` runs in-place by default.",
       inputSchema: {
-        title: z.string().min(1).describe("Short imperative task title."),
+        taskId: z
+          .string()
+          .trim()
+          .min(1)
+          .max(512)
+          .optional()
+          .describe(
+            "Optional existing `planning` task ID to freeze and promote into implementation on a mandatory isolated worktree (1 Task = 1 Card). When provided, title/tier/goal default from the approved PlanSpec.",
+          ),
+        title: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Short imperative task title (required when taskId is omitted)."),
         cwd: z.string().trim().min(1).describe("Absolute path to the target project directory."),
         engine: ExecutionEngineSchema.optional().describe(
           "Execution engine override ('pi' | 'claude' | 'codex' | 'agy'). CLI engines spawn a worker subprocess; 'agy' opens a host-managed task card (with worktree isolation for write tasks) and returns agyExecution context.",
         ),
-        tier: ModelTierSchema.describe(
-          "Required worker tier chosen autonomously by the controller ('small' | 'large' | 'research'). Evaluate 5 dimensions: Scope (cross-module / >3 files), Contract (public API / schema / persistence / lifecycle / CLI), State (concurrency / caching / migration / retry / ordering), Security (auth / permissions / untrusted input / external command / path / secrets), Uncertainty (unclear root cause / fuzzy requirements / risky refactor). Choose 'large' if ANY applies or when uncertain; choose 'small' only when all 5 are low-risk and bounded; choose 'research' for standalone read_only tasks.",
+        tier: ModelTierSchema.optional().describe(
+          "Worker tier ('small' | 'large' | 'research'). Required when dispatching a new write task directly without taskId; defaults to the approved plan's recommendedTier when promoting taskId.",
         ),
         tierReason: z
           .string()
@@ -499,7 +779,17 @@ export function createAgentPilotServer(
         maxReviewRounds: MaxReviewRoundsSchema.optional().describe(
           "Deprecated shared circuit-breaker limit; applies to both PMQA and Security when per-role limits are omitted.",
         ),
-        goal: z.string().min(1).describe("Clear description of the desired change or analysis goal."),
+        planSkipReason: z
+          .string()
+          .trim()
+          .max(500)
+          .optional()
+          .describe("Optional reason recorded when dispatching directly without a plan (where policy allows)."),
+        goal: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Clear description of the desired change or analysis goal (required when taskId is omitted)."),
         taskKind: z
           .enum(["feature", "bug", "refactor", "chore", "research"])
           .optional()
@@ -532,7 +822,16 @@ export function createAgentPilotServer(
     },
     async (args) => {
       try {
+        if (!args.taskId) {
+          if (!args.title?.trim()) {
+            throw new Error("title is required when taskId is omitted.");
+          }
+          if (!args.goal?.trim()) {
+            throw new Error("goal is required when taskId is omitted.");
+          }
+        }
         const task = await runner.dispatch({
+          taskId: args.taskId,
           title: args.title,
           cwd: args.cwd,
           engine: args.engine,
@@ -551,6 +850,7 @@ export function createAgentPilotServer(
           maxPmqaRounds: args.maxPmqaRounds,
           maxSecurityRounds: args.maxSecurityRounds,
           maxReviewRounds: args.maxReviewRounds,
+          planSkipReason: args.planSkipReason,
           brief: {
             goal: args.goal,
             taskKind: args.taskKind,
@@ -564,10 +864,12 @@ export function createAgentPilotServer(
         });
         const lastRun = task.runs[task.runs.length - 1];
         const workdir = task.worktreePath ?? task.cwd;
+        const planGate = runner.getPlanGate(task);
         return jsonTextResult({
-          task: summarizeTask(task, runner.getReviewGate(task)),
+          task: summarize(task, undefined, planGate),
           lastRun,
           workdir,
+          planGate,
           ...(task.engine === "agy" && lastRun
             ? {
                 brief: runner.store.readBrief(task.taskId, task.projectId),
@@ -615,7 +917,7 @@ export function createAgentPilotServer(
         const lastRun = task.runs[task.runs.length - 1];
         const workdir = task.worktreePath ?? task.cwd;
         return jsonTextResult({
-          task: summarizeTask(task, runner.getReviewGate(task)),
+          task: summarize(task),
           lastRun,
           workdir,
           ...(task.engine === "agy" && lastRun
@@ -634,12 +936,12 @@ export function createAgentPilotServer(
     {
       title: "Attach Stage Run to Existing Task",
       description:
-        "Attach a read-only sub-stage ('pmqa', 'security', 'plan', or 'research') to an existing parent task card instead of creating a separate task card. CLI engines execute in the parent's workdir with read_only tools and an isolated session directory; 'agy' opens a host-managed stage run and returns agyExecution context. Preserves the parent task's engine, model, session, and pre-stage status.",
+        "Attach a read-only sub-stage ('pmqa', 'security', 'plan', 'plan_review', or 'research') to an existing parent task card instead of creating a separate task card. CLI engines execute in the parent's workdir with read_only tools and an isolated session directory; 'agy' opens a host-managed stage run and returns agyExecution context. Preserves the parent task's engine, model, session, and pre-stage status.",
       inputSchema: {
         cwd: REQUIRED_CWD_FIELD,
         taskId: z.string().trim().min(1).max(512).describe("Parent Agent Pilot task ID."),
         stage: AttachableStageSchema.describe(
-          "Stage to attach to the parent task ('pmqa' | 'security' | 'plan' | 'research').",
+          "Stage to attach to the parent task ('pmqa' | 'security' | 'plan' | 'plan_review' | 'research').",
         ),
         prompt: z.string().min(1).describe("Instructions/prompt for the attached stage run."),
         engine: ExecutionEngineSchema.optional().describe(
@@ -671,7 +973,7 @@ export function createAgentPilotServer(
       try {
         const res = await runner.runStage(args);
         return jsonTextResult({
-          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          task: summarize(res.task),
           run: res.run,
           workdir: res.workdir,
           ...(res.agyExecution ? { agyExecution: res.agyExecution } : {}),
@@ -697,7 +999,7 @@ export function createAgentPilotServer(
           .optional()
           .describe("New lifecycle status for a host-managed task or attached stage run."),
         stage: RunStageSchema.optional().describe(
-          "Optional stage ('implement' | 'rework' | 'pmqa' | 'security' | 'plan' | 'research') targeted by this update.",
+          "Optional stage ('implement' | 'rework' | 'pmqa' | 'security' | 'plan' | 'plan_review' | 'research') targeted by this update.",
         ),
         model: AcceptableModelIdSchema.optional().describe(
           "Optional concrete model name used by the host execution.",
@@ -742,7 +1044,7 @@ export function createAgentPilotServer(
       try {
         const res = runner.updateTask(args);
         return jsonTextResult({
-          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          task: summarize(res.task),
           run: res.run,
         });
       } catch (err) {
@@ -776,7 +1078,7 @@ export function createAgentPilotServer(
         if (!args.taskId) {
           const tasks = runner.store
             .listTasks(project.projectId)
-            .map((t) => summarizeTask(t, runner.getReviewGate(t)));
+            .map((t) => summarize(t));
           return jsonTextResult({ project, tasks, total: tasks.length });
         }
         const task = runner.assertTaskInProject(args.taskId, { cwd: args.cwd });
@@ -791,6 +1093,8 @@ export function createAgentPilotServer(
           stderrTail,
           gitState,
           reviewGate: runner.getReviewGate(task, diff.reviewWhitelist),
+          planGate: runner.getPlanGate(task),
+          planMarkdown: runner.store.readPlanMarkdown(args.taskId, project.projectId),
         });
       } catch (err) {
         return errorResult(err);
@@ -828,7 +1132,7 @@ export function createAgentPilotServer(
         });
         return jsonTextResult({
           timedOut: res.timedOut,
-          tasks: res.tasks.map((t) => summarizeTask(t, runner.getReviewGate(t))),
+          tasks: res.tasks.map((t) => summarize(t)),
         });
       } catch (err) {
         return errorResult(err);
@@ -851,7 +1155,7 @@ export function createAgentPilotServer(
     async (args) => {
       try {
         const task = await runner.stopTask(args.taskId, { cwd: args.cwd });
-        return jsonTextResult({ task: summarizeTask(task, runner.getReviewGate(task)) });
+        return jsonTextResult({ task: summarize(task) });
       } catch (err) {
         return errorResult(err);
       }
@@ -884,6 +1188,7 @@ export function createAgentPilotServer(
           ...diff,
           gitState: runner.getGitState(args.taskId, { projectId: task.projectId }),
           reviewGate: runner.getReviewGate(task, diff.reviewWhitelist),
+          planGate: runner.getPlanGate(task),
         });
       } catch (err) {
         return errorResult(err);
@@ -913,7 +1218,7 @@ export function createAgentPilotServer(
             cwd: input.cwd,
           });
           return jsonTextResult({
-            task: summarizeTask(res.task, res.reviewGate),
+            task: summarize(res.task, res.reviewGate),
             circuitBreakerHit: res.circuitBreakerHit,
             reviewGate: res.reviewGate,
             roleGate:
@@ -972,7 +1277,7 @@ export function createAgentPilotServer(
           { cwd: args.cwd },
         );
         return jsonTextResult({
-          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          task: summarize(res.task),
           removedWorktree: res.removedWorktree,
           deletedBranch: res.deletedBranch,
         });
@@ -1020,7 +1325,7 @@ export function createAgentPilotServer(
     {
       title: "Update Agent Pilot Global Configuration",
       description:
-        "Update and persist global Agent Pilot configuration (plan, tiers.small/large/research, review.pmqa/security, defaults), including per-stage engine ('pi', 'claude', 'codex', 'agy'), model, thinking, and agyModel ('auto' | 'inherit' | 'pro' | 'flash' | 'flash_lite'). review.pmqa/security also support policy ('auto' | 'required' | 'skip'), requiredForCompletion (default true; at least one role must stay required), and maxRounds (1-5 failed rounds circuit breaker). Pass empty string '' for model, thinking, or agyModel to clear back to auto/inherit. Git worktree isolation is mandatory for all write-capable tasks and cannot be disabled: defaults.worktree=false is rejected.",
+        "Update and persist global Agent Pilot configuration (plan, tiers.small/large/research, review.pmqa/security, defaults), including per-stage engine ('pi', 'claude', 'codex', 'agy'), model, thinking, and agyModel ('auto' | 'inherit' | 'pro' | 'flash' | 'flash_lite'). `plan` also supports policy ('auto' | 'required' | 'skip'), requireApproval (boolean, default true), requirePlanReview (boolean, default true), maxPlanReviewRounds (1-5, default 3), and dedicated Plan Reviewer routing (reviewEngine, reviewModel, reviewThinking, reviewAgyModel — pass '' to clear back to inheriting review.pmqa). review.pmqa/security also support policy ('auto' | 'required' | 'skip'), requiredForCompletion (default true; at least one role must stay required), and maxRounds (1-5 failed rounds circuit breaker). Pass empty string '' for model, thinking, or agyModel to clear back to auto/inherit. Git worktree isolation is mandatory for all write-capable tasks and cannot be disabled: defaults.worktree=false is rejected.",
       inputSchema: AgentPilotConfigPatchSchema.shape,
     },
     async (args) => {
@@ -1055,7 +1360,7 @@ export function createAgentPilotServer(
           { cwd: args.cwd },
         );
         return jsonTextResult({
-          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          task: summarize(res.task),
           commitSha: res.commitSha,
           branch: res.branch,
           gitState: res.gitState,
@@ -1094,7 +1399,7 @@ export function createAgentPilotServer(
       try {
         const res = runner.mergeTask(args.taskId, args, { cwd: args.cwd });
         return jsonTextResult({
-          task: summarizeTask(res.task, res.reviewGate),
+          task: summarize(res.task, res.reviewGate),
           mode: res.mode,
           mergeCommit: res.mergeCommit,
           targetBranch: res.targetBranch,
@@ -1188,7 +1493,7 @@ export function createAgentPilotServer(
           selectedProjectId === "all"
             ? runner.store.listTasks(undefined, { includeArchived })
             : runner.store.listTasks(selectedProjectId, { includeArchived })
-        ).map((t) => summarizeTask(t, runner.getReviewGate(t)));
+        ).map((t) => summarize(t));
         const runningCount = tasks.filter((t) => t.status === "running").length;
         const blockedCount = tasks.filter((t) => t.status === "blocked").length;
         const selectedTaskId = args.selectedTaskId ?? tasks[0]?.taskId;
@@ -1253,7 +1558,7 @@ export function createAgentPilotServer(
           activeProjectId === "all"
             ? runner.store.listTasks(undefined, { includeArchived })
             : runner.store.listTasks(activeProjectId, { includeArchived })
-        ).map((t) => summarizeTask(t, runner.getReviewGate(t)));
+        ).map((t) => summarize(t));
         return jsonTextResult({ tasks, projects, activeProjectId, generatedAt: new Date().toISOString() });
       } catch (err) {
         return errorResult(err);
@@ -1293,10 +1598,12 @@ export function createAgentPilotServer(
           task,
           events,
           brief,
+          planMarkdown: runner.store.readPlanMarkdown(args.taskId, task.projectId),
           stderrTail,
           diff: { ...diff, files: filesWithAbs },
           gitState: runner.getGitState(args.taskId, { projectId: task.projectId }),
           reviewGate: runner.getReviewGate(task, diff.reviewWhitelist),
+          planGate: runner.getPlanGate(task),
         });
       } catch (err) {
         return errorResult(err);
@@ -1318,7 +1625,7 @@ export function createAgentPilotServer(
           args.taskId,
           args.projectId ? { projectId: args.projectId } : {},
         );
-        return jsonTextResult({ task: summarizeTask(task, runner.getReviewGate(task)) });
+        return jsonTextResult({ task: summarize(task) });
       } catch (err) {
         return errorResult(err);
       }
@@ -1356,7 +1663,7 @@ export function createAgentPilotServer(
           wait: false,
           ...(args.projectId ? { projectId: args.projectId } : {}),
         });
-        return jsonTextResult({ task: summarizeTask(task, runner.getReviewGate(task)) });
+        return jsonTextResult({ task: summarize(task) });
       } catch (err) {
         return errorResult(err);
       }
@@ -1428,7 +1735,7 @@ export function createAgentPilotServer(
           args.projectId ? { projectId: args.projectId } : {},
         );
         return jsonTextResult({
-          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          task: summarize(res.task),
           removedWorktree: res.removedWorktree,
           deletedBranch: res.deletedBranch,
         });
@@ -1458,7 +1765,7 @@ export function createAgentPilotServer(
           args.projectId ? { projectId: args.projectId } : {},
         );
         return jsonTextResult({
-          task: summarizeTask(res.task, runner.getReviewGate(res.task)),
+          task: summarize(res.task),
           commitSha: res.commitSha,
           branch: res.branch,
           gitState: res.gitState,
@@ -1500,7 +1807,7 @@ export function createAgentPilotServer(
           args.projectId ? { projectId: args.projectId } : {},
         );
         return jsonTextResult({
-          task: summarizeTask(res.task, res.reviewGate),
+          task: summarize(res.task, res.reviewGate),
           mode: res.mode,
           mergeCommit: res.mergeCommit,
           targetBranch: res.targetBranch,
@@ -1536,7 +1843,7 @@ export function createAgentPilotServer(
           args.archived,
           args.projectId ? { projectId: args.projectId } : {},
         );
-        return jsonTextResult({ task: summarizeTask(task, runner.getReviewGate(task)) });
+        return jsonTextResult({ task: summarize(task) });
       } catch (err) {
         return errorResult(err);
       }
@@ -1569,6 +1876,43 @@ export function createAgentPilotServer(
               ? { projectId: args.projectId }
               : {};
         return jsonTextResult(runner.archiveCompletedTasks(scope));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_approve_plan",
+    {
+      title: "App Approve Plan",
+      description:
+        "Internal UI tool: approve or request revisions on a planning task's current plan revision from the desktop console.",
+      inputSchema: {
+        taskId: z.string().trim().min(1).max(512),
+        decision: z.enum(["approve", "reject"]),
+        note: z.string().trim().max(4000).optional(),
+        overrideCircuitBreaker: z.boolean().optional(),
+        planVersion: z.number().int().min(1).optional(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const res = runner.approvePlan({
+          taskId: args.taskId,
+          decision: args.decision,
+          note: args.note,
+          overrideCircuitBreaker: args.overrideCircuitBreaker,
+          planVersion: args.planVersion,
+          ...(args.projectId ? { projectId: args.projectId } : {}),
+        });
+        return jsonTextResult({
+          task: summarize(res.task, undefined, res.planGate),
+          plan: res.plan,
+          planGate: res.planGate,
+        });
       } catch (err) {
         return errorResult(err);
       }

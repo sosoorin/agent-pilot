@@ -34,7 +34,7 @@ import {
   type TaskFilterKind,
 } from "./task-list";
 
-type TaskStatus = "running" | "blocked" | "completed" | "failed" | "stopped";
+type TaskStatus = "planning" | "running" | "blocked" | "completed" | "failed" | "stopped";
 type FilterKind = TaskFilterKind;
 type BlockedReasonKind =
   | "forbidden_file"
@@ -49,7 +49,7 @@ interface BlockedInfo {
   affectedFiles?: string[];
   detectedAt: string;
 }
-type TabKind = "timeline" | "diff" | "brief" | "review";
+type TabKind = "timeline" | "diff" | "brief" | "plan" | "review";
 type ViewMode = "tasks" | "settings";
 
 interface ProjectSummary {
@@ -66,7 +66,14 @@ interface ProjectSummary {
 
 type ExecutionEngine = "pi" | "claude" | "codex" | "agy";
 type AgyModelTier = "auto" | "inherit" | "pro" | "flash" | "flash_lite";
-type RunStage = "implement" | "rework" | "pmqa" | "security" | "plan" | "research";
+type RunStage =
+  | "implement"
+  | "rework"
+  | "pmqa"
+  | "security"
+  | "plan"
+  | "plan_review"
+  | "research";
 type ModelTier = "small" | "large" | "research";
 type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 type MergeStrategy = "merge" | "squash" | "ff-only";
@@ -84,12 +91,33 @@ type ReviewPolicy = "auto" | "required" | "skip";
 type ReviewVerdict = "PASS" | "FAIL" | "N/A";
 type ReviewRoleStatus = "pending" | "passed" | "failed" | "na";
 type ReviewRole = "PMQA" | "Security";
+type PlanPolicy = "auto" | "required" | "skip";
+type PlanStatus =
+  | "none"
+  | "planning"
+  | "drafted"
+  | "review_failed"
+  | "reviewed"
+  | "approved"
+  | "skipped";
+type PlanReviewVerdict = "PASS" | "FAIL";
 
 interface StageEngineConfig {
   engine: ExecutionEngine;
   model?: string;
   thinking?: ThinkingLevel;
   agyModel?: AgyModelTier;
+}
+
+interface PlanStageConfig extends StageEngineConfig {
+  policy?: PlanPolicy;
+  requireApproval?: boolean;
+  requirePlanReview?: boolean;
+  reviewEngine?: ExecutionEngine;
+  reviewModel?: string;
+  reviewThinking?: ThinkingLevel;
+  reviewAgyModel?: AgyModelTier;
+  maxPlanReviewRounds?: number;
 }
 
 interface ReviewStageConfig extends StageEngineConfig {
@@ -103,15 +131,17 @@ interface ReviewStageConfig extends StageEngineConfig {
 /**
  * Stage value used by the settings editor. Review stages additionally carry a
  * policy, `requiredForCompletion` flag, and per-role `maxRounds` limit.
+ * `plan_review` allows `engine: ""` to represent inheriting `review.pmqa`.
  */
-type StageValue = StageEngineConfig & {
+type StageValue = Omit<StageEngineConfig, "engine"> & {
+  engine: ExecutionEngine | "";
   policy?: ReviewPolicy;
   requiredForCompletion?: boolean;
   maxRounds?: number;
 };
 
 interface AgentPilotConfig {
-  plan: StageEngineConfig;
+  plan: PlanStageConfig;
   tiers: {
     small: StageEngineConfig;
     large: StageEngineConfig;
@@ -226,6 +256,25 @@ interface TaskSummary {
     securityTriggered: boolean;
     nextAction: string;
     unresolvedCount: number;
+  };
+  planVersion?: number;
+  planStatus?: PlanStatus;
+  planGate?: {
+    required: boolean;
+    policy: PlanPolicy;
+    requireApproval: boolean;
+    requirePlanReview: boolean;
+    status: PlanStatus;
+    readyForExecution: boolean;
+    planReviewPassed: boolean;
+    approved: boolean;
+    currentVersion: number;
+    reviewRoundCount: number;
+    reviewFailCount: number;
+    maxPlanReviewRounds: number;
+    circuitBreakerHit: boolean;
+    nextAction: string;
+    unresolvedCount?: number;
   };
 }
 
@@ -343,6 +392,106 @@ interface ReviewGateSummary {
   unresolvedItems: ReviewGateUnresolvedItem[];
 }
 
+interface ReviewDisposition {
+  findingId: string;
+  status: string;
+  basis: string;
+}
+
+interface PlanStep {
+  title: string;
+  description: string;
+  files?: string[];
+}
+
+interface PlanSpec {
+  version: number;
+  summary: string;
+  recommendedTier: ModelTier;
+  tierReason: string;
+  goal: string;
+  taskKind?: string;
+  steps: PlanStep[];
+  allowedFiles: string[];
+  forbiddenFiles: string[];
+  contract: string;
+  acceptanceCriteria: string[];
+  verificationCommand?: string;
+  risks?: string[];
+  openQuestions?: string[];
+  designDecisions?: string[];
+  extraContext?: string;
+  plannerEngine?: ExecutionEngine;
+  plannerModel?: string;
+  runNumber?: number;
+  createdAt: string;
+  selfCheckSummary?: string;
+}
+
+interface PlanReviewRound {
+  round: number;
+  planVersion: number;
+  verdict: PlanReviewVerdict;
+  recordedAt: string;
+  summary: string;
+  findings: ReviewFinding[];
+  nonBlocking: ReviewFinding[];
+  dispositions?: ReviewDisposition[];
+  reviewerEngine?: ExecutionEngine;
+  reviewerModel?: string;
+  runNumber?: number;
+}
+
+interface PlanApproval {
+  status: "approved" | "rejected";
+  decidedAt: string;
+  planVersion: number;
+  note?: string;
+  approvedBy: "user" | "auto";
+}
+
+interface PlanRecord {
+  status: PlanStatus;
+  policy: PlanPolicy;
+  requireApproval: boolean;
+  requirePlanReview: boolean;
+  maxPlanReviewRounds: number;
+  skipReason?: string;
+  skippedAt?: string;
+  currentVersion: number;
+  revisions: PlanSpec[];
+  reviews: PlanReviewRound[];
+  approval?: PlanApproval;
+  frozenAt?: string;
+}
+
+interface PlanUnresolvedItem {
+  role: "PlanReview";
+  id: string;
+  severity: string;
+  location: string;
+  description: string;
+  kind: "open_finding" | "non_blocking" | "retained_risk";
+}
+
+interface PlanGateSummary {
+  required: boolean;
+  policy: PlanPolicy;
+  requireApproval: boolean;
+  requirePlanReview: boolean;
+  status: PlanStatus;
+  readyForExecution: boolean;
+  planReviewPassed: boolean;
+  approved: boolean;
+  currentVersion: number;
+  reviewRoundCount: number;
+  reviewFailCount: number;
+  maxPlanReviewRounds: number;
+  circuitBreakerHit: boolean;
+  nextAction: string;
+  unresolvedItems: PlanUnresolvedItem[];
+}
+
 interface TaskDetailPayload {
   task: TaskSummary & {
     runs: Array<{
@@ -367,9 +516,11 @@ interface TaskDetailPayload {
       usage: UsageSummary;
     }>;
     reviews: ReviewRound[];
+    plan?: PlanRecord;
   };
   events: TimelineEntry[];
   brief: string;
+  planMarkdown?: string;
   stderrTail: string;
   diff: {
     isGitRepo: boolean;
@@ -390,9 +541,17 @@ interface TaskDetailPayload {
   };
   gitState?: TaskGitState;
   reviewGate?: ReviewGateSummary;
+  planGate?: PlanGateSummary;
 }
 
-type StageSlot = "plan" | "small" | "large" | "research" | "pmqa" | "security";
+type StageSlot =
+  | "plan"
+  | "plan_review"
+  | "small"
+  | "large"
+  | "research"
+  | "pmqa"
+  | "security";
 
 const ENGINE_OPTIONS: Array<{ value: ExecutionEngine; label: string }> = [
   { value: "pi", label: "pi" },
@@ -431,6 +590,8 @@ const TogglePaneResponseSchema = z
 
 function statusBadgeClass(status: TaskStatus): string {
   switch (status) {
+    case "planning":
+      return "badge badge-planning";
     case "running":
       return "badge badge-running";
     case "blocked":
@@ -474,6 +635,8 @@ function stageBadgeClass(stage: string): string {
       return "badge badge-stage badge-stage-rework";
     case "plan":
       return "badge badge-stage badge-stage-plan";
+    case "plan_review":
+      return "badge badge-stage badge-stage-plan-review";
     case "research":
       return "badge badge-stage badge-stage-research";
     default:
@@ -561,6 +724,53 @@ function resolveRoleMaxRounds(
 
 const REVIEW_ROLES: ReviewRole[] = ["PMQA", "Security"];
 
+function planStatusBadgeClass(status: PlanStatus): string {
+  switch (status) {
+    case "approved":
+      return "badge badge-completed";
+    case "reviewed":
+      return "badge badge-planning";
+    case "review_failed":
+      return "badge badge-failed";
+    case "drafted":
+      return "badge badge-stopped";
+    case "planning":
+      return "badge badge-planning";
+    case "skipped":
+    case "none":
+    default:
+      return "badge badge-neutral";
+  }
+}
+
+/** Compact Plan Gate badge for the task card list. */
+function taskPlanBadge(t: TaskSummary): { label: string; className: string } | null {
+  const gate = t.planGate;
+  if (!gate) return null;
+  if (gate.status === "skipped" || gate.status === "none") return null;
+  if (t.status !== "planning" && gate.readyForExecution) return null;
+
+  if (gate.circuitBreakerHit && !gate.approved) {
+    return { label: "Plan review failed", className: "badge badge-failed" };
+  }
+  if (gate.status === "review_failed") {
+    return { label: "Plan review failed", className: "badge badge-failed" };
+  }
+  if (gate.currentVersion === 0) {
+    return { label: "Drafting plan", className: "badge badge-planning" };
+  }
+  if (gate.requirePlanReview && !gate.planReviewPassed && !(gate.approved && gate.circuitBreakerHit)) {
+    return { label: "Plan review needed", className: "badge badge-stopped" };
+  }
+  if (gate.requireApproval && !gate.approved) {
+    return { label: "Awaiting approval", className: "badge badge-blocked" };
+  }
+  if (gate.readyForExecution && t.status === "planning") {
+    return { label: "Ready to dispatch", className: "badge badge-completed" };
+  }
+  return null;
+}
+
 /** Compact two-key gate badge for the task card list. */
 function taskGateBadge(t: TaskSummary): { label: string; className: string } | null {
   const gate = t.reviewGate;
@@ -605,6 +815,13 @@ function getStage(config: AgentPilotConfig, slot: StageSlot): StageValue {
   switch (slot) {
     case "plan":
       return config.plan;
+    case "plan_review":
+      return {
+        engine: config.plan.reviewEngine ?? "",
+        model: config.plan.reviewModel,
+        thinking: config.plan.reviewThinking,
+        agyModel: config.plan.reviewAgyModel,
+      };
     case "small":
       return config.tiers.small;
     case "large":
@@ -623,19 +840,68 @@ function withStage(
   slot: StageSlot,
   next: StageValue,
 ): AgentPilotConfig {
+  const concreteEngine = (next.engine || "agy") as ExecutionEngine;
+  const asConcrete: StageEngineConfig = {
+    engine: concreteEngine,
+    model: next.model,
+    thinking: next.thinking,
+    agyModel: next.agyModel,
+  };
   switch (slot) {
     case "plan":
-      return { ...config, plan: next };
+      return {
+        ...config,
+        plan: {
+          ...config.plan,
+          engine: concreteEngine,
+          model: next.model,
+          thinking: next.thinking,
+          agyModel: next.agyModel,
+        },
+      };
+    case "plan_review":
+      return {
+        ...config,
+        plan: {
+          ...config.plan,
+          reviewEngine: next.engine ? (next.engine as ExecutionEngine) : undefined,
+          reviewModel: next.engine ? next.model : undefined,
+          reviewThinking: next.engine ? next.thinking : undefined,
+          reviewAgyModel: next.engine === "agy" ? (next.agyModel ?? "inherit") : undefined,
+        },
+      };
     case "small":
-      return { ...config, tiers: { ...config.tiers, small: next } };
+      return { ...config, tiers: { ...config.tiers, small: asConcrete } };
     case "large":
-      return { ...config, tiers: { ...config.tiers, large: next } };
+      return { ...config, tiers: { ...config.tiers, large: asConcrete } };
     case "research":
-      return { ...config, tiers: { ...config.tiers, research: next } };
+      return { ...config, tiers: { ...config.tiers, research: asConcrete } };
     case "pmqa":
-      return { ...config, review: { ...config.review, pmqa: next } };
+      return {
+        ...config,
+        review: {
+          ...config.review,
+          pmqa: {
+            ...asConcrete,
+            policy: next.policy,
+            requiredForCompletion: next.requiredForCompletion,
+            maxRounds: next.maxRounds,
+          },
+        },
+      };
     case "security":
-      return { ...config, review: { ...config.review, security: next } };
+      return {
+        ...config,
+        review: {
+          ...config.review,
+          security: {
+            ...asConcrete,
+            policy: next.policy,
+            requiredForCompletion: next.requiredForCompletion,
+            maxRounds: next.maxRounds,
+          },
+        },
+      };
   }
 }
 
@@ -650,6 +916,9 @@ interface StageRowProps {
   value: StageValue;
   engines: EngineInfo[];
   onChange: (slot: StageSlot, next: StageValue) => void;
+  /** Optional: allow empty engine selection to inherit another stage's routing (e.g. plan_review -> pmqa). */
+  allowInheritEngine?: boolean;
+  inheritEngineLabel?: string;
   /** Review stages only: two-key accounting policy. */
   policy?: ReviewPolicy;
   onPolicyChange?: (slot: StageSlot, policy: ReviewPolicy) => void;
@@ -668,6 +937,8 @@ function StageRow({
   value,
   engines,
   onChange,
+  allowInheritEngine,
+  inheritEngineLabel,
   policy,
   onPolicyChange,
   maxRounds,
@@ -863,7 +1134,7 @@ function StageRow({
         className="select-input"
         value={engine}
         onChange={(e) => {
-          const nextEngine = e.target.value as ExecutionEngine;
+          const nextEngine = e.target.value as ExecutionEngine | "";
           const carryPolicy = {
             ...(value.policy !== undefined ? { policy: value.policy } : {}),
             ...(requiredForCompletion !== undefined ? { requiredForCompletion } : {}),
@@ -871,16 +1142,21 @@ function StageRow({
           };
           onChange(
             slot,
-            nextEngine === "agy"
-              ? {
-                  engine: nextEngine,
-                  agyModel: value.agyModel ?? "inherit",
-                  ...carryPolicy,
-                }
-              : { engine: nextEngine, ...carryPolicy },
+            nextEngine === ""
+              ? { engine: "", ...carryPolicy }
+              : nextEngine === "agy"
+                ? {
+                    engine: nextEngine,
+                    agyModel: value.agyModel ?? (slot === "plan" ? "pro" : "inherit"),
+                    ...carryPolicy,
+                  }
+                : { engine: nextEngine, ...carryPolicy },
           );
         }}
       >
+        {allowInheritEngine && (
+          <option value="">{inheritEngineLabel ?? "Inherit from PMQA"}</option>
+        )}
         {ENGINE_OPTIONS.map((opt) => (
           <option key={opt.value} value={opt.value}>
             {opt.label}
@@ -888,6 +1164,11 @@ function StageRow({
         ))}
       </select>
       <div className="stage-controls">
+        {engine === "" && (
+          <span className="field-sub stage-host-note">
+            Inherits PMQA reviewer routing unless overridden.
+          </span>
+        )}
         {engine === "agy" && renderAgyControls()}
         {engine === "pi" && renderPiControls()}
         {engine === "claude" && renderClaudeControls()}
@@ -1200,6 +1481,9 @@ export function AppView() {
   const [reviewRoleTab, setReviewRoleTab] = useState<ReviewRole>("PMQA");
   // null = show all timeline events (with latest run output); number = filter to that run.
   const [selectedRunNumber, setSelectedRunNumber] = useState<number | null>(null);
+  const [selectedPlanVersion, setSelectedPlanVersion] = useState<number | null>(null);
+  const [planApprovalNote, setPlanApprovalNote] = useState("");
+  const [planOverrideBreaker, setPlanOverrideBreaker] = useState(false);
   const [resumeText, setResumeText] = useState("");
   const [resumeTier, setResumeTier] = useState<"" | ModelTier>("");
   const [commitMessage, setCommitMessage] = useState("");
@@ -1227,6 +1511,18 @@ export function AppView() {
   // can never overwrite another project's tasks.
   const listRequestSeqRef = useRef(0);
   const pollErrorActiveRef = useRef(false);
+  const manualTabByTaskRef = useRef<Set<string>>(new Set());
+  const lastAutoSwitchedTaskIdRef = useRef<string | undefined>(undefined);
+
+  const selectTabManual = useCallback(
+    (nextTab: TabKind) => {
+      if (selectedIdRef.current) {
+        manualTabByTaskRef.current.add(selectedIdRef.current);
+      }
+      setTab(nextTab);
+    },
+    [],
+  );
 
   const showBanner = useCallback(
     (next: { kind: "error" | "info"; text: string } | null, background = false) => {
@@ -1479,17 +1775,38 @@ export function AppView() {
   }, [connected, selectedId, loadDetail]);
 
   // Inspecting a different task always closes any open permanent-delete
-  // confirmation and resets the timeline run filter.
+  // confirmation and resets the timeline run filter and plan revision selection.
   useEffect(() => {
     setDeleteConfirmTaskId(null);
     setSelectedRunNumber(null);
+    setSelectedPlanVersion(null);
+    setPlanApprovalNote("");
+    setPlanOverrideBreaker(false);
   }, [selectedId]);
+
+  useEffect(() => {
+    if (!detail) return;
+    const taskId = detail.task.taskId;
+    if (
+      detail.task.status === "planning" &&
+      !manualTabByTaskRef.current.has(taskId) &&
+      lastAutoSwitchedTaskIdRef.current !== taskId
+    ) {
+      lastAutoSwitchedTaskIdRef.current = taskId;
+      setTab("plan");
+    } else if (detail.task.status !== "planning") {
+      lastAutoSwitchedTaskIdRef.current = taskId;
+      if (!detail.task.plan && !manualTabByTaskRef.current.has(taskId) && tab === "plan") {
+        setTab("timeline");
+      }
+    }
+  }, [detail, tab]);
 
   const anyRunning = useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
   // Status-pill counts (and the topbar badge) never include archived tasks:
   // they are hidden from every non-Archived view.
   const statusCounts = useMemo(() => {
-    const counts = { running: 0, blocked: 0, failed: 0, stopped: 0 };
+    const counts = { planning: 0, running: 0, blocked: 0, failed: 0, stopped: 0 };
     for (const t of tasks) {
       if (isTaskArchived(t) || !(t.status in counts)) continue;
       counts[t.status as keyof typeof counts] += 1;
@@ -1819,6 +2136,27 @@ export function AppView() {
         ...(entry.engine === "agy" ? { agyModel: entry.agyModel ?? "inherit" } : {}),
       });
       const legacyMax = configDraft.defaults.maxReviewRounds ?? 3;
+      const toPlanPatch = (entry: PlanStageConfig) => {
+        const rawMax = entry.maxPlanReviewRounds;
+        const maxPlanReviewRounds =
+          typeof rawMax === "number" && Number.isFinite(rawMax)
+            ? Math.min(5, Math.max(1, Math.trunc(rawMax)))
+            : 3;
+        return {
+          ...toPatch(entry),
+          policy: entry.policy ?? "auto",
+          requireApproval: entry.requireApproval ?? true,
+          requirePlanReview: entry.requirePlanReview ?? true,
+          maxPlanReviewRounds,
+          reviewEngine: entry.reviewEngine ?? "",
+          reviewModel: entry.reviewModel ?? "",
+          reviewThinking: entry.reviewThinking ?? "",
+          reviewAgyModel:
+            entry.reviewEngine === "agy"
+              ? (entry.reviewAgyModel ?? "inherit")
+              : (entry.reviewAgyModel ?? ""),
+        };
+      };
       const toReviewPatch = (
         role: "pmqa" | "security",
         entry: ReviewStageConfig,
@@ -1831,7 +2169,7 @@ export function AppView() {
       const res = await appRef.current.callServerTool({
         name: "app_save_config",
         arguments: {
-          plan: toPatch(configDraft.plan),
+          plan: toPlanPatch(configDraft.plan),
           tiers: {
             small: toPatch(configDraft.tiers.small),
             large: toPatch(configDraft.tiers.large),
@@ -2102,11 +2440,58 @@ export function AppView() {
       filesCount,
       blockedReason: blocked?.reason,
       lastError: detail?.task.lastError ?? selectedSummary.lastError,
+      planGate: detail?.planGate ?? selectedSummary.planGate,
     });
     await appRef.current.sendMessage({
       role: "user",
       content: [{ type: "text", text: msg }],
     });
+  };
+
+  const handleApprovePlan = async (decision: "approve" | "reject", planVersion?: number) => {
+    if (!appRef.current || !selectedId) return;
+    setBusyAction(true);
+    showBanner(null);
+    try {
+      const note = planApprovalNote.trim();
+      const targetProjectId = detail?.task.projectId ?? selectedSummary?.projectId;
+      const targetPlanVersion =
+        planVersion ?? selectedPlanVersion ?? detail?.task.plan?.currentVersion;
+      const res = await appRef.current.callServerTool({
+        name: "app_approve_plan",
+        arguments: {
+          taskId: selectedId,
+          decision,
+          ...(note ? { note } : {}),
+          ...(decision === "approve" && planOverrideBreaker
+            ? { overrideCircuitBreaker: true }
+            : {}),
+          ...(targetPlanVersion !== undefined ? { planVersion: targetPlanVersion } : {}),
+          ...(targetProjectId ? { projectId: targetProjectId } : {}),
+        },
+      });
+      if (res.isError) {
+        showBanner({
+          kind: "error",
+          text:
+            res.content.find((c) => c.type === "text")?.text ??
+            (decision === "approve" ? "Plan approval failed" : "Revision request failed"),
+        });
+      } else {
+        setPlanApprovalNote("");
+        setPlanOverrideBreaker(false);
+        showBanner({
+          kind: "info",
+          text:
+            decision === "approve"
+              ? "Plan approved. Ready to promote to isolated execution."
+              : "Revision requested for the current plan.",
+        });
+      }
+      await refreshList({ forceDetail: true });
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const lastRun = detail?.task.runs[detail.task.runs.length - 1];
@@ -2118,6 +2503,7 @@ export function AppView() {
             enginesUsed: detail.task.enginesUsed ?? selectedSummary?.enginesUsed,
             runs: detail.task.runs,
             reviews: detail.task.reviews,
+            plan: detail.task.plan,
           })
         : [],
     [detail, selectedSummary],
@@ -2156,6 +2542,18 @@ export function AppView() {
   );
   const gitState = detail?.gitState;
   const reviewGate = detail?.reviewGate;
+  const planRecord = detail?.task.plan;
+  const planGate = detail?.planGate;
+  const planRevisions = planRecord?.revisions ?? [];
+  const activePlanSpec = useMemo(() => {
+    if (planRevisions.length === 0) return undefined;
+    const targetVer =
+      selectedPlanVersion ?? planRecord?.currentVersion ?? planRevisions[planRevisions.length - 1].version;
+    return (
+      planRevisions.find((rev) => rev.version === targetVer) ??
+      planRevisions[planRevisions.length - 1]
+    );
+  }, [planRevisions, planRecord?.currentVersion, selectedPlanVersion]);
   const pmqaRoundCount = useMemo(
     () =>
       reviewGate?.pmqa.roundCount ??
@@ -2193,6 +2591,7 @@ export function AppView() {
 
   const renderTaskCard = (t: TaskSummary) => {
     const gateBadge = taskGateBadge(t);
+    const planBadge = taskPlanBadge(t);
     const extraEngines = getAdditionalEngines(t.engine, t.enginesUsed);
     const liveStageLabel =
       t.status === "running" && t.activeStage
@@ -2291,6 +2690,14 @@ export function AppView() {
           )}
           {gateBadge && (
             <span className={gateBadge.className}>{gateBadge.label}</span>
+          )}
+          {planBadge && (
+            <span className={planBadge.className} title={t.planGate?.nextAction}>
+              {planBadge.label}
+            </span>
+          )}
+          {(t.planVersion ?? 0) > 0 && (
+            <span className="badge badge-neutral">Plan v{t.planVersion}</span>
           )}
         </div>
       </button>
@@ -2460,13 +2867,102 @@ export function AppView() {
                   override these global stage mappings.
                 </p>
                 <div className="stage-group-title">Planning</div>
+                <p className="settings-desc">
+                  Pre-execution Plan Gate (`Plan → Plan Review → User Approval → Implement`).
+                  Under `auto`, large/complex write tasks must pass planning first while small or
+                  read-only tasks may dispatch directly; `required` enforces planning on all write
+                  tasks. Project `.agent-pilot.json` overlays may tighten policies but never weaken them.
+                </p>
                 <StageRow
                   slot="plan"
-                  label="Planning"
-                  sub="Task decomposition & brief"
+                  label="Planner"
+                  sub="Task decomposition & contract"
                   value={getStage(configDraft, "plan")}
                   engines={engines}
                   onChange={updateStage}
+                />
+                <div className="plan-settings-controls">
+                  <label className="stage-policy">
+                    <span className="field-sub">Plan policy</span>
+                    <select
+                      className="select-input"
+                      value={configDraft.plan.policy ?? "auto"}
+                      onChange={(e) =>
+                        setConfigDraft({
+                          ...configDraft,
+                          plan: {
+                            ...configDraft.plan,
+                            policy: e.target.value as PlanPolicy,
+                          },
+                        })
+                      }
+                    >
+                      <option value="auto">auto — large write tasks</option>
+                      <option value="required">required — all write tasks</option>
+                      <option value="skip">skip — direct dispatch allowed</option>
+                    </select>
+                  </label>
+                  <label className="stage-max-rounds" htmlFor="plan-max-rounds-input">
+                    <span className="field-sub">Max review rounds</span>
+                    <input
+                      id="plan-max-rounds-input"
+                      type="number"
+                      min={1}
+                      max={5}
+                      className="number-input stage-rounds-input"
+                      value={configDraft.plan.maxPlanReviewRounds ?? 3}
+                      onChange={(e) => {
+                        const val = Math.min(5, Math.max(1, Number(e.target.value) || 3));
+                        setConfigDraft({
+                          ...configDraft,
+                          plan: { ...configDraft.plan, maxPlanReviewRounds: val },
+                        });
+                      }}
+                    />
+                    <span className="field-sub">(1–5)</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={configDraft.plan.requirePlanReview ?? true}
+                      onChange={(e) =>
+                        setConfigDraft({
+                          ...configDraft,
+                          plan: {
+                            ...configDraft.plan,
+                            requirePlanReview: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    <span className="field-sub">Require independent Plan Review</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={configDraft.plan.requireApproval ?? true}
+                      onChange={(e) =>
+                        setConfigDraft({
+                          ...configDraft,
+                          plan: {
+                            ...configDraft.plan,
+                            requireApproval: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    <span className="field-sub">Require explicit user approval</span>
+                  </label>
+                </div>
+                <StageRow
+                  slot="plan_review"
+                  label="Plan Reviewer"
+                  sub="Independent CARD_REVIEW gate"
+                  value={getStage(configDraft, "plan_review")}
+                  engines={engines}
+                  onChange={updateStage}
+                  allowInheritEngine={true}
+                  inheritEngineLabel={`Inherit from PMQA (${configDraft.review.pmqa.engine})`}
                 />
                 <div className="stage-group-title">Worker Tiers</div>
                 <StageRow
@@ -2633,6 +3129,13 @@ export function AppView() {
                       lifecycle.done.length > 0
                         ? `Done (${lifecycle.done.length})`
                         : "Done",
+                  },
+                  {
+                    kind: "planning",
+                    label:
+                      statusCounts.planning > 0
+                        ? `Planning (${statusCounts.planning})`
+                        : "Planning",
                   },
                   {
                     kind: "running",
@@ -3024,6 +3527,21 @@ export function AppView() {
                           Tier Reason: {detail.task.tierReason}
                         </span>
                       )}
+                      {planRecord && (
+                        <span>
+                          Plan:{" "}
+                          <span className={planStatusBadgeClass(planRecord.status)}>
+                            {planRecord.currentVersion > 0
+                              ? `v${planRecord.currentVersion} · ${planRecord.status}`
+                              : planRecord.status}
+                          </span>
+                          {planRecord.frozenAt && (
+                            <span className="badge badge-neutral" style={{ marginLeft: 4 }}>
+                              frozen
+                            </span>
+                          )}
+                        </span>
+                      )}
                       {detail.task.baseCommit && (
                         <span>
                           Base: <code className="mono">{detail.task.baseCommit.slice(0, 8)}</code>
@@ -3101,28 +3619,37 @@ export function AppView() {
                     <button
                       type="button"
                       className={`tab-btn ${tab === "timeline" ? "active" : ""}`}
-                      onClick={() => setTab("timeline")}
+                      onClick={() => selectTabManual("timeline")}
                     >
                       Timeline ({detail.events.length})
                     </button>
                     <button
                       type="button"
                       className={`tab-btn ${tab === "diff" ? "active" : ""}`}
-                      onClick={() => setTab("diff")}
+                      onClick={() => selectTabManual("diff")}
                     >
                       Diff ({detail.diff.files.length})
                     </button>
                     <button
                       type="button"
                       className={`tab-btn ${tab === "brief" ? "active" : ""}`}
-                      onClick={() => setTab("brief")}
+                      onClick={() => selectTabManual("brief")}
                     >
                       Brief
                     </button>
                     <button
                       type="button"
+                      className={`tab-btn ${tab === "plan" ? "active" : ""}`}
+                      onClick={() => selectTabManual("plan")}
+                    >
+                      {planRecord && planRecord.currentVersion > 0
+                        ? `Plan (v${planRecord.currentVersion})`
+                        : "Plan"}
+                    </button>
+                    <button
+                      type="button"
                       className={`tab-btn ${tab === "review" ? "active" : ""}`}
-                      onClick={() => setTab("review")}
+                      onClick={() => selectTabManual("review")}
                     >
                       Review (PMQA {pmqaRoundCount} · Sec {securityRoundCount})
                     </button>
@@ -3427,6 +3954,516 @@ export function AppView() {
                       <pre className="code-block">{detail.brief || "No brief found."}</pre>
                     )}
 
+                    {tab === "plan" && (
+                      <div>
+                        {planGate && (
+                          <div
+                            className={`review-gate-banner ${
+                              planGate.readyForExecution ? "closed" : "open"
+                            }`}
+                          >
+                            <div className="review-gate-head">
+                              <strong>Plan Gate</strong>
+                              <span className={planStatusBadgeClass(planGate.status)}>
+                                {planGate.status}
+                              </span>
+                              <span className="review-gate-required">
+                                Policy: {planGate.policy} ·{" "}
+                                {planGate.readyForExecution
+                                  ? "Ready for execution"
+                                  : "Blocked before dispatch"}
+                              </span>
+                            </div>
+                            <div className="review-gate-roles">
+                              <span className="review-gate-role">
+                                <span className="gate-role-label">Plan Review:</span>
+                                <span
+                                  className={`badge ${
+                                    !planGate.requirePlanReview
+                                      ? "badge-neutral"
+                                      : planGate.planReviewPassed
+                                        ? "badge-completed"
+                                        : planGate.status === "review_failed"
+                                          ? "badge-failed"
+                                          : "badge-stopped"
+                                  }`}
+                                >
+                                  {!planGate.requirePlanReview
+                                    ? "optional"
+                                    : planGate.planReviewPassed
+                                      ? "passed"
+                                      : planGate.status === "review_failed"
+                                        ? "failed"
+                                        : "pending"}
+                                </span>
+                                <span className="field-sub">
+                                  rounds: {planGate.reviewRoundCount} · fails:{" "}
+                                  {planGate.reviewFailCount}/{planGate.maxPlanReviewRounds}
+                                </span>
+                              </span>
+                              <span className="review-gate-role">
+                                <span className="gate-role-label">User Approval:</span>
+                                <span
+                                  className={`badge ${
+                                    !planGate.requireApproval
+                                      ? "badge-neutral"
+                                      : planGate.approved
+                                        ? "badge-completed"
+                                        : "badge-blocked"
+                                  }`}
+                                >
+                                  {!planGate.requireApproval
+                                    ? "auto"
+                                    : planGate.approved
+                                      ? "approved"
+                                      : "pending"}
+                                </span>
+                              </span>
+                              {planRecord?.frozenAt && (
+                                <span className="field-sub mono">
+                                  Frozen: {shortTime(planRecord.frozenAt)}
+                                </span>
+                              )}
+                            </div>
+                            {planGate.nextAction && (
+                              <div className="review-gate-next">
+                                Next action: {planGate.nextAction}
+                              </div>
+                            )}
+                            {planGate.circuitBreakerHit && !planGate.approved && (
+                              <div className="review-gate-line danger">
+                                Plan Review circuit breaker hit ({planGate.reviewFailCount}/
+                                {planGate.maxPlanReviewRounds}) — revise the plan significantly or
+                                approve with a documented override note.
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {!planRecord ? (
+                          <div className="empty-state">
+                            No execution plan recorded for this task.
+                          </div>
+                        ) : planRecord.status === "skipped" ? (
+                          <div className="review-card">
+                            <div className="task-card-head">
+                              <strong>Plan Skipped</strong>
+                              <span className="badge badge-neutral">skipped</span>
+                            </div>
+                            <div style={{ marginTop: 4 }}>
+                              {planRecord.skipReason || "Direct dispatch without a planning card."}
+                            </div>
+                            {planRecord.skippedAt && (
+                              <div className="finding-meta mono" style={{ marginTop: 4 }}>
+                                Skipped at: {planRecord.skippedAt}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <>
+                            {planRecord.approval && (
+                              <div className="review-card">
+                                <div className="task-card-head">
+                                  <strong>User Intake Gate Decision</strong>
+                                  <span
+                                    className={`badge ${
+                                      planRecord.approval.status === "approved"
+                                        ? "badge-completed"
+                                        : "badge-failed"
+                                    }`}
+                                  >
+                                    {planRecord.approval.status} (v{planRecord.approval.planVersion} ·{" "}
+                                    {planRecord.approval.approvedBy})
+                                  </span>
+                                </div>
+                                {planRecord.approval.note && (
+                                  <div style={{ marginTop: 4 }}>{planRecord.approval.note}</div>
+                                )}
+                                <div className="finding-meta mono" style={{ marginTop: 4 }}>
+                                  Decided at: {planRecord.approval.decidedAt}
+                                </div>
+                              </div>
+                            )}
+
+                            {planRecord.currentVersion > 0 &&
+                              !planRecord.frozenAt &&
+                              detail.task.status !== "running" && (
+                                <div className="review-card plan-approval-card">
+                                  <strong>
+                                    Confirm Plan v{planRecord.currentVersion} (Intake Gate)
+                                  </strong>
+                                  <textarea
+                                    className="plan-note-input"
+                                    rows={2}
+                                    placeholder={
+                                      planGate?.circuitBreakerHit && !planGate.approved
+                                        ? "Required when overriding circuit breaker, or specify requested revisions..."
+                                        : "Optional approval note or revision instructions..."
+                                    }
+                                    value={planApprovalNote}
+                                    disabled={busyAction}
+                                    onChange={(e) => setPlanApprovalNote(e.target.value)}
+                                  />
+                                  {planGate?.circuitBreakerHit &&
+                                    !planGate.approved &&
+                                    planGate.requirePlanReview && (
+                                      <label className="checkbox-row" style={{ marginTop: 6 }}>
+                                        <input
+                                          type="checkbox"
+                                          checked={planOverrideBreaker}
+                                          disabled={busyAction}
+                                          onChange={(e) =>
+                                            setPlanOverrideBreaker(e.target.checked)
+                                          }
+                                        />
+                                        <span className="field-sub">
+                                          Override Plan Review circuit breaker (requires non-empty note)
+                                        </span>
+                                      </label>
+                                    )}
+                                  <div className="actions-row" style={{ marginTop: 8 }}>
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary"
+                                      disabled={
+                                        busyAction ||
+                                        Boolean(
+                                          planGate?.requirePlanReview &&
+                                            !planGate.planReviewPassed &&
+                                            !(
+                                              planGate.circuitBreakerHit &&
+                                              planOverrideBreaker &&
+                                              planApprovalNote.trim()
+                                            ),
+                                        )
+                                      }
+                                      onClick={() =>
+                                        void handleApprovePlan(
+                                          "approve",
+                                          activePlanSpec?.version ?? planRecord.currentVersion,
+                                        )
+                                      }
+                                    >
+                                      Approve Plan v{planRecord.currentVersion}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      disabled={busyAction}
+                                      onClick={() =>
+                                        void handleApprovePlan(
+                                          "reject",
+                                          activePlanSpec?.version ?? planRecord.currentVersion,
+                                        )
+                                      }
+                                    >
+                                      Request Revision
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                            {planRevisions.length === 0 ? (
+                              <div className="empty-state">
+                                Waiting for planner to record Plan v1...
+                              </div>
+                            ) : (
+                              <>
+                                {planRevisions.length > 1 && (
+                                  <div className="plan-version-tabs">
+                                    {planRevisions.map((rev) => (
+                                      <button
+                                        key={rev.version}
+                                        type="button"
+                                        className={`pill-btn ${
+                                          activePlanSpec?.version === rev.version ? "active" : ""
+                                        }`}
+                                        onClick={() => setSelectedPlanVersion(rev.version)}
+                                      >
+                                        v{rev.version}
+                                        {rev.version === planRecord.currentVersion
+                                          ? " (current)"
+                                          : ""}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {activePlanSpec && (
+                                  <div className="review-card">
+                                    <div className="task-card-head">
+                                      <strong>
+                                        Plan v{activePlanSpec.version}
+                                        {activePlanSpec.plannerEngine
+                                          ? ` · ${activePlanSpec.plannerEngine}${
+                                              activePlanSpec.plannerModel
+                                                ? ` (${activePlanSpec.plannerModel})`
+                                                : ""
+                                            }`
+                                          : ""}
+                                      </strong>
+                                      <div className="review-round-badges">
+                                        {activePlanSpec.runNumber !== undefined && (
+                                          <button
+                                            type="button"
+                                            className="run-jump-chip mono"
+                                            title={`Inspect Run #${activePlanSpec.runNumber} in Timeline`}
+                                            onClick={() => {
+                                              setSelectedRunNumber(activePlanSpec.runNumber!);
+                                              selectTabManual("timeline");
+                                            }}
+                                          >
+                                            Run #{activePlanSpec.runNumber}
+                                          </button>
+                                        )}
+                                        <span className="badge badge-neutral">
+                                          {activePlanSpec.recommendedTier}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <div className="finding-meta" style={{ marginTop: 4 }}>
+                                      Tier Reason: {activePlanSpec.tierReason}
+                                    </div>
+                                    <div style={{ marginTop: 6 }}>{activePlanSpec.summary}</div>
+
+                                    <div className="review-subsection-title">Goal</div>
+                                    <div className="plan-prose">{activePlanSpec.goal}</div>
+
+                                    <div className="review-subsection-title">
+                                      Steps ({activePlanSpec.steps.length})
+                                    </div>
+                                    <ol className="plan-step-list">
+                                      {activePlanSpec.steps.map((step, idx) => (
+                                        <li key={`${idx}-${step.title}`}>
+                                          <strong>{step.title}</strong> — {step.description}
+                                          {step.files && step.files.length > 0 && (
+                                            <div className="plan-step-files">
+                                              {step.files.map((f) => (
+                                                <code key={f} className="mono">
+                                                  {f}
+                                                </code>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </li>
+                                      ))}
+                                    </ol>
+
+                                    <div className="review-subsection-title">Allowed Files</div>
+                                    <ul className="finding-list">
+                                      {activePlanSpec.allowedFiles.length > 0 ? (
+                                        activePlanSpec.allowedFiles.map((f) => (
+                                          <li key={f}>
+                                            <code className="mono">{f}</code>
+                                          </li>
+                                        ))
+                                      ) : (
+                                        <li>Only files strictly required for the goal</li>
+                                      )}
+                                    </ul>
+
+                                    <div className="review-subsection-title">Forbidden Files</div>
+                                    <ul className="finding-list">
+                                      {activePlanSpec.forbiddenFiles.length > 0 ? (
+                                        activePlanSpec.forbiddenFiles.map((f) => (
+                                          <li key={f}>
+                                            <code className="mono">{f}</code>
+                                          </li>
+                                        ))
+                                      ) : (
+                                        <li>Unrelated modules and lockfiles</li>
+                                      )}
+                                    </ul>
+
+                                    <div className="review-subsection-title">Contract</div>
+                                    <pre className="code-block">{activePlanSpec.contract}</pre>
+
+                                    <div className="review-subsection-title">
+                                      Acceptance Criteria
+                                    </div>
+                                    <ul className="finding-list">
+                                      {activePlanSpec.acceptanceCriteria.map((c, idx) => (
+                                        <li key={`${idx}-${c}`}>{c}</li>
+                                      ))}
+                                    </ul>
+
+                                    {activePlanSpec.verificationCommand && (
+                                      <>
+                                        <div className="review-subsection-title">
+                                          Verification Command
+                                        </div>
+                                        <pre className="code-block">
+                                          {activePlanSpec.verificationCommand}
+                                        </pre>
+                                      </>
+                                    )}
+
+                                    {activePlanSpec.designDecisions &&
+                                      activePlanSpec.designDecisions.length > 0 && (
+                                        <>
+                                          <div className="review-subsection-title">
+                                            Design Decisions
+                                          </div>
+                                          <ul className="finding-list">
+                                            {activePlanSpec.designDecisions.map((d, idx) => (
+                                              <li key={`${idx}-${d}`}>{d}</li>
+                                            ))}
+                                          </ul>
+                                        </>
+                                      )}
+
+                                    {activePlanSpec.risks && activePlanSpec.risks.length > 0 && (
+                                      <>
+                                        <div className="review-subsection-title">Risks</div>
+                                        <ul className="finding-list">
+                                          {activePlanSpec.risks.map((r, idx) => (
+                                            <li key={`${idx}-${r}`}>{r}</li>
+                                          ))}
+                                        </ul>
+                                      </>
+                                    )}
+
+                                    {activePlanSpec.openQuestions &&
+                                      activePlanSpec.openQuestions.length > 0 && (
+                                        <>
+                                          <div className="review-subsection-title">
+                                            Open Questions
+                                          </div>
+                                          <ul className="finding-list">
+                                            {activePlanSpec.openQuestions.map((q, idx) => (
+                                              <li key={`${idx}-${q}`}>{q}</li>
+                                            ))}
+                                          </ul>
+                                        </>
+                                      )}
+
+                                    {activePlanSpec.selfCheckSummary && (
+                                      <>
+                                        <div className="review-subsection-title">
+                                          Planner Self-Check
+                                        </div>
+                                        <div className="plan-prose">
+                                          {activePlanSpec.selfCheckSummary}
+                                        </div>
+                                      </>
+                                    )}
+                                  </div>
+                                )}
+                              </>
+                            )}
+
+                            {planGate && planGate.unresolvedItems.length > 0 && (
+                              <div className="review-card review-unresolved">
+                                <strong>
+                                  Unresolved Plan Review Items ({planGate.unresolvedItems.length})
+                                </strong>
+                                <ul className="finding-list">
+                                  {planGate.unresolvedItems.map((item) => (
+                                    <li key={`${item.kind}-${item.id}-${item.location}`}>
+                                      <code>[{item.id}]</code> <strong>{item.severity}</strong>{" "}
+                                      <code>{item.location}</code> — {item.description}
+                                      {item.kind !== "open_finding" && (
+                                        <span className="finding-meta"> · {item.kind}</span>
+                                      )}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {planRecord.reviews.length > 0 && (
+                              <>
+                                <div className="review-subsection-title" style={{ marginBottom: 6 }}>
+                                  CARD_REVIEW Rounds ({planRecord.reviews.length})
+                                </div>
+                                {planRecord.reviews.map((r) => (
+                                  <div key={`plan-review-${r.round}`} className="review-card">
+                                    <div className="task-card-head">
+                                      <strong>
+                                        Round {r.round} (Plan v{r.planVersion})
+                                        {r.reviewerEngine
+                                          ? ` · ${r.reviewerEngine}${
+                                              r.reviewerModel ? ` (${r.reviewerModel})` : ""
+                                            }`
+                                          : ""}
+                                      </strong>
+                                      <div className="review-round-badges">
+                                        {r.runNumber !== undefined && (
+                                          <button
+                                            type="button"
+                                            className="run-jump-chip mono"
+                                            title={`Inspect Run #${r.runNumber} in Timeline`}
+                                            onClick={() => {
+                                              setSelectedRunNumber(r.runNumber!);
+                                              selectTabManual("timeline");
+                                            }}
+                                          >
+                                            Run #{r.runNumber}
+                                          </button>
+                                        )}
+                                        <span className={reviewVerdictBadgeClass(r.verdict)}>
+                                          {r.verdict}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <div style={{ marginTop: 4 }}>{r.summary}</div>
+                                    {r.findings.length > 0 && (
+                                      <>
+                                        <div className="review-subsection-title">Findings</div>
+                                        <ul className="finding-list">
+                                          {r.findings.map((f) => (
+                                            <li key={f.id}>
+                                              <code>[{f.id}]</code> <strong>{f.severity}</strong>{" "}
+                                              <code>{f.location}</code> — {f.description}
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      </>
+                                    )}
+                                    {(r.nonBlocking ?? []).length > 0 && (
+                                      <>
+                                        <div className="review-subsection-title">Non-blocking</div>
+                                        <ul className="finding-list">
+                                          {(r.nonBlocking ?? []).map((f) => (
+                                            <li key={f.id}>
+                                              <code>[{f.id}]</code> <strong>{f.severity}</strong>{" "}
+                                              <code>{f.location}</code> — {f.description}
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      </>
+                                    )}
+                                    {r.dispositions && r.dispositions.length > 0 && (
+                                      <>
+                                        <div className="review-subsection-title">Dispositions</div>
+                                        <ul className="finding-list">
+                                          {r.dispositions.map((d) => (
+                                            <li key={d.findingId}>
+                                              <code>[{d.findingId}]</code>{" "}
+                                              <strong>{d.status}</strong> — {d.basis}
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      </>
+                                    )}
+                                  </div>
+                                ))}
+                              </>
+                            )}
+
+                            {detail.planMarkdown && (
+                              <details style={{ marginTop: 10 }}>
+                                <summary style={{ cursor: "pointer", fontWeight: 500 }}>
+                                  Rendered plan.md
+                                </summary>
+                                <pre className="code-block">{detail.planMarkdown}</pre>
+                              </details>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+
                     {tab === "review" && (
                       <div>
                         <ReviewGateBanner
@@ -3485,7 +4522,7 @@ export function AppView() {
                           unresolvedItems={reviewRoleUnresolved}
                           onSelectRun={(runNum) => {
                             setSelectedRunNumber(runNum);
-                            setTab("timeline");
+                            selectTabManual("timeline");
                           }}
                         />
                       </div>
@@ -3499,13 +4536,16 @@ export function AppView() {
                       disabled={
                         detail.task.engine === "agy" ||
                         detail.task.status === "running" ||
+                        detail.task.status === "planning" ||
                         busyAction
                       }
                       onChange={(e) => setResumeTier(e.target.value as "" | ModelTier)}
                       title={
-                        detail.task.engine === "agy"
-                          ? "AGY tasks run natively in Antigravity — use 'Send to Chat' to continue or rework."
-                          : "Optional tier override for this resume round"
+                        detail.task.status === "planning"
+                          ? "Task is in planning — use the Plan tab or 'Send to Chat' to review, approve, and dispatch."
+                          : detail.task.engine === "agy"
+                            ? "AGY tasks run natively in Antigravity — use 'Send to Chat' to continue or rework."
+                            : "Optional tier override for this resume round"
                       }
                     >
                       <option value="">Keep model</option>
@@ -3517,18 +4557,25 @@ export function AppView() {
                       type="text"
                       className="resume-input"
                       placeholder={
-                        detail.task.engine === "agy"
-                          ? "AGY tasks run natively in Antigravity — use 'Send to Chat' to continue or rework."
-                          : detail.task.status === "running"
-                            ? "Worker is currently running..."
-                            : detail.task.status === "blocked"
-                              ? "Answer the worker's question to resume..."
-                              : "Send follow-up or rework instructions to worker..."
+                        detail.task.status === "planning"
+                          ? "Task is in planning — review/approve in Plan tab or Send to Chat..."
+                          : detail.task.engine === "agy"
+                            ? "AGY tasks run natively in Antigravity — use 'Send to Chat' to continue or rework."
+                            : detail.task.status === "running"
+                              ? "Worker is currently running..."
+                              : detail.task.status === "blocked"
+                                ? "Answer the worker's question to resume..."
+                                : "Send follow-up or rework instructions to worker..."
                       }
-                      value={detail.task.engine === "agy" ? "" : resumeText}
+                      value={
+                        detail.task.engine === "agy" || detail.task.status === "planning"
+                          ? ""
+                          : resumeText
+                      }
                       disabled={
                         detail.task.engine === "agy" ||
                         detail.task.status === "running" ||
+                        detail.task.status === "planning" ||
                         busyAction
                       }
                       onChange={(e) => setResumeText(e.target.value)}
@@ -3545,6 +4592,7 @@ export function AppView() {
                       disabled={
                         detail.task.engine === "agy" ||
                         detail.task.status === "running" ||
+                        detail.task.status === "planning" ||
                         busyAction ||
                         !resumeText.trim()
                       }

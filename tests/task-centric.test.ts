@@ -1439,6 +1439,7 @@ test("dispatch enforces required tier on write tasks, defaults read_only to rese
     assert.ok(roBrief.includes("**Tier:** `research` — **Tier Reason:** Standalone inspection of src/app.ts"));
 
     // 3. Write-capable AGY task persists sanitized tierReason and renders it in brief.md.
+    saveGlobalConfig(dataDir, { plan: { policy: "skip" } });
     const agyWrite = await runner.dispatch({
       title: "AGY tiered write",
       cwd: repoDir,

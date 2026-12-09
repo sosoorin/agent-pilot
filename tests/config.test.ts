@@ -8,9 +8,11 @@ import {
   DEFAULT_CONFIG,
   loadEffectiveConfig,
   mergeConfigs,
+  mergePlanStageEntry,
   loadGlobalConfig,
   projectOverlayPath,
   resolveExecutionTarget,
+  resolveStageExecutionTarget,
   saveGlobalConfig,
 } from "../src/config.js";
 import { agyInstruction } from "../src/runner.js";
@@ -21,7 +23,14 @@ function tempDir(label: string): string {
 
 test("DEFAULT_CONFIG describes agy plan/review stages with pi CLI tiers", () => {
   assert.equal("defaultTier" in DEFAULT_CONFIG, false);
-  assert.deepEqual(DEFAULT_CONFIG.plan, { engine: "agy", agyModel: "inherit" });
+  assert.deepEqual(DEFAULT_CONFIG.plan, {
+    engine: "agy",
+    agyModel: "pro",
+    policy: "auto",
+    requireApproval: true,
+    requirePlanReview: true,
+    maxPlanReviewRounds: 3,
+  });
   assert.deepEqual(DEFAULT_CONFIG.tiers, {
     small: { engine: "pi" },
     large: { engine: "pi" },
@@ -109,6 +118,10 @@ test("saveGlobalConfig persists multi-engine stages and clears fields with empty
       engine: "pi",
       model: "anthropic/claude-sonnet-4",
       thinking: "high",
+      policy: "auto",
+      requireApproval: true,
+      requirePlanReview: true,
+      maxPlanReviewRounds: 3,
     });
     assert.equal(updated.tiers.small.engine, "claude");
     assert.equal(updated.tiers.small.model, "sonnet");
@@ -954,6 +967,149 @@ test("Security-2: AcceptableModelIdSchema and .agent-pilot.json reject unsafe mo
       assert.equal(effective.config.tiers.small.engine, "pi");
       assert.equal(effective.config.tiers.small.model, "safe/global-model");
     }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("mergePlanStageEntry handles dedicated plan reviewer fields, empty-string clears, and monotonic overlays", () => {
+  const base = DEFAULT_CONFIG.plan;
+  assert.equal(base.engine, "agy");
+  assert.equal(base.agyModel, "pro");
+  assert.equal(base.policy, "auto");
+  assert.equal(base.requireApproval, true);
+  assert.equal(base.requirePlanReview, true);
+  assert.equal(base.maxPlanReviewRounds, 3);
+
+  // Global config can customize policy, toggles, rounds, and dedicated plan_review stage.
+  const globalConfigured = mergePlanStageEntry(
+    base,
+    {
+      policy: "required",
+      requireApproval: false,
+      requirePlanReview: false,
+      maxPlanReviewRounds: 4,
+      reviewEngine: "agy",
+      reviewAgyModel: "flash",
+    },
+    { allowReviewPolicyRelaxation: true },
+  );
+  assert.equal(globalConfigured.policy, "required");
+  assert.equal(globalConfigured.requireApproval, false);
+  assert.equal(globalConfigured.requirePlanReview, false);
+  assert.equal(globalConfigured.maxPlanReviewRounds, 4);
+  assert.equal(globalConfigured.reviewEngine, "agy");
+  assert.equal(globalConfigured.reviewAgyModel, "flash");
+
+  // Switching reviewEngine to a CLI engine clears stale reviewAgyModel.
+  const cliReviewer = mergePlanStageEntry(
+    globalConfigured,
+    { reviewEngine: "codex", reviewModel: "gpt-5-codex", reviewThinking: "high" },
+    { allowReviewPolicyRelaxation: true },
+  );
+  assert.equal(cliReviewer.reviewEngine, "codex");
+  assert.equal(cliReviewer.reviewModel, "gpt-5-codex");
+  assert.equal(cliReviewer.reviewThinking, "high");
+  assert.equal(cliReviewer.reviewAgyModel, undefined);
+
+  // Empty strings clear dedicated reviewer overrides cleanly.
+  const clearedReviewer = mergePlanStageEntry(
+    cliReviewer,
+    { reviewEngine: "", reviewModel: "", reviewThinking: "" },
+    { allowReviewPolicyRelaxation: true },
+  );
+  assert.equal(clearedReviewer.reviewEngine, undefined);
+  assert.equal(clearedReviewer.reviewModel, undefined);
+  assert.equal(clearedReviewer.reviewThinking, undefined);
+
+  // Project overlays cannot relax plan policy, requireApproval, or requirePlanReview.
+  const strictGlobal = mergePlanStageEntry(
+    base,
+    { policy: "auto", requireApproval: true, requirePlanReview: true },
+    { allowReviewPolicyRelaxation: true },
+  );
+  const relaxedOverlayAttempt = mergePlanStageEntry(
+    strictGlobal,
+    { policy: "skip", requireApproval: false, requirePlanReview: false },
+    { allowReviewPolicyRelaxation: false },
+  );
+  assert.equal(relaxedOverlayAttempt.policy, "auto");
+  assert.equal(relaxedOverlayAttempt.requireApproval, true);
+  assert.equal(relaxedOverlayAttempt.requirePlanReview, true);
+
+  // Project overlays CAN tighten auto -> required.
+  const tightenedOverlay = mergePlanStageEntry(
+    strictGlobal,
+    { policy: "required" },
+    { allowReviewPolicyRelaxation: false },
+  );
+  assert.equal(tightenedOverlay.policy, "required");
+
+  // Even global config relaxation via loadEffectiveConfig cannot relax a project overlay below global.
+  const dataDir = tempDir("plan-cfg-data");
+  const repoDir = tempDir("plan-cfg-repo");
+  try {
+    saveGlobalConfig(dataDir, {
+      plan: { engine: "agy", agyModel: "pro", policy: "required", requireApproval: true, requirePlanReview: true },
+    });
+    fs.writeFileSync(
+      path.join(repoDir, ".agent-pilot.json"),
+      JSON.stringify({
+        plan: { policy: "skip", requireApproval: false, requirePlanReview: false },
+      }),
+      "utf8",
+    );
+    const effective = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(effective.config.plan.policy, "required");
+    assert.equal(effective.config.plan.requireApproval, true);
+    assert.equal(effective.config.plan.requirePlanReview, true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveStageExecutionTarget routes plan_review to dedicated reviewer or falls back to review.pmqa", () => {
+  const dataDir = tempDir("plan-rev-data");
+  const repoDir = tempDir("plan-rev-repo");
+  try {
+    // 1. No dedicated reviewEngine -> inherits review.pmqa.
+    saveGlobalConfig(dataDir, {
+      review: { pmqa: { engine: "codex", model: "gpt-5-codex", thinking: "medium" } },
+    });
+    const fallbackEff = loadEffectiveConfig(dataDir, repoDir);
+    const fallbackTarget = resolveStageExecutionTarget({
+      stage: "plan_review",
+      effective: fallbackEff,
+      fallbackAutoModel: (engine) => `${engine}/default`,
+    });
+    assert.equal(fallbackTarget.engine, "codex");
+    assert.equal(fallbackTarget.model, "gpt-5-codex");
+    assert.equal(fallbackTarget.thinking, "medium");
+
+    // 2. Dedicated plan.reviewEngine overrides pmqa cleanly without leaking pmqa model.
+    saveGlobalConfig(dataDir, {
+      plan: { reviewEngine: "claude", reviewModel: "claude-sonnet-4", reviewThinking: "high" },
+    });
+    const dedicatedEff = loadEffectiveConfig(dataDir, repoDir);
+    const dedicatedTarget = resolveStageExecutionTarget({
+      stage: "plan_review",
+      effective: dedicatedEff,
+      fallbackAutoModel: (engine) => `${engine}/default`,
+    });
+    assert.equal(dedicatedTarget.engine, "claude");
+    assert.equal(dedicatedTarget.model, "claude-sonnet-4");
+    assert.equal(dedicatedTarget.thinking, "high");
+
+    // 3. Default plan stage resolves to agy pro.
+    const planTarget = resolveStageExecutionTarget({
+      stage: "plan",
+      effective: dedicatedEff,
+      fallbackAutoModel: (engine) => `${engine}/default`,
+    });
+    assert.equal(planTarget.engine, "agy");
+    assert.equal(planTarget.agyModel, "pro");
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
