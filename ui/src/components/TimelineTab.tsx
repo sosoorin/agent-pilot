@@ -35,6 +35,7 @@ export function TimelineTab({
             <button
               type="button"
               className={`pill-btn ${selectedRunNumber === null ? "active" : ""}`}
+              aria-pressed={selectedRunNumber === null}
               onClick={() => onSelectRun(null)}
             >
               All ({allEventsCount})

@@ -1,22 +1,22 @@
 ---
 version: alpha
 name: Agent Pilot Console
-description: Minimalist developer console design system for the Agent Pilot MCP App, engineered for high information density, crisp status legibility, and seamless adaptation to Antigravity Light and Dark host themes.
+description: Restrained Google Labs Atmospheric Glass design system for the Agent Pilot MCP App, balancing layered frosted depth, high-legibility Light Frost and Dark Midnight palettes, crisp gate semantics, and strict default-src 'none' CSP compliance.
 colors:
   primary: "#2563eb"
   on-primary: "#ffffff"
   secondary: "#475569"
   tertiary: "#0f766e"
-  neutral: "#f1f5f9"
-  surface: "#ffffff"
-  surface-subtle: "#f8fafc"
-  surface-elevated: "#f1f5f9"
+  neutral: "#e6edf9"
+  surface: "#edf2fb"
+  surface-subtle: "#f7faff"
+  surface-elevated: "#e2eaf7"
   on-surface: "#0f172a"
   on-surface-muted: "#475569"
-  border-subtle: "#e2e8f0"
-  border-strong: "#cbd5e1"
+  border-subtle: "#d3deef"
+  border-strong: "#b6c7e2"
   inverse-bg: "#0f172a"
-  inverse-fg: "#ffffff"
+  inverse-fg: "#f8fafc"
   info: "#1d4ed8"
   info-bg: "#eff6ff"
   planning: "#0f766e"
@@ -30,13 +30,13 @@ colors:
   error: "#b91c1c"
   accent-agy: "#6d28d9"
   accent-agy-bg: "#f5f3ff"
-  dark-surface: "#0d1016"
-  dark-surface-subtle: "#131720"
-  dark-surface-elevated: "#1b212e"
-  dark-on-surface: "#f1f5f9"
-  dark-on-surface-muted: "#94a3b8"
-  dark-border-subtle: "#252c3b"
-  dark-border-strong: "#343e52"
+  dark-surface: "#0b1326"
+  dark-surface-subtle: "#131c31"
+  dark-surface-elevated: "#171f33"
+  dark-on-surface: "#e8eefc"
+  dark-on-surface-muted: "#9eb2d4"
+  dark-border-subtle: "#263452"
+  dark-border-strong: "#36496e"
   dark-info: "#93c5fd"
   dark-planning: "#5eead4"
   dark-success: "#86efac"
@@ -92,6 +92,7 @@ rounded:
   sm: 6px
   md: 8px
   lg: 10px
+  xl: 12px
   full: 9999px
 spacing:
   xxs: 2px
@@ -109,8 +110,14 @@ components:
     rounded: "{rounded.sm}"
     padding: "{spacing.sm}"
   button-secondary:
-    backgroundColor: "{colors.surface}"
+    backgroundColor: "{colors.surface-subtle}"
     textColor: "{colors.on-surface}"
+    typography: "{typography.label-md}"
+    rounded: "{rounded.sm}"
+    padding: "{spacing.sm}"
+  button-accent:
+    backgroundColor: "{colors.primary}"
+    textColor: "{colors.on-primary}"
     typography: "{typography.label-md}"
     rounded: "{rounded.sm}"
     padding: "{spacing.sm}"
@@ -155,13 +162,23 @@ components:
     textColor: "{colors.accent-agy}"
     typography: "{typography.label-sm}"
     rounded: "{rounded.full}"
+  glass-panel:
+    backgroundColor: "{colors.surface-subtle}"
+    textColor: "{colors.on-surface}"
+    rounded: "{rounded.xl}"
+    padding: "{spacing.lg}"
+  glass-chrome:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.on-surface}"
+    rounded: "{rounded.lg}"
+    padding: "{spacing.md}"
   task-card:
     backgroundColor: "{colors.surface-subtle}"
     textColor: "{colors.on-surface}"
     rounded: "{rounded.md}"
     padding: "{spacing.lg}"
   task-card-selected:
-    backgroundColor: "{colors.surface}"
+    backgroundColor: "{colors.surface-subtle}"
     textColor: "{colors.on-surface}"
     rounded: "{rounded.md}"
     padding: "{spacing.lg}"
@@ -177,7 +194,7 @@ components:
   surface-dark:
     backgroundColor: "{colors.dark-surface}"
     textColor: "{colors.dark-on-surface}"
-    rounded: "{rounded.md}"
+    rounded: "{rounded.xl}"
   surface-dark-subtle:
     backgroundColor: "{colors.dark-surface-subtle}"
     textColor: "{colors.dark-on-surface-muted}"
@@ -220,71 +237,71 @@ components:
 
 ## Overview
 
-Agent Pilot Console is an Antigravity MCP App designed as a high-density, minimalist developer control plane inspired by Linear and Raycast. It prioritizes rapid triage of concurrent coding agents (`pi`, `claude`, `codex`, and native `agy`), crisp lifecycle gate visibility (`Plan Gate`, `PMQA`, and `Security`), and distraction-free inspection of timelines, diffs, and execution contracts inside narrow side panes as well as full-width views.
+Agent Pilot Console is an Antigravity MCP App designed around a restrained, developer-focused **Google Labs Atmospheric Glass** language. Built for high-density orchestration of concurrent CLI workers (`pi`, `claude`, `codex`) and native Antigravity subagents (`agy`), it pairs luminous mist-blue and deep-midnight atmospheric canvases with floating frosted panes, hairline inner edge highlights, and high-legibility reading surfaces across both narrow side-panes and wide desktop windows.
 
 ## Colors
 
-The palette pairs restrained cool-slate neutrals with high-contrast semantic status tones. Every foreground/background token pair meets or exceeds WCAG AA (4.5:1). At runtime, core surface, text, border, and focus ring tokens dynamically bind to Antigravity host CSS variables (`--color-background-*`, `--color-text-*`, `--color-border-*`, `--color-ring-*`), using the tokens below as authoritative fallbacks.
+The dual-theme palette pairs **Light Frost Glass** and **Dark Midnight Glass** atmospheric foundations with WCAG AA (>= 4.5:1) semantic status tones. Core tokens bridge seamlessly to Antigravity host CSS variables (`--color-background-*`, `--color-text-*`, `--color-border-*`, `--color-ring-*`) while keeping `.shell::before` radial ambient gradients and glass layer tokens legible under both host-provided and fallback themes.
 
-- **Primary (`#2563eb`) & On-Primary (`#ffffff`)**: Reserved for focus rings, active selection indicators, clickable file links, and running-stage accents.
-- **Inverse Action (`#0f172a` / `#ffffff`)**: Used for primary CTA buttons (`Send to Chat`, `Save Configuration`, `Approve Plan`, `Resume`) and active filter pills so primary actions stay crisp in both themes.
-- **Surface Hierarchy (`#ffffff` / `#f8fafc` / `#f1f5f9`)**: Subtle tonal separation distinguishes the primary canvas, toolbar/sidebar chrome, and nested code/metadata blocks without heavy drop shadows.
+- **Light Frost Glass (`#edf2fb` / `#f7faff` / `#e2eaf7`)**: Cool atmospheric mist canvas (`surface`) behind translucent frosted panels (`surface-subtle` with specular edge highlights) and quiet slate controls (`surface-elevated`, `neutral: #e6edf9`). Primary ink (`#0f172a`) and muted slate (`#475569`) sit behind hairline frost borders (`#d3deef`, `#b6c7e2`).
+- **Dark Midnight Glass (`#0b1326` / `#131c31` / `#171f33`)**: Deep midnight navy canvas (`#0b1326`) supporting layered midnight panels (`#131c31`, `#171f33`), crisp sky-tinted text (`#e8eefc`, `#9eb2d4`), and subtle indigo-slate hairlines (`#263452`, `#36496e`).
+- **Primary (`#2563eb`) & Inverse Action (`#0f172a` / `#f8fafc`)**: Cobalt blue drives `:focus-visible` outlines, active task selection accents, clickable file links, and running lifecycle stages; inverse ink drives primary CTA buttons and active filter pills.
 - **Semantic Lifecycle Tones**:
-  - **Info / Running (`#1d4ed8` on `#eff6ff`, dark `#93c5fd`)**: Live execution and active stages.
-  - **Planning (`#0f766e` on `#f0fdfa`, dark `#5eead4`)**: Pre-execution Plan Gate and plan revisions.
-  - **Success / Completed (`#15803d` on `#f0fdf4`, dark `#86efac`)**: Passing reviews, closed gates, and clean git trees.
-  - **Warning / Blocked (`#b45309` on `#fffbeb`, dark `#fcd34d`)**: Escalations requiring user input, pending gates, and circuit-breaker advisories.
-  - **Danger / Failed (`#b91c1c` on `#fef2f2`, dark `#fca5a5`)**: Worker failures, forbidden file violations, and permanent deletion guards.
-  - **AGY Host Accent (`#6d28d9` on `#f5f3ff`, dark `#c4b5fd`)**: Distinguishes native Antigravity subagent stages from external CLI workers.
+  - **Info / Running (`#1d4ed8` on `#eff6ff`, dark `#93c5fd`)**: Active execution, live stage badges, and tool progress.
+  - **Planning (`#0f766e` on `#f0fdfa`, dark `#5eead4`)**: Pre-execution Plan Gate, planner rounds, and revision states.
+  - **Success / Completed (`#15803d` on `#f0fdf4`, dark `#86efac`)**: Passing PMQA/Security checks, closed gates, clean git trees, and diff additions.
+  - **Warning / Blocked (`#b45309` on `#fffbeb`, dark `#fcd34d`)**: Blocked escalations requiring user decisions, pending gates, and circuit-breaker advisories.
+  - **Danger / Failed (`#b91c1c` on `#fef2f2`, dark `#fca5a5`)**: Worker failures, forbidden file violations, diff deletions, and permanent deletion dialogs.
+  - **AGY Host Accent (`#6d28d9` on `#f5f3ff`, dark `#c4b5fd`)**: Distinguishes native Antigravity subagent execution from external CLI workers.
 
 ## Typography
 
-Typography relies exclusively on local system UI sans-serif and monospace stacks—never external font CDNs—to comply with the MCP App `default-src 'none'` CSP.
+Typography uses local system UI sans-serif and monospace stacks exclusively—zero external font URLs or CDN links—to guarantee strict MCP App `default-src 'none'` CSP compliance.
 
-- **Headlines (`headline-md`, `headline-sm`)**: Compact `15px` and `13.5px` semi-bold headings keep task titles and settings section headers scannable without wasting vertical space.
-- **Body (`body-md` 13px, `body-sm` 12px)**: Balanced line height (`1.45`) for dense timeline descriptions, review findings, and plan prose.
-- **Labels (`label-md`, `label-sm`)**: `11px` uppercase tracked labels (`0.04em`) organize panel headers and metadata subsections.
-- **Monospace (`mono-md`, `mono-sm`)**: Used for task IDs, git SHAs, file paths, token counts, costs, diffs, and tool arguments, always paired with `tabular-nums` for vertical alignment.
+- **Disciplined Body Hierarchy**: `headline-md` (`15px` / `600`) for task titles and section heads, `headline-sm` (`13.5px` / `600`) for brand/settings headings, `body-md` (`13px` / `400`) and `body-sm` (`12px` / `400`) at balanced `1.45` line height for timeline descriptions and prose.
+- **Labels (`label-md` 12px, `label-sm` 11px)**: Compact semi-bold labels for buttons, filter pills, stage rail pills, and uppercase `0.04em`-tracked panel subheadings.
+- **Monospace (`mono-md` 12px, `mono-sm` 11px)**: Applied to task IDs, SHAs, file paths, token counts, costs, diff line numbers/stats, and code/patch blocks with `font-variant-numeric: tabular-nums`.
 
 ## Layout
 
-The console operates inside a viewport-locked `.shell` (`100%` height, no outer page scroll) structured around predictable spatial zones:
+The console renders inside a viewport-locked `.shell` (`height: 100%`, `position: relative`, `isolation: isolate`) layered over a non-interactive `.shell::before` radial atmospheric backdrop:
 
-- **Top Bar & Filter Strip**: A compact single-row header housing brand identity, segmented `Tasks` / `Config` navigation, and global `Refresh`, followed by a project switcher and status pill strip.
-- **Master-Detail Split (`.workspace`)**: A two-column CSS Grid (`minmax(260px, 320px) 1fr`) separating the scrollable task queue from the active detail pane. Below `680px` (narrow side-pane widths), it stacks vertically with a bounded top queue (`minmax(140px, 36%)`).
-- **Detail Tabs & Persistent Resume Dock**: The detail pane pins its title/actions header and 5-tab bar (`Timeline`, `Diff`, `Brief`, `Plan`, `Review`), scrolls only `.tab-body`, and anchors the `.resume-bar` composer at the bottom.
-- **Settings View**: Centered single-column container (`max-width: 820px`) grouped into cohesive `settings-section` cards.
+- **Unified Top Chrome (`.topbar`)**: Single frosted glass header housing the luminous `AP` monogram mark, brand title, `Live` / `Needs Input` pills, inline Project Switcher (`<select id="project-switcher">`), segmented `Tasks` / `Config` nav, and `Refresh`.
+- **Floating Glass Master-Detail Split (`.workspace`, `>= 720px`)**: A padded (`10px` gap/inset) two-column grid (`minmax(280px, 340px) 1fr`) pairing the floating `.task-queue-pane` (search input, lifecycle switcher, compact status sub-pills, and scrollable `.task-list`) with the floating `.detail-pane`.
+- **Narrow / Mobile Single-Pane Switch (`< 720px`)**: Switches `.workspace` to single-column (`1fr`) showing either `.task-queue-pane` (`mobile-show-list`) or `.detail-pane` (`mobile-show-detail`, hiding the inactive pane with `display: none` for clean keyboard Tab reachability) with an inline `← Tasks` back button.
+- **Detail Anatomy & Settings**: Pinned `.detail-header` (title, actions, clickable 5-stage Lifecycle Progress Rail, telemetry strip, collapsible Technical Details), accessible `role="tablist"` tabs, scrollable `.tab-body`, and frosted `.resume-bar` dock; `.settings-pane` centers configuration cards with a sticky frosted `.settings-actions-dock`.
 
 ## Elevation & Depth
 
-Hierarchy is established through **1px hairline borders and tonal surface stepping** rather than heavy drop shadows:
+Atmospheric Glass depth separates structural chrome from scrolling density without GPU overdraw:
 
-- Flat cards (`surface-subtle` with `1px solid border-subtle`) sit cleanly on `surface`.
-- Selected task cards and run selectors elevate via `surface` background, a `1px` `--ap-ring` border ring, and a crisp `3px` left accent indicator.
-- Micro-shadows (`0 1px 2px rgba(0, 0, 0, 0.08)`) are restricted solely to active segmented-tab pills (`primary-tab`, `review-role-tab`) to signal tactile switch state.
+- **Ambient Backdrop (`.shell::before`)**: Pure CSS multi-point radial mist gradients at `z-index: 0` (`pointer-events: none`) create atmospheric separation behind floating panels.
+- **Structural Glass Chrome (`backdrop-filter: blur(14px)`)**: Applied strictly to `.topbar`, `.task-queue-pane`, `.detail-pane`, `.resume-bar`, `.settings-actions-dock`, and confirmation/escalation overlays—paired with `1px` `--ap-glass-border` edges and `1px` inset top specular `--ap-glass-highlight` lines.
+- **Translucent List Cards (No Per-Card Blur)**: Repeating `.task-card`, `.task-card-compact`, and `.timeline-item` rows never apply `backdrop-filter`; they rely on lightweight translucent `--ap-glass-card` tints, `1px` borders, and a `3px` left semantic status rail (`[data-status]`).
+- **Reading Glass Surfaces**: High-opacity `--ap-glass-reading` surfaces back `.code-block`, `.review-card`, `.review-gate-banner`, `.role-gate-card`, and `.diff-patch-view` for razor-sharp code and diff contrast.
 
 ## Shapes
 
-The console uses tight, architectural corner radii aligned to control scale:
+Architectural corner radii scale cleanly across glass layers:
 
-- **`xs` (`4px`)**: Inline code chips, blocked affected-file pills, and compact metadata tags.
-- **`sm` (`6px`)**: Standard buttons, form inputs, selects, file rows, run selector rows, and code blocks.
-- **`md` (`8px`)**: Task cards, segmented control tracks, group toggles, review/plan cards, and settings sections.
-- **`full` (`9999px`)**: Status badges, filter pills, run jump chips, and requirement pills.
+- **`xs` (`4px`)**: Inline code chips, technical metadata tags, and diff proportion micro-bars.
+- **`sm` (`6px`)**: Buttons, inputs, selects, file rows, run selector rows, and code blocks.
+- **`md` (`8px`)**: Task cards, segmented tracks, review/gate banners, escalation/delete cards, and lifecycle rail buttons.
+- **`lg` (`10px`) / `xl` (`12px`)**: Floating `.task-queue-pane`, `.detail-pane`, and `.settings-section` glass containers (`12px`).
+- **`full` (`9999px`)**: Status badges, filter pills, run jump chips, and gate status pills.
 
 ## Components
 
-- **Topbar & Segmented Navigation**: Compact header with `AP` monogram badge, live/blocked indicator pills, segmented `Tasks` / `Config` switcher, and `Refresh` trigger.
-- **Task Cards (Active vs. Settled Done)**: Active cards display title, status pill, and a compact metadata cluster (engine badges, live stage, project tag, tier, model, run/tool counts, and gate/plan pills). Settled Done tasks collapse into low-opacity single-row `.task-card-compact` entries with outcome tag and relative timestamp.
-- **Detail Header & Structured KV Strip**: Action buttons follow strict hierarchy (`Send to Chat` primary, `Cleanup Worktree` / `Archive` neutral, `Delete…` subtle danger with an inline two-step `DeleteConfirmCard` alertdialog).
-- **Gate Banners & Review Cards**: `Plan Gate` and `Review Gate` banners use a `4px` left semantic border (`success` when closed/ready, `warning` when open) and structured role chips.
-- **Inputs & Resume Dock**: Crisp `1px` bordered controls with visible `:focus-visible` outlines (`2px solid` ring), disabled cursor states, and Enter-to-submit keyboard flow.
+- **TopBar**: Frosted chrome bar with `AP` luminous badge, live/blocked status indicators, inline project switcher `<select>`, segmented `Tasks`/`Config` switch, and `Refresh`.
+- **Task Queue Pane (`FilterBar` + `TaskList`)**: Sticky frosted search & lifecycle controls (`Active`, `Done`, `Archived` + compact status pills) over structured 3-row task cards (`data-status` accent rail, clamped title + status pill, engine/model/stage row, gate/plan badge + tabular metrics) and compact Done cards.
+- **Task Detail Header & 5-Stage Lifecycle Rail**: Action hierarchy (`Send to Chat` primary, worktree/archive secondary, two-step `alertdialog` delete guard), interactive 5-stage progress rail (`Plan -> Implement -> PMQA -> Security -> Merge`) jumping directly to relevant tabs/roles, compact telemetry strip, and collapsible Technical Details disclosure.
+- **Diff, Plan, Review & Timeline Tabs**: Reading-glass cards, file rows with add/del micro-proportion bars, line-classified unified patch viewer (`meta`, `hunk`, `add`, `del`, `context`), Plan intake gate controls, and `role="tablist"` PMQA/Security review cards.
+- **Resume Bar & Settings Dock**: Sticky frosted bottom input dock and configuration cards with auto-fit Engine Discovery grid and grouped Stage Routing controls.
 
 ## Do's and Don'ts
 
-- **Do** derive all colors, typography, radii, and spacing from `DESIGN.md` tokens and Antigravity host CSS variables (`--color-*`).
-- **Do** ensure every custom status tint (including `planning`, `blocked`, and `agy`) has explicit dark-mode token pairs meeting WCAG AA contrast.
-- **Do** use `tabular-nums` on timestamps, token counts, round counters, and diff line stats.
-- **Don't** reference external font or asset URLs (e.g. Google Fonts); MCP App CSP enforces `default-src 'none'`.
-- **Don't** place ad-hoc inline `style={{ ... }}` attributes in React JSX when a semantic CSS class belongs in `ui/src/styles/`.
-- **Don't** hide focus rings on keyboard navigation; always style `:focus-visible` with the primary ring token.
+- **Do** preserve strict `default-src 'none'` MCP App CSP compliance (no external font URLs, no CDN links, no external images, no `dangerouslySetInnerHTML`).
+- **Do** restrict `backdrop-filter` to structural chrome, floating panes, sticky docks, and dialogs—never on repeating scrolling cards or timeline items.
+- **Do** honor `@media (prefers-reduced-transparency: reduce)` (opaque solid fallbacks) and `@media (prefers-reduced-motion: reduce)`, keep `:focus-visible` rings crisp, and avoid `transition: all`.
+- **Don't** render `task.prUrl` or any server-provided link without `isSafeHttpUrl` validation.
+- **Don't** hide inactive mobile panes with CSS visual transforms alone—use `display: none` so keyboard Tab navigation stays trapped inside the visible pane.

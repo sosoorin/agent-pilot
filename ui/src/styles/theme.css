@@ -35,10 +35,35 @@
 
   --ap-ring-primary: var(--color-ring-primary, var(--dm-color-primary));
 
+  /* Light Frost Glass layers */
+  --ap-ambient-bg:
+    radial-gradient(64% 56% at 10% 0%, rgba(37, 99, 235, 0.14) 0%, transparent 64%),
+    radial-gradient(54% 48% at 92% 10%, rgba(15, 118, 110, 0.11) 0%, transparent 62%),
+    radial-gradient(58% 52% at 50% 100%, rgba(99, 102, 241, 0.1) 0%, transparent 68%),
+    linear-gradient(180deg, var(--dm-color-surface) 0%, #e4ecf9 100%);
+  --ap-glass-chrome: rgba(247, 250, 255, 0.8);
+  --ap-glass-panel: rgba(247, 250, 255, 0.72);
+  --ap-glass-card: rgba(255, 255, 255, 0.76);
+  --ap-glass-card-hover: rgba(255, 255, 255, 0.94);
+  --ap-glass-card-selected: rgba(255, 255, 255, 0.98);
+  --ap-glass-reading: rgba(255, 255, 255, 0.92);
+  --ap-glass-dock: rgba(242, 247, 255, 0.88);
+  --ap-glass-overlay: rgba(247, 250, 255, 0.92);
+  --ap-glass-border: rgba(182, 199, 226, 0.68);
+  --ap-glass-highlight: rgba(255, 255, 255, 0.88);
+  --ap-shadow-glass:
+    0 10px 30px -14px rgba(15, 23, 42, 0.14),
+    0 2px 6px -1px rgba(15, 23, 42, 0.06);
+  --ap-shadow-card-selected:
+    0 4px 14px -4px rgba(37, 99, 235, 0.2),
+    0 0 0 1px var(--ap-ring-primary);
+  --ap-brand-glow: linear-gradient(135deg, #2563eb 0%, #0f766e 100%);
+  --ap-brand-shadow: 0 2px 8px rgba(37, 99, 235, 0.28);
+
   /* Semantic tones */
   --ap-info-bg: var(--color-background-info, var(--dm-color-info-bg));
   --ap-info-text: var(--color-text-info, var(--dm-color-info));
-  --ap-info-border: rgba(37, 99, 235, 0.32);
+  --ap-info-border: rgba(37, 99, 235, 0.34);
 
   --ap-success-bg: var(--color-background-success, var(--dm-color-success-bg));
   --ap-success-text: var(--color-text-success, var(--dm-color-success));
@@ -50,16 +75,16 @@
 
   --ap-danger-bg: var(--color-background-danger, var(--dm-color-danger-bg));
   --ap-danger-text: var(--color-text-danger, var(--dm-color-danger));
-  --ap-danger-border: var(--color-border-danger, #e57373);
+  --ap-danger-border: var(--color-border-danger, #dc2626);
 
   /* Custom domain accents (Planning, Blocked Escalation, Native AGY Engine) */
   --ap-planning-bg: var(--dm-color-planning-bg);
   --ap-planning-text: var(--dm-color-planning);
-  --ap-planning-border: rgba(15, 118, 110, 0.28);
+  --ap-planning-border: rgba(15, 118, 110, 0.32);
 
   --ap-blocked-bg: var(--dm-color-warning-bg);
   --ap-blocked-text: var(--dm-color-warning);
-  --ap-blocked-border: rgba(217, 119, 6, 0.36);
+  --ap-blocked-border: rgba(217, 119, 6, 0.4);
   --ap-blocked-chip-bg: rgba(217, 119, 6, 0.12);
   --ap-blocked-chip-text: #92400e;
   --ap-blocked-hover-bg: rgba(245, 158, 11, 0.22);
@@ -68,12 +93,23 @@
   --ap-agy-text: var(--dm-color-accent-agy);
   --ap-agy-border: rgba(109, 40, 217, 0.32);
 
+  /* Diff tokens */
+  --ap-diff-add-bg: rgba(22, 163, 74, 0.11);
+  --ap-diff-add-text: #14532d;
+  --ap-diff-del-bg: rgba(220, 38, 38, 0.1);
+  --ap-diff-del-text: #7f1d1d;
+  --ap-diff-hunk-bg: rgba(37, 99, 235, 0.1);
+  --ap-diff-hunk-text: #1e40af;
+  --ap-diff-meta-text: #475569;
+
   /* Radii & Shadows */
   --ap-radius-xs: var(--dm-rounded-xs, 4px);
   --ap-radius-sm: var(--dm-rounded-sm, 6px);
   --ap-radius-md: var(--dm-rounded-md, 8px);
+  --ap-radius-lg: var(--dm-rounded-lg, 10px);
+  --ap-radius-xl: var(--dm-rounded-xl, 12px);
   --ap-radius-full: var(--dm-rounded-full, 9999px);
-  --ap-shadow-pill: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --ap-shadow-pill: 0 1px 3px rgba(15, 23, 42, 0.1);
 }
 
 :root[data-theme="dark"] {
@@ -89,35 +125,71 @@
   --ap-border-primary: var(--color-border-primary, var(--dm-color-dark-border-subtle));
   --ap-border-secondary: var(--color-border-secondary, var(--dm-color-dark-border-strong));
 
-  --ap-info-bg: var(--color-background-info, rgba(59, 130, 246, 0.16));
+  /* Dark Midnight Glass layers */
+  --ap-ambient-bg:
+    radial-gradient(62% 54% at 12% 0%, rgba(59, 130, 246, 0.22) 0%, transparent 62%),
+    radial-gradient(50% 46% at 90% 8%, rgba(45, 212, 191, 0.14) 0%, transparent 60%),
+    radial-gradient(60% 55% at 50% 100%, rgba(124, 58, 237, 0.16) 0%, transparent 68%),
+    linear-gradient(180deg, var(--dm-color-dark-surface) 0%, #080f1f 100%);
+  --ap-glass-chrome: rgba(17, 26, 46, 0.8);
+  --ap-glass-panel: rgba(19, 28, 49, 0.74);
+  --ap-glass-card: rgba(23, 33, 58, 0.74);
+  --ap-glass-card-hover: rgba(30, 43, 74, 0.88);
+  --ap-glass-card-selected: rgba(34, 49, 84, 0.94);
+  --ap-glass-reading: rgba(15, 23, 42, 0.9);
+  --ap-glass-dock: rgba(17, 26, 46, 0.88);
+  --ap-glass-overlay: rgba(21, 31, 54, 0.92);
+  --ap-glass-border: rgba(71, 95, 145, 0.42);
+  --ap-glass-highlight: rgba(191, 219, 254, 0.14);
+  --ap-shadow-glass:
+    0 14px 34px -12px rgba(2, 6, 23, 0.65),
+    0 2px 8px -1px rgba(2, 6, 23, 0.35);
+  --ap-shadow-card-selected:
+    0 6px 18px -4px rgba(59, 130, 246, 0.28),
+    0 0 0 1px var(--ap-ring-primary);
+  --ap-brand-glow: linear-gradient(135deg, #3b82f6 0%, #14b8a6 100%);
+  --ap-brand-shadow: 0 2px 10px rgba(59, 130, 246, 0.38);
+
+  --ap-info-bg: var(--color-background-info, rgba(59, 130, 246, 0.18));
   --ap-info-text: var(--color-text-info, var(--dm-color-dark-info));
-  --ap-info-border: rgba(96, 165, 250, 0.36);
+  --ap-info-border: rgba(96, 165, 250, 0.38);
 
-  --ap-success-bg: var(--color-background-success, rgba(34, 197, 94, 0.16));
+  --ap-success-bg: var(--color-background-success, rgba(34, 197, 94, 0.17));
   --ap-success-text: var(--color-text-success, var(--dm-color-dark-success));
+  --ap-success-border: var(--color-border-success, #4ade80);
 
-  --ap-warning-bg: var(--color-background-warning, rgba(245, 158, 11, 0.16));
+  --ap-warning-bg: var(--color-background-warning, rgba(245, 158, 11, 0.17));
   --ap-warning-text: var(--color-text-warning, var(--dm-color-dark-warning));
+  --ap-warning-border: var(--color-border-warning, #fbbf24);
 
-  --ap-danger-bg: var(--color-background-danger, rgba(239, 68, 68, 0.16));
+  --ap-danger-bg: var(--color-background-danger, rgba(239, 68, 68, 0.18));
   --ap-danger-text: var(--color-text-danger, var(--dm-color-dark-danger));
+  --ap-danger-border: var(--color-border-danger, #f87171);
 
-  --ap-planning-bg: rgba(45, 212, 191, 0.14);
+  --ap-planning-bg: rgba(45, 212, 191, 0.16);
   --ap-planning-text: var(--dm-color-dark-planning);
-  --ap-planning-border: rgba(45, 212, 191, 0.32);
+  --ap-planning-border: rgba(45, 212, 191, 0.34);
 
-  --ap-blocked-bg: rgba(245, 158, 11, 0.14);
+  --ap-blocked-bg: rgba(245, 158, 11, 0.16);
   --ap-blocked-text: var(--dm-color-dark-warning);
-  --ap-blocked-border: rgba(251, 191, 36, 0.34);
-  --ap-blocked-chip-bg: rgba(245, 158, 11, 0.18);
+  --ap-blocked-border: rgba(251, 191, 36, 0.36);
+  --ap-blocked-chip-bg: rgba(245, 158, 11, 0.2);
   --ap-blocked-chip-text: #fde68a;
-  --ap-blocked-hover-bg: rgba(245, 158, 11, 0.28);
+  --ap-blocked-hover-bg: rgba(245, 158, 11, 0.3);
 
-  --ap-agy-bg: rgba(167, 139, 250, 0.16);
+  --ap-agy-bg: rgba(167, 139, 250, 0.18);
   --ap-agy-text: var(--dm-color-dark-accent-agy);
-  --ap-agy-border: rgba(167, 139, 250, 0.38);
+  --ap-agy-border: rgba(167, 139, 250, 0.4);
 
-  --ap-shadow-pill: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --ap-diff-add-bg: rgba(34, 197, 94, 0.15);
+  --ap-diff-add-text: #bbf7d0;
+  --ap-diff-del-bg: rgba(239, 68, 68, 0.16);
+  --ap-diff-del-text: #fecaca;
+  --ap-diff-hunk-bg: rgba(59, 130, 246, 0.18);
+  --ap-diff-hunk-text: #93c5fd;
+  --ap-diff-meta-text: #9eb2d4;
+
+  --ap-shadow-pill: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -134,34 +206,112 @@
     --ap-border-primary: var(--color-border-primary, var(--dm-color-dark-border-subtle));
     --ap-border-secondary: var(--color-border-secondary, var(--dm-color-dark-border-strong));
 
-    --ap-info-bg: var(--color-background-info, rgba(59, 130, 246, 0.16));
+    --ap-ambient-bg:
+      radial-gradient(62% 54% at 12% 0%, rgba(59, 130, 246, 0.22) 0%, transparent 62%),
+      radial-gradient(50% 46% at 90% 8%, rgba(45, 212, 191, 0.14) 0%, transparent 60%),
+      radial-gradient(60% 55% at 50% 100%, rgba(124, 58, 237, 0.16) 0%, transparent 68%),
+      linear-gradient(180deg, var(--dm-color-dark-surface) 0%, #080f1f 100%);
+    --ap-glass-chrome: rgba(17, 26, 46, 0.8);
+    --ap-glass-panel: rgba(19, 28, 49, 0.74);
+    --ap-glass-card: rgba(23, 33, 58, 0.74);
+    --ap-glass-card-hover: rgba(30, 43, 74, 0.88);
+    --ap-glass-card-selected: rgba(34, 49, 84, 0.94);
+    --ap-glass-reading: rgba(15, 23, 42, 0.9);
+    --ap-glass-dock: rgba(17, 26, 46, 0.88);
+    --ap-glass-overlay: rgba(21, 31, 54, 0.92);
+    --ap-glass-border: rgba(71, 95, 145, 0.42);
+    --ap-glass-highlight: rgba(191, 219, 254, 0.14);
+    --ap-shadow-glass:
+      0 14px 34px -12px rgba(2, 6, 23, 0.65),
+      0 2px 8px -1px rgba(2, 6, 23, 0.35);
+    --ap-shadow-card-selected:
+      0 6px 18px -4px rgba(59, 130, 246, 0.28),
+      0 0 0 1px var(--ap-ring-primary);
+    --ap-brand-glow: linear-gradient(135deg, #3b82f6 0%, #14b8a6 100%);
+    --ap-brand-shadow: 0 2px 10px rgba(59, 130, 246, 0.38);
+
+    --ap-info-bg: var(--color-background-info, rgba(59, 130, 246, 0.18));
     --ap-info-text: var(--color-text-info, var(--dm-color-dark-info));
-    --ap-info-border: rgba(96, 165, 250, 0.36);
+    --ap-info-border: rgba(96, 165, 250, 0.38);
 
-    --ap-success-bg: var(--color-background-success, rgba(34, 197, 94, 0.16));
+    --ap-success-bg: var(--color-background-success, rgba(34, 197, 94, 0.17));
     --ap-success-text: var(--color-text-success, var(--dm-color-dark-success));
+    --ap-success-border: var(--color-border-success, #4ade80);
 
-    --ap-warning-bg: var(--color-background-warning, rgba(245, 158, 11, 0.16));
+    --ap-warning-bg: var(--color-background-warning, rgba(245, 158, 11, 0.17));
     --ap-warning-text: var(--color-text-warning, var(--dm-color-dark-warning));
+    --ap-warning-border: var(--color-border-warning, #fbbf24);
 
-    --ap-danger-bg: var(--color-background-danger, rgba(239, 68, 68, 0.16));
+    --ap-danger-bg: var(--color-background-danger, rgba(239, 68, 68, 0.18));
     --ap-danger-text: var(--color-text-danger, var(--dm-color-dark-danger));
+    --ap-danger-border: var(--color-border-danger, #f87171);
 
-    --ap-planning-bg: rgba(45, 212, 191, 0.14);
+    --ap-planning-bg: rgba(45, 212, 191, 0.16);
     --ap-planning-text: var(--dm-color-dark-planning);
-    --ap-planning-border: rgba(45, 212, 191, 0.32);
+    --ap-planning-border: rgba(45, 212, 191, 0.34);
 
-    --ap-blocked-bg: rgba(245, 158, 11, 0.14);
+    --ap-blocked-bg: rgba(245, 158, 11, 0.16);
     --ap-blocked-text: var(--dm-color-dark-warning);
-    --ap-blocked-border: rgba(251, 191, 36, 0.34);
-    --ap-blocked-chip-bg: rgba(245, 158, 11, 0.18);
+    --ap-blocked-border: rgba(251, 191, 36, 0.36);
+    --ap-blocked-chip-bg: rgba(245, 158, 11, 0.2);
     --ap-blocked-chip-text: #fde68a;
-    --ap-blocked-hover-bg: rgba(245, 158, 11, 0.28);
+    --ap-blocked-hover-bg: rgba(245, 158, 11, 0.3);
 
-    --ap-agy-bg: rgba(167, 139, 250, 0.16);
+    --ap-agy-bg: rgba(167, 139, 250, 0.18);
     --ap-agy-text: var(--dm-color-dark-accent-agy);
-    --ap-agy-border: rgba(167, 139, 250, 0.38);
+    --ap-agy-border: rgba(167, 139, 250, 0.4);
 
-    --ap-shadow-pill: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --ap-diff-add-bg: rgba(34, 197, 94, 0.15);
+    --ap-diff-add-text: #bbf7d0;
+    --ap-diff-del-bg: rgba(239, 68, 68, 0.16);
+    --ap-diff-del-text: #fecaca;
+    --ap-diff-hunk-bg: rgba(59, 130, 246, 0.18);
+    --ap-diff-hunk-text: #93c5fd;
+    --ap-diff-meta-text: #9eb2d4;
+
+    --ap-shadow-pill: 0 1px 3px rgba(0, 0, 0, 0.45);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --ap-glass-chrome: var(--dm-color-surface-subtle);
+    --ap-glass-panel: var(--dm-color-surface-subtle);
+    --ap-glass-card: #ffffff;
+    --ap-glass-card-hover: var(--dm-color-surface);
+    --ap-glass-card-selected: #ffffff;
+    --ap-glass-reading: #ffffff;
+    --ap-glass-dock: var(--dm-color-surface-elevated);
+    --ap-glass-overlay: var(--dm-color-surface-subtle);
+    --ap-glass-border: var(--dm-color-border-strong);
+    --ap-glass-highlight: transparent;
+  }
+
+  :root[data-theme="dark"] {
+    --ap-glass-chrome: var(--dm-color-dark-surface-subtle);
+    --ap-glass-panel: var(--dm-color-dark-surface-subtle);
+    --ap-glass-card: var(--dm-color-dark-surface-elevated);
+    --ap-glass-card-hover: #1e2943;
+    --ap-glass-card-selected: #202c48;
+    --ap-glass-reading: var(--dm-color-dark-surface-subtle);
+    --ap-glass-dock: var(--dm-color-dark-surface-elevated);
+    --ap-glass-overlay: var(--dm-color-dark-surface-elevated);
+    --ap-glass-border: var(--dm-color-dark-border-strong);
+    --ap-glass-highlight: transparent;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ap-glass-chrome: var(--dm-color-dark-surface-subtle);
+    --ap-glass-panel: var(--dm-color-dark-surface-subtle);
+    --ap-glass-card: var(--dm-color-dark-surface-elevated);
+    --ap-glass-card-hover: #1e2943;
+    --ap-glass-card-selected: #202c48;
+    --ap-glass-reading: var(--dm-color-dark-surface-subtle);
+    --ap-glass-dock: var(--dm-color-dark-surface-elevated);
+    --ap-glass-overlay: var(--dm-color-dark-surface-elevated);
+    --ap-glass-border: var(--dm-color-dark-border-strong);
+    --ap-glass-highlight: transparent;
   }
 }

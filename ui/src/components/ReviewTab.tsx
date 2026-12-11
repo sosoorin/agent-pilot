@@ -95,7 +95,12 @@ function ReviewRolePanel({
   const latestRound = rounds.length > 0 ? rounds[rounds.length - 1] : undefined;
   const roleRoundCount = state?.roundCount ?? rounds.length;
   return (
-    <div className="review-role-panel">
+    <div
+      className="review-role-panel"
+      role="tabpanel"
+      id={`review-tabpanel-${role}`}
+      aria-labelledby={`review-tab-${role}`}
+    >
       {state ? (
         <div className={`role-gate-card ${state.closed ? "closed" : "open"}`}>
           <div className="role-gate-head">
@@ -291,7 +296,9 @@ export function ReviewTab({
               key={role}
               type="button"
               role="tab"
+              id={`review-tab-${role}`}
               aria-selected={reviewRoleTab === role}
+              aria-controls={`review-tabpanel-${role}`}
               className={`review-role-tab ${reviewRoleTab === role ? "active" : ""}`}
               onClick={() => onSelectRoleTab(role)}
             >

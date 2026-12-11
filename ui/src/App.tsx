@@ -3,7 +3,14 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { z } from "zod/v4";
 import { BriefTab } from "./components/BriefTab";
 import { DiffTab } from "./components/DiffTab";
@@ -75,6 +82,8 @@ export function AppView() {
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined);
   const [detail, setDetail] = useState<TaskDetailPayload | null>(null);
   const [filter, setFilter] = useState<FilterKind>("active");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [mobilePane, setMobilePane] = useState<"list" | "detail">("list");
   const [deleteConfirmTaskId, setDeleteConfirmTaskId] = useState<string | null>(null);
   const [doneExpandedOverride, setDoneExpandedOverride] = useState<boolean | null>(null);
   const [tab, setTab] = useState<TabKind>("timeline");
@@ -277,7 +286,10 @@ export function AppView() {
     app.ontoolinput = (params) => {
       const argId = (params.arguments as { selectedTaskId?: string } | undefined)
         ?.selectedTaskId;
-      if (argId) setSelectedId(argId);
+      if (argId) {
+        setSelectedId(argId);
+        setMobilePane("detail");
+      }
     };
 
     app.ontoolresult = (result) => {
@@ -314,6 +326,9 @@ export function AppView() {
         if (targetId !== selectedIdRef.current) {
           setSelectedId(targetId);
           if (!targetId || targetId !== detailRef.current?.task.taskId) setDetail(null);
+        }
+        if (sc.selectedTaskId) {
+          setMobilePane("detail");
         }
       }
     };
@@ -362,6 +377,9 @@ export function AppView() {
     setSelectedPlanVersion(null);
     setPlanApprovalNote("");
     setPlanOverrideBreaker(false);
+    if (!selectedId) {
+      setMobilePane("list");
+    }
   }, [selectedId]);
 
   useEffect(() => {
@@ -469,6 +487,7 @@ export function AppView() {
       setSelectedProjectId(nextProjectId);
       setDoneExpandedOverride(null);
       setDeleteConfirmTaskId(null);
+      setMobilePane("list");
       const app = appRef.current;
       if (!app) return;
       const requestSeq = ++listRequestSeqRef.current;
@@ -1177,6 +1196,31 @@ export function AppView() {
     [reviewGate, reviewRoleTab],
   );
 
+  const detailTabsOrder: TabKind[] = ["timeline", "diff", "brief", "plan", "review"];
+  const handleDetailTabKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const curIndex = detailTabsOrder.indexOf(tab);
+    if (curIndex === -1) return;
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (curIndex + 1) % detailTabsOrder.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (curIndex - 1 + detailTabsOrder.length) % detailTabsOrder.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = detailTabsOrder.length - 1;
+    }
+    if (nextIndex !== null) {
+      event.preventDefault();
+      const nextTab = detailTabsOrder[nextIndex];
+      selectTabManual(nextTab);
+      const nextButton = event.currentTarget.querySelector<HTMLButtonElement>(
+        `#detail-tab-${nextTab}`,
+      );
+      nextButton?.focus();
+    }
+  };
+
   return (
     <div className="shell">
       <TopBar
@@ -1186,6 +1230,11 @@ export function AppView() {
         activeCount={lifecycle.active.length}
         doneCount={lifecycle.done.length}
         archivedCount={lifecycle.archived.length}
+        projects={projects}
+        selectedProjectId={selectedProjectId}
+        selectedProjectExists={selectedProjectExists}
+        activeProject={activeProject}
+        totalProjectTasks={totalProjectTasks}
         banner={banner}
         onSelectTasks={() => {
           if (viewMode !== "tasks") {
@@ -1197,6 +1246,7 @@ export function AppView() {
             void handleOpenSettings();
           }
         }}
+        onProjectChange={(id) => void handleProjectChange(id)}
         onRefresh={() => void (viewMode === "settings" ? loadConfig() : refreshList())}
         onDismissBanner={() => showBanner(null)}
       />
@@ -1218,24 +1268,27 @@ export function AppView() {
           onSaveConfig={() => void handleSaveConfig()}
         />
       ) : (
-        <>
-          <FilterBar
-            projects={projects}
-            selectedProjectId={selectedProjectId}
-            selectedProjectExists={selectedProjectExists}
-            activeProject={activeProject}
-            totalProjectTasks={totalProjectTasks}
-            filter={filter}
-            activeCount={lifecycle.active.length}
-            doneCount={lifecycle.done.length}
-            archivedCount={lifecycle.archived.length}
-            statusCounts={statusCounts}
-            onProjectChange={(id) => void handleProjectChange(id)}
-            onFilterChange={setFilter}
-          />
-          <div className="workspace">
+        <div
+          className={`workspace ${
+            mobilePane === "detail" && selectedId ? "mobile-show-detail" : "mobile-show-list"
+          }`}
+        >
+          <section className="task-queue-pane" aria-label="Task queue">
+            <FilterBar
+              selectedProjectId={selectedProjectId}
+              activeProject={activeProject}
+              searchQuery={searchQuery}
+              filter={filter}
+              activeCount={lifecycle.active.length}
+              doneCount={lifecycle.done.length}
+              archivedCount={lifecycle.archived.length}
+              statusCounts={statusCounts}
+              onSearchQueryChange={setSearchQuery}
+              onFilterChange={setFilter}
+            />
             <TaskList
               filter={filter}
+              searchQuery={searchQuery}
               selectedId={selectedId}
               selectedProjectId={selectedProjectId}
               active={lifecycle.active}
@@ -1244,180 +1297,219 @@ export function AppView() {
               filteredTasks={filteredTasks}
               doneExpanded={doneExpanded}
               busyAction={busyAction}
-              onSelectTask={setSelectedId}
+              onSelectTask={(taskId) => {
+                setSelectedId(taskId);
+                setMobilePane("detail");
+              }}
               onToggleDoneExpanded={() => setDoneExpandedOverride(!doneExpanded)}
               onArchiveCompleted={() => void handleArchiveCompleted()}
               onFilterChange={setFilter}
+              onClearSearch={() => setSearchQuery("")}
             />
+          </section>
 
-            <main className="detail-pane">
-              {!detail ? (
-                <div className="empty-state">
-                  {selectedId
-                    ? "Loading task details..."
-                    : "Select a task to inspect its timeline, diff, and reviews."}
+          <main className="detail-pane">
+            {!detail ? (
+              <div className="empty-state">
+                {selectedId
+                  ? "Loading task details..."
+                  : "Select a task to inspect its timeline, diff, and reviews."}
+              </div>
+            ) : (
+              <>
+                <TaskDetailHeader
+                  detail={detail}
+                  detailEnginesUsed={detailEnginesUsed}
+                  detailActiveEngine={detailActiveEngine}
+                  detailTotalUsage={detailTotalUsage}
+                  busyAction={busyAction}
+                  canMessage={canMessage}
+                  deleteConfirmOpen={deleteConfirmTaskId === detail.task.taskId}
+                  onStop={() => void handleStop()}
+                  onCleanup={() => void handleCleanup()}
+                  onArchive={(taskId, archived, projectId) =>
+                    void handleArchiveTask(taskId, archived, projectId)
+                  }
+                  onToggleDeleteConfirm={() =>
+                    setDeleteConfirmTaskId((cur) =>
+                      cur === detail.task.taskId ? null : detail.task.taskId,
+                    )
+                  }
+                  onConfirmDelete={(taskId, projectId) =>
+                    void handleConfirmDeleteTask(taskId, projectId)
+                  }
+                  onSendToChat={() => void handleSendToChat()}
+                  onSelectBlockedOption={(opt) => setResumeText(`Decision: ${opt}`)}
+                  onJumpToStage={(nextTab, reviewRole) => {
+                    selectTabManual(nextTab);
+                    if (reviewRole) setReviewRoleTab(reviewRole);
+                  }}
+                  onBackToList={() => setMobilePane("list")}
+                />
+
+                <nav
+                  className="tabs"
+                  role="tablist"
+                  aria-label="Task inspection views"
+                  onKeyDown={handleDetailTabKeyDown}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    id="detail-tab-timeline"
+                    aria-selected={tab === "timeline"}
+                    aria-controls="detail-tabpanel"
+                    className={`tab-btn ${tab === "timeline" ? "active" : ""}`}
+                    onClick={() => selectTabManual("timeline")}
+                  >
+                    Timeline ({detail.events.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="detail-tab-diff"
+                    aria-selected={tab === "diff"}
+                    aria-controls="detail-tabpanel"
+                    className={`tab-btn ${tab === "diff" ? "active" : ""}`}
+                    onClick={() => selectTabManual("diff")}
+                  >
+                    Diff ({detail.diff.files.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="detail-tab-brief"
+                    aria-selected={tab === "brief"}
+                    aria-controls="detail-tabpanel"
+                    className={`tab-btn ${tab === "brief" ? "active" : ""}`}
+                    onClick={() => selectTabManual("brief")}
+                  >
+                    Brief
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="detail-tab-plan"
+                    aria-selected={tab === "plan"}
+                    aria-controls="detail-tabpanel"
+                    className={`tab-btn ${tab === "plan" ? "active" : ""}`}
+                    onClick={() => selectTabManual("plan")}
+                  >
+                    {planRecord && planRecord.currentVersion > 0
+                      ? `Plan (v${planRecord.currentVersion})`
+                      : "Plan"}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="detail-tab-review"
+                    aria-selected={tab === "review"}
+                    aria-controls="detail-tabpanel"
+                    className={`tab-btn ${tab === "review" ? "active" : ""}`}
+                    onClick={() => selectTabManual("review")}
+                  >
+                    Review (PMQA {pmqaRoundCount} · Sec {securityRoundCount})
+                  </button>
+                </nav>
+
+                <div
+                  className="tab-body"
+                  role="tabpanel"
+                  id="detail-tabpanel"
+                  aria-labelledby={`detail-tab-${tab}`}
+                >
+                  {tab === "timeline" && (
+                    <TimelineTab
+                      runs={detail.task.runs}
+                      allEventsCount={detail.events.length}
+                      filteredEvents={filteredTimelineEvents}
+                      selectedRunNumber={selectedRunNumber}
+                      outputRun={outputRun}
+                      stderrTail={detail.stderrTail}
+                      onSelectRun={setSelectedRunNumber}
+                    />
+                  )}
+
+                  {tab === "diff" && (
+                    <DiffTab
+                      detail={detail}
+                      reviewGate={reviewGate}
+                      commitMessage={commitMessage}
+                      mergeStrategy={mergeStrategy}
+                      mergeCommitMessage={mergeCommitMessage}
+                      mergeCleanup={mergeCleanup}
+                      busyAction={busyAction}
+                      onCommitMessageChange={setCommitMessage}
+                      onMergeStrategyChange={setMergeStrategy}
+                      onMergeCommitMessageChange={setMergeCommitMessage}
+                      onMergeCleanupChange={setMergeCleanup}
+                      onCommit={() => void handleCommit()}
+                      onMerge={() => void handleMerge()}
+                      onOpenFile={(absPath) => void handleOpenFile(absPath)}
+                    />
+                  )}
+
+                  {tab === "brief" && <BriefTab brief={detail.brief} />}
+
+                  {tab === "plan" && (
+                    <PlanTab
+                      taskStatus={detail.task.status}
+                      planRecord={planRecord}
+                      planGate={planGate}
+                      planMarkdown={detail.planMarkdown}
+                      activePlanSpec={activePlanSpec}
+                      selectedPlanVersion={selectedPlanVersion}
+                      planApprovalNote={planApprovalNote}
+                      planOverrideBreaker={planOverrideBreaker}
+                      busyAction={busyAction}
+                      onSelectPlanVersion={setSelectedPlanVersion}
+                      onApprovalNoteChange={setPlanApprovalNote}
+                      onOverrideBreakerChange={setPlanOverrideBreaker}
+                      onApprovePlan={(decision, version) =>
+                        void handleApprovePlan(decision, version)
+                      }
+                      onSelectRun={(runNum) => {
+                        setSelectedRunNumber(runNum);
+                        selectTabManual("timeline");
+                      }}
+                    />
+                  )}
+
+                  {tab === "review" && (
+                    <ReviewTab
+                      reviewGate={reviewGate}
+                      reviewRoleTab={reviewRoleTab}
+                      pmqaRoundCount={pmqaRoundCount}
+                      securityRoundCount={securityRoundCount}
+                      pmqaMaxRounds={pmqaMaxRounds}
+                      securityMaxRounds={securityMaxRounds}
+                      reviewRoleState={reviewRoleState}
+                      reviewRoleMaxRounds={reviewRoleMaxRounds}
+                      reviewRoleRounds={reviewRoleRounds}
+                      reviewRoleUnresolved={reviewRoleUnresolved}
+                      onSelectRoleTab={setReviewRoleTab}
+                      onSelectRun={(runNum) => {
+                        setSelectedRunNumber(runNum);
+                        selectTabManual("timeline");
+                      }}
+                    />
+                  )}
                 </div>
-              ) : (
-                <>
-                  <TaskDetailHeader
-                    detail={detail}
-                    detailEnginesUsed={detailEnginesUsed}
-                    detailActiveEngine={detailActiveEngine}
-                    detailTotalUsage={detailTotalUsage}
-                    busyAction={busyAction}
-                    canMessage={canMessage}
-                    deleteConfirmOpen={deleteConfirmTaskId === detail.task.taskId}
-                    onStop={() => void handleStop()}
-                    onCleanup={() => void handleCleanup()}
-                    onArchive={(taskId, archived, projectId) =>
-                      void handleArchiveTask(taskId, archived, projectId)
-                    }
-                    onToggleDeleteConfirm={() =>
-                      setDeleteConfirmTaskId((cur) =>
-                        cur === detail.task.taskId ? null : detail.task.taskId,
-                      )
-                    }
-                    onConfirmDelete={(taskId, projectId) =>
-                      void handleConfirmDeleteTask(taskId, projectId)
-                    }
-                    onSendToChat={() => void handleSendToChat()}
-                    onSelectBlockedOption={(opt) => setResumeText(`Decision: ${opt}`)}
-                  />
 
-                  <nav className="tabs">
-                    <button
-                      type="button"
-                      className={`tab-btn ${tab === "timeline" ? "active" : ""}`}
-                      onClick={() => selectTabManual("timeline")}
-                    >
-                      Timeline ({detail.events.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={`tab-btn ${tab === "diff" ? "active" : ""}`}
-                      onClick={() => selectTabManual("diff")}
-                    >
-                      Diff ({detail.diff.files.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={`tab-btn ${tab === "brief" ? "active" : ""}`}
-                      onClick={() => selectTabManual("brief")}
-                    >
-                      Brief
-                    </button>
-                    <button
-                      type="button"
-                      className={`tab-btn ${tab === "plan" ? "active" : ""}`}
-                      onClick={() => selectTabManual("plan")}
-                    >
-                      {planRecord && planRecord.currentVersion > 0
-                        ? `Plan (v${planRecord.currentVersion})`
-                        : "Plan"}
-                    </button>
-                    <button
-                      type="button"
-                      className={`tab-btn ${tab === "review" ? "active" : ""}`}
-                      onClick={() => selectTabManual("review")}
-                    >
-                      Review (PMQA {pmqaRoundCount} · Sec {securityRoundCount})
-                    </button>
-                  </nav>
-
-                  <div className="tab-body">
-                    {tab === "timeline" && (
-                      <TimelineTab
-                        runs={detail.task.runs}
-                        allEventsCount={detail.events.length}
-                        filteredEvents={filteredTimelineEvents}
-                        selectedRunNumber={selectedRunNumber}
-                        outputRun={outputRun}
-                        stderrTail={detail.stderrTail}
-                        onSelectRun={setSelectedRunNumber}
-                      />
-                    )}
-
-                    {tab === "diff" && (
-                      <DiffTab
-                        detail={detail}
-                        reviewGate={reviewGate}
-                        commitMessage={commitMessage}
-                        mergeStrategy={mergeStrategy}
-                        mergeCommitMessage={mergeCommitMessage}
-                        mergeCleanup={mergeCleanup}
-                        busyAction={busyAction}
-                        onCommitMessageChange={setCommitMessage}
-                        onMergeStrategyChange={setMergeStrategy}
-                        onMergeCommitMessageChange={setMergeCommitMessage}
-                        onMergeCleanupChange={setMergeCleanup}
-                        onCommit={() => void handleCommit()}
-                        onMerge={() => void handleMerge()}
-                        onOpenFile={(absPath) => void handleOpenFile(absPath)}
-                      />
-                    )}
-
-                    {tab === "brief" && <BriefTab brief={detail.brief} />}
-
-                    {tab === "plan" && (
-                      <PlanTab
-                        taskStatus={detail.task.status}
-                        planRecord={planRecord}
-                        planGate={planGate}
-                        planMarkdown={detail.planMarkdown}
-                        activePlanSpec={activePlanSpec}
-                        selectedPlanVersion={selectedPlanVersion}
-                        planApprovalNote={planApprovalNote}
-                        planOverrideBreaker={planOverrideBreaker}
-                        busyAction={busyAction}
-                        onSelectPlanVersion={setSelectedPlanVersion}
-                        onApprovalNoteChange={setPlanApprovalNote}
-                        onOverrideBreakerChange={setPlanOverrideBreaker}
-                        onApprovePlan={(decision, version) =>
-                          void handleApprovePlan(decision, version)
-                        }
-                        onSelectRun={(runNum) => {
-                          setSelectedRunNumber(runNum);
-                          selectTabManual("timeline");
-                        }}
-                      />
-                    )}
-
-                    {tab === "review" && (
-                      <ReviewTab
-                        reviewGate={reviewGate}
-                        reviewRoleTab={reviewRoleTab}
-                        pmqaRoundCount={pmqaRoundCount}
-                        securityRoundCount={securityRoundCount}
-                        pmqaMaxRounds={pmqaMaxRounds}
-                        securityMaxRounds={securityMaxRounds}
-                        reviewRoleState={reviewRoleState}
-                        reviewRoleMaxRounds={reviewRoleMaxRounds}
-                        reviewRoleRounds={reviewRoleRounds}
-                        reviewRoleUnresolved={reviewRoleUnresolved}
-                        onSelectRoleTab={setReviewRoleTab}
-                        onSelectRun={(runNum) => {
-                          setSelectedRunNumber(runNum);
-                          selectTabManual("timeline");
-                        }}
-                      />
-                    )}
-                  </div>
-
-                  <ResumeBar
-                    engine={detail.task.engine}
-                    status={detail.task.status}
-                    resumeTier={resumeTier}
-                    resumeText={resumeText}
-                    busyAction={busyAction}
-                    onTierChange={setResumeTier}
-                    onTextChange={setResumeText}
-                    onResume={() => void handleResume()}
-                  />
-                </>
-              )}
-            </main>
-          </div>
-        </>
+                <ResumeBar
+                  engine={detail.task.engine}
+                  status={detail.task.status}
+                  resumeTier={resumeTier}
+                  resumeText={resumeText}
+                  busyAction={busyAction}
+                  onTierChange={setResumeTier}
+                  onTextChange={setResumeText}
+                  onResume={() => void handleResume()}
+                />
+              </>
+            )}
+          </main>
+        </div>
       )}
     </div>
   );

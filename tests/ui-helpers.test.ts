@@ -16,6 +16,13 @@ import {
   resolveRoleMaxRounds,
   withStage,
 } from "../ui/src/utils/config.js";
+import {
+  classifyPatchLines,
+  computeDiffBarSegments,
+  deriveLifecycleSteps,
+  matchesTaskSearch,
+  type LifecycleDetailInput,
+} from "../ui/src/utils/ui-overhaul.js";
 
 test("isSafeHttpUrl allows http/https URLs and rejects unsafe or malformed ones", () => {
   assert.equal(isSafeHttpUrl("https://github.com/org/repo/pull/1"), true);
@@ -341,4 +348,279 @@ test("config helpers clamp rounds, resolve policies, and round-trip stage update
   });
   assert.equal(clearedReviewer.plan.reviewEngine, undefined);
   assert.equal(clearedReviewer.plan.reviewAgyModel, undefined);
+});
+
+test("matchesTaskSearch matches across task title, ID, engine, model, branch, and projectName", () => {
+  const task = {
+    taskId: "20261211-auth-fix-a1b2",
+    title: "Refactor Token Middleware",
+    engine: "claude",
+    model: "anthropic/claude-sonnet-4",
+    branch: "agent-pilot/20261211-auth-fix-a1b2",
+    projectName: "pi-pilot",
+  };
+
+  assert.equal(matchesTaskSearch(task, ""), true);
+  assert.equal(matchesTaskSearch(task, "   \t\n "), true);
+  assert.equal(matchesTaskSearch(task, "TOKEN"), true);
+  assert.equal(matchesTaskSearch(task, "a1b2"), true);
+  assert.equal(matchesTaskSearch(task, "CLAUDE"), true);
+  assert.equal(matchesTaskSearch(task, "sonnet-4"), true);
+  assert.equal(matchesTaskSearch(task, "agent-pilot/20261211"), true);
+  assert.equal(matchesTaskSearch(task, "pi-pilot"), true);
+  assert.equal(matchesTaskSearch(task, "nonexistent-needle"), false);
+
+  assert.equal(
+    matchesTaskSearch({ taskId: "t-1", title: "Minimal", engine: "pi" }, "minimal"),
+    true,
+  );
+  assert.equal(
+    matchesTaskSearch({ taskId: "t-1", title: "Minimal", engine: "pi" }, "branch"),
+    false,
+  );
+});
+
+test("deriveLifecycleSteps tracks planning, approval block, circuit breaker failure, and active stages", () => {
+  const drafting: LifecycleDetailInput = {
+    task: {
+      status: "planning",
+      activeStage: "plan",
+      runCount: 1,
+      worktree: true,
+      taskKind: "feature",
+      plan: { status: "planning" },
+    },
+    planGate: {
+      status: "planning",
+      readyForExecution: false,
+      planReviewPassed: false,
+      approved: false,
+      requireApproval: true,
+      circuitBreakerHit: false,
+      nextAction: "Record Plan v1",
+    },
+  };
+  const draftingSteps = deriveLifecycleSteps(drafting);
+  assert.deepEqual(
+    draftingSteps.map((s) => [s.id, s.state, s.targetTab]),
+    [
+      ["plan", "active", "plan"],
+      ["implement", "pending", "timeline"],
+      ["pmqa", "pending", "review"],
+      ["security", "pending", "review"],
+      ["merge", "pending", "diff"],
+    ],
+  );
+  assert.equal(draftingSteps[2].targetReviewRole, "PMQA");
+  assert.equal(draftingSteps[3].targetReviewRole, "Security");
+
+  const awaitingApproval = deriveLifecycleSteps({
+    task: {
+      status: "planning",
+      runCount: 2,
+      worktree: true,
+      taskKind: "feature",
+      plan: { status: "reviewed" },
+    },
+    planGate: {
+      status: "reviewed",
+      readyForExecution: false,
+      planReviewPassed: true,
+      approved: false,
+      requireApproval: true,
+      circuitBreakerHit: false,
+      nextAction: "Approve Plan v1",
+    },
+  });
+  assert.equal(awaitingApproval[0].state, "blocked");
+  assert.equal(awaitingApproval[1].state, "pending");
+
+  const planFailed = deriveLifecycleSteps({
+    task: {
+      status: "planning",
+      runCount: 3,
+      worktree: true,
+      taskKind: "feature",
+      plan: { status: "review_failed" },
+    },
+    planGate: {
+      status: "review_failed",
+      readyForExecution: false,
+      planReviewPassed: false,
+      approved: false,
+      requireApproval: true,
+      circuitBreakerHit: true,
+      nextAction: "Revise or override",
+    },
+  });
+  assert.equal(planFailed[0].state, "failed");
+
+  const runningImpl = deriveLifecycleSteps({
+    task: {
+      status: "running",
+      activeStage: "implement",
+      runCount: 1,
+      worktree: true,
+      taskKind: "chore",
+      plan: { status: "skipped", skipReason: "Small task" },
+    },
+    planGate: {
+      status: "skipped",
+      readyForExecution: true,
+      planReviewPassed: true,
+      approved: true,
+      requireApproval: false,
+      circuitBreakerHit: false,
+      nextAction: "",
+    },
+  });
+  assert.equal(runningImpl[0].state, "skipped");
+  assert.equal(runningImpl[1].state, "active");
+  assert.equal(runningImpl[4].state, "pending");
+
+  const readyToMerge = deriveLifecycleSteps({
+    task: {
+      status: "completed",
+      runCount: 2,
+      worktree: true,
+      taskKind: "feature",
+      plan: { status: "approved", frozenAt: "2026-12-11T00:00:00.000Z" },
+    },
+    planGate: {
+      status: "approved",
+      readyForExecution: true,
+      planReviewPassed: true,
+      approved: true,
+      requireApproval: true,
+      circuitBreakerHit: false,
+      nextAction: "",
+    },
+    reviewGate: {
+      closed: true,
+      securityTriggered: false,
+      pmqa: { status: "passed", policy: "required" },
+      security: { status: "na", policy: "auto", summary: "No security surface" },
+    },
+    gitState: { dirty: false, aheadCount: 2, merged: false },
+  });
+  assert.deepEqual(
+    readyToMerge.map((s) => s.state),
+    ["done", "done", "done", "skipped", "active"],
+  );
+
+  const researchMergedCheck = deriveLifecycleSteps({
+    task: {
+      status: "blocked",
+      runCount: 1,
+      worktree: false,
+      taskKind: "research",
+    },
+    reviewGate: {
+      closed: false,
+      securityTriggered: true,
+      securityTriggerReason: "Auth file touched",
+      pmqa: { status: "failed" },
+      security: { status: "pending", policy: "auto" },
+    },
+  });
+  assert.equal(researchMergedCheck[0].state, "skipped");
+  assert.equal(researchMergedCheck[1].state, "blocked");
+  assert.equal(researchMergedCheck[2].state, "failed");
+  assert.equal(researchMergedCheck[3].state, "pending");
+  assert.match(researchMergedCheck[3].tooltip, /Auth file touched/);
+  assert.equal(researchMergedCheck[4].state, "skipped");
+  assert.equal(researchMergedCheck[4].tooltip, "No worktree merge required");
+});
+
+test("deriveLifecycleSteps handles running review stages, merged state, and cleaned worktree", () => {
+  const pmqaRunning = deriveLifecycleSteps({
+    task: {
+      status: "running",
+      activeStage: "pmqa",
+      runCount: 2,
+      worktree: true,
+      taskKind: "feature",
+      cleanedUpAt: "2026-12-11T01:00:00.000Z",
+    },
+    reviewGate: {
+      closed: false,
+      securityTriggered: false,
+      pmqa: { status: "pending" },
+      security: { status: "pending", policy: "auto" },
+    },
+  });
+  assert.equal(pmqaRunning[1].state, "done");
+  assert.equal(pmqaRunning[2].state, "active");
+  assert.equal(pmqaRunning[4].state, "skipped");
+
+  const mergedTask = deriveLifecycleSteps({
+    task: {
+      status: "completed",
+      runCount: 1,
+      worktree: true,
+      taskKind: "feature",
+      mergedAt: "2026-12-11T02:00:00.000Z",
+      mergedIntoBranch: "main",
+    },
+    reviewGate: {
+      closed: true,
+      securityTriggered: true,
+      pmqa: { status: "passed" },
+      security: { status: "passed" },
+    },
+    gitState: { dirty: false, aheadCount: 0, merged: true },
+  });
+  assert.equal(mergedTask[3].state, "done");
+  assert.equal(mergedTask[4].state, "done");
+  assert.match(mergedTask[4].tooltip, /main/);
+});
+
+test("classifyPatchLines categorizes unified diff metadata, hunks, adds, dels, and context", () => {
+  assert.deepEqual(classifyPatchLines(""), []);
+
+  const patch = [
+    "diff --git a/src/app.ts b/src/app.ts",
+    "new file mode 100644",
+    "index 0000000..1234567",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    "@@ -1,4 +1,5 @@",
+    " const unchanged = true;",
+    "-const removed = 1;",
+    "---",
+    "+const added = 2;",
+    "+++",
+    "rename from old.ts",
+    "deleted file mode 100644",
+    "",
+  ].join("\n");
+
+  const lines = classifyPatchLines(patch);
+  assert.deepEqual(
+    lines.map((l) => [l.index, l.kind, l.text]),
+    [
+      [0, "meta", "diff --git a/src/app.ts b/src/app.ts"],
+      [1, "meta", "new file mode 100644"],
+      [2, "meta", "index 0000000..1234567"],
+      [3, "meta", "--- a/src/app.ts"],
+      [4, "meta", "+++ b/src/app.ts"],
+      [5, "hunk", "@@ -1,4 +1,5 @@"],
+      [6, "context", " const unchanged = true;"],
+      [7, "del", "-const removed = 1;"],
+      [8, "del", "---"],
+      [9, "add", "+const added = 2;"],
+      [10, "add", "+++"],
+      [11, "meta", "rename from old.ts"],
+      [12, "meta", "deleted file mode 100644"],
+    ],
+  );
+});
+
+test("computeDiffBarSegments produces proportional bounded widths", () => {
+  assert.deepEqual(computeDiffBarSegments(0, 0), { addWidth: 0, delWidth: 0 });
+  assert.deepEqual(computeDiffBarSegments(10, 0, 48), { addWidth: 48, delWidth: 0 });
+  assert.deepEqual(computeDiffBarSegments(0, 5, 48), { addWidth: 0, delWidth: 48 });
+  const mixed = computeDiffBarSegments(99, 1, 48);
+  assert.equal(mixed.addWidth + mixed.delWidth, 48);
+  assert.equal(mixed.delWidth >= 2, true);
 });

@@ -1,12 +1,9 @@
-import { projectOptionLabel } from "../polling";
 import type { FilterKind, ProjectSummary } from "../types";
 
 export interface FilterBarProps {
-  projects: ProjectSummary[];
   selectedProjectId: string;
-  selectedProjectExists: boolean;
   activeProject?: ProjectSummary;
-  totalProjectTasks: number;
+  searchQuery: string;
   filter: FilterKind;
   activeCount: number;
   doneCount: number;
@@ -18,27 +15,32 @@ export interface FilterBarProps {
     failed: number;
     stopped: number;
   };
-  onProjectChange: (projectId: string) => void;
+  onSearchQueryChange: (query: string) => void;
   onFilterChange: (filter: FilterKind) => void;
 }
 
 export function FilterBar({
-  projects,
   selectedProjectId,
-  selectedProjectExists,
   activeProject,
-  totalProjectTasks,
+  searchQuery,
   filter,
   activeCount,
   doneCount,
   archivedCount,
   statusCounts,
-  onProjectChange,
+  onSearchQueryChange,
   onFilterChange,
 }: FilterBarProps) {
-  const filterOptions: ReadonlyArray<{ kind: FilterKind; label: string }> = [
+  const lifecycleOptions: ReadonlyArray<{ kind: FilterKind; label: string }> = [
     { kind: "active", label: activeCount > 0 ? `Active (${activeCount})` : "Active" },
     { kind: "done", label: doneCount > 0 ? `Done (${doneCount})` : "Done" },
+    {
+      kind: "archived",
+      label: archivedCount > 0 ? `Archived (${archivedCount})` : "Archived",
+    },
+  ];
+
+  const statusOptions: ReadonlyArray<{ kind: FilterKind; label: string }> = [
     {
       kind: "planning",
       label: statusCounts.planning > 0 ? `Planning (${statusCounts.planning})` : "Planning",
@@ -59,44 +61,62 @@ export function FilterBar({
       kind: "stopped",
       label: statusCounts.stopped > 0 ? `Stopped (${statusCounts.stopped})` : "Stopped",
     },
-    {
-      kind: "archived",
-      label: archivedCount > 0 ? `Archived (${archivedCount})` : "Archived",
-    },
   ];
 
   return (
     <div className="filter-bar">
-      <label className="project-switcher" htmlFor="project-switcher">
-        <span className="filter-label">Project:</span>
-        <select
-          id="project-switcher"
-          className="select-input project-select"
-          value={selectedProjectId}
-          onChange={(e) => onProjectChange(e.target.value)}
+      <div className="search-field">
+        <svg
+          className="search-icon"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          aria-hidden="true"
         >
-          {!selectedProjectExists && (
-            <option value={selectedProjectId}>{selectedProjectId}</option>
-          )}
-          {projects.map((p) => (
-            <option key={p.projectId} value={p.projectId} title={p.projectRoot}>
-              {projectOptionLabel(p)}
-            </option>
-          ))}
-          <option value="all">All Projects ({totalProjectTasks})</option>
-        </select>
-      </label>
-      {selectedProjectId !== "all" && activeProject && (
-        <code className="mono project-root" title={activeProject.projectRoot}>
-          {activeProject.projectRoot}
-        </code>
-      )}
-      <span className="filter-label">Status:</span>
-      <div className="filters">
-        {filterOptions.map(({ kind, label }) => (
+          <circle cx="7" cy="7" r="4.5" />
+          <path d="M10.5 10.5L14 14" strokeLinecap="round" />
+        </svg>
+        <input
+          type="text"
+          className="search-input"
+          aria-label="Search tasks"
+          placeholder="Search tasks, IDs, models, branches..."
+          value={searchQuery}
+          onChange={(e) => onSearchQueryChange(e.target.value)}
+        />
+        {searchQuery.length > 0 && (
+          <button
+            type="button"
+            className="search-clear-btn"
+            aria-label="Clear search"
+            onClick={() => onSearchQueryChange("")}
+          >
+            ×
+          </button>
+        )}
+      </div>
+
+      <div className="lifecycle-switcher" role="group" aria-label="Task lifecycle views">
+        {lifecycleOptions.map(({ kind, label }) => (
           <button
             key={kind}
             type="button"
+            aria-pressed={filter === kind}
+            className={`lifecycle-tab ${filter === kind ? "active" : ""}`}
+            onClick={() => onFilterChange(kind)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="status-pills" role="group" aria-label="Status filters">
+        {statusOptions.map(({ kind, label }) => (
+          <button
+            key={kind}
+            type="button"
+            aria-pressed={filter === kind}
             className={`pill-btn ${filter === kind ? "active" : ""}`}
             onClick={() => onFilterChange(kind)}
           >
@@ -104,6 +124,12 @@ export function FilterBar({
           </button>
         ))}
       </div>
+
+      {selectedProjectId !== "all" && activeProject && (
+        <code className="mono project-root-chip" title={activeProject.projectRoot}>
+          {activeProject.projectRoot}
+        </code>
+      )}
     </div>
   );
 }

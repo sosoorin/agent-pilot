@@ -1,18 +1,23 @@
 /* Buttons */
 .btn {
-  border: 1px solid var(--ap-border-primary);
-  background: var(--ap-bg-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-card);
   color: var(--ap-text-primary);
   border-radius: var(--ap-radius-sm);
-  padding: 4px 10px;
+  padding: 5px 10px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 }
 
 .btn:hover:not(:disabled) {
-  background: var(--ap-bg-tertiary);
+  background: var(--ap-glass-card-hover);
   border-color: var(--ap-border-secondary);
 }
 
@@ -29,7 +34,7 @@
 }
 
 .btn-primary:hover:not(:disabled) {
-  opacity: 0.9;
+  opacity: 0.92;
   background: var(--ap-bg-inverse);
   border-color: transparent;
 }
@@ -45,7 +50,7 @@
 
 .btn-inline {
   flex: 0 0 auto;
-  padding: 2px 8px;
+  padding: 3px 8px;
   font-size: 11px;
   font-weight: 600;
 }
@@ -60,33 +65,38 @@
 }
 
 .btn-danger-solid {
-  background: var(--ap-danger-text);
+  background: var(--dm-color-danger, #b91c1c);
   border-color: transparent;
-  color: var(--ap-text-inverse);
+  color: var(--dm-color-on-primary, #ffffff);
   font-weight: 600;
 }
 
 .btn-danger-solid:hover:not(:disabled) {
   opacity: 0.92;
-  background: var(--ap-danger-text);
+  background: var(--dm-color-danger, #b91c1c);
   border-color: transparent;
 }
 
 /* Filter & version pills */
 .pill-btn {
-  border: 1px solid var(--ap-border-primary);
-  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  border: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-card);
   color: var(--ap-text-secondary);
   border-radius: var(--ap-radius-full);
-  padding: 3px 10px;
-  font-size: 11.5px;
+  padding: 2px 9px;
+  font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .pill-btn:hover {
-  background: var(--ap-bg-tertiary);
+  background: var(--ap-glass-card-hover);
   color: var(--ap-text-primary);
   border-color: var(--ap-border-secondary);
 }
@@ -102,20 +112,21 @@
 .select-input,
 .text-input,
 .number-input {
-  border: 1px solid var(--ap-border-primary);
-  background: var(--ap-bg-primary);
+  border: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-card);
   color: var(--ap-text-primary);
   border-radius: var(--ap-radius-sm);
   padding: 5px 8px;
   font-size: 12px;
   min-width: 0;
-  transition: border-color 0.14s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .select-input:hover:not(:disabled),
 .text-input:hover:not(:disabled),
 .number-input:hover:not(:disabled) {
   border-color: var(--ap-border-secondary);
+  background: var(--ap-glass-card-hover);
 }
 
 .select-input:disabled,
@@ -136,14 +147,19 @@
 .plan-note-input {
   width: 100%;
   margin-top: 4px;
-  border: 1px solid var(--ap-border-primary);
-  background: var(--ap-bg-primary);
+  border: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-reading);
   color: var(--ap-text-primary);
   border-radius: var(--ap-radius-sm);
   padding: 6px 8px;
   font-family: inherit;
   font-size: 12px;
   resize: vertical;
+  transition: border-color 0.15s ease;
+}
+
+.plan-note-input:hover:not(:disabled) {
+  border-color: var(--ap-border-secondary);
 }
 
 /* Badges */
@@ -158,6 +174,7 @@
   text-transform: uppercase;
   letter-spacing: 0.02em;
   line-height: 1.5;
+  white-space: nowrap;
 }
 
 .badge-running {
@@ -198,10 +215,10 @@
 }
 
 .badge-project {
-  border: 1px solid var(--ap-border-primary);
-  background: var(--ap-bg-primary);
+  border: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-card);
   color: var(--ap-text-secondary);
-  max-width: 140px;
+  max-width: 130px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -224,7 +241,7 @@
 
 .badge-engine-extra {
   background: transparent;
-  border: 1px solid var(--ap-border-primary);
+  border: 1px solid var(--ap-glass-border);
   color: var(--ap-text-secondary);
 }
 
@@ -335,13 +352,13 @@
   align-items: center;
   padding: 1px 7px;
   border-radius: var(--ap-radius-full);
-  border: 1px solid var(--ap-border-primary);
-  background: var(--ap-bg-primary);
+  border: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-card);
   color: var(--ap-info-text);
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
 .run-jump-chip:hover {
@@ -349,10 +366,10 @@
   background: var(--ap-info-bg);
 }
 
-/* Code blocks, disclosures, empty states */
+/* Code blocks, disclosures, empty states (reading-glass high opacity) */
 .code-block {
-  background: var(--ap-bg-secondary);
-  border: 1px solid var(--ap-border-primary);
+  background: var(--ap-glass-reading);
+  border: 1px solid var(--ap-glass-border);
   border-radius: var(--ap-radius-sm);
   padding: 10px 12px;
   font-family: var(--ap-font-mono);
@@ -390,4 +407,20 @@
 
 .disclosure-summary:hover {
   color: var(--ap-text-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dot.pulse {
+    animation: none;
+  }
+
+  .btn,
+  .pill-btn,
+  .select-input,
+  .text-input,
+  .number-input,
+  .plan-note-input,
+  .run-jump-chip {
+    transition: none;
+  }
 }
