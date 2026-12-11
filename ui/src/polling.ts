@@ -173,7 +173,7 @@ export function resolveSelectedTaskId(
   if (currentId && nextTasks.some((t) => t.taskId === currentId)) {
     return currentId;
   }
-  return nextTasks[0].taskId;
+  return nextTasks[0]?.taskId;
 }
 
 /**

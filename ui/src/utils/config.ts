@@ -124,7 +124,7 @@ export function withStage(
   slot: StageSlot,
   next: StageValue,
 ): AgentPilotConfig {
-  const concreteEngine = (next.engine || "agy") as ExecutionEngine;
+  const concreteEngine: ExecutionEngine = next.engine || "agy";
   const asConcrete: StageEngineConfig = {
     engine: concreteEngine,
     model: next.model,
@@ -148,7 +148,7 @@ export function withStage(
         ...config,
         plan: {
           ...config.plan,
-          reviewEngine: next.engine ? (next.engine as ExecutionEngine) : undefined,
+          reviewEngine: next.engine ? next.engine : undefined,
           reviewModel: next.engine ? next.model : undefined,
           reviewThinking: next.engine ? next.thinking : undefined,
           reviewAgyModel:

@@ -532,7 +532,7 @@ export class TaskStore {
         summaries.set(task.projectId, summary);
       }
       summary.taskCount += 1;
-      if (Boolean(task.archivedAt)) summary.archivedCount += 1;
+      if (task.archivedAt) summary.archivedCount += 1;
       if (task.status === "running") summary.runningCount += 1;
       if (task.status === "blocked") summary.blockedCount += 1;
       if (!summary.lastUpdatedAt || task.updatedAt > summary.lastUpdatedAt) {

@@ -82,9 +82,17 @@ export function summarizeArgs(args: unknown): string | undefined {
   if (typeof args === "object") {
     const obj = args as Record<string, unknown>;
     if (typeof obj.path === "string") {
+      const offsetText =
+        typeof obj.offset === "number" || typeof obj.offset === "string"
+          ? String(obj.offset)
+          : "1";
+      const limitText =
+        typeof obj.limit === "number" || typeof obj.limit === "string"
+          ? String(obj.limit)
+          : "end";
       const range =
         obj.offset !== undefined || obj.limit !== undefined
-          ? ` (${obj.offset ?? 1}:${obj.limit ?? "end"})`
+          ? ` (${offsetText}:${limitText})`
           : "";
       return truncate(`${obj.path}${range}`, MAX_ARGS_LEN);
     }
@@ -92,10 +100,8 @@ export function summarizeArgs(args: unknown): string | undefined {
       return truncate(obj.command, MAX_ARGS_LEN);
     }
     if (typeof obj.pattern === "string") {
-      return truncate(
-        obj.path ? `${obj.pattern} in ${String(obj.path)}` : obj.pattern,
-        MAX_ARGS_LEN,
-      );
+      const suffix = typeof obj.path === "string" ? ` in ${obj.path}` : "";
+      return truncate(`${obj.pattern}${suffix}`, MAX_ARGS_LEN);
     }
   }
   try {

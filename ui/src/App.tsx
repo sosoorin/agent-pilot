@@ -1151,16 +1151,18 @@ export function AppView() {
   const reviewGate = detail?.reviewGate;
   const planRecord = detail?.task.plan;
   const planGate = detail?.planGate;
-  const planRevisions = planRecord?.revisions ?? [];
+  const planRevisions = useMemo(() => planRecord?.revisions ?? [], [planRecord?.revisions]);
   const activePlanSpec = useMemo(() => {
     if (planRevisions.length === 0) return undefined;
+    const latestRevision = planRevisions.at(-1);
+    if (!latestRevision) return undefined;
     const targetVer =
       selectedPlanVersion ??
       planRecord?.currentVersion ??
-      planRevisions[planRevisions.length - 1].version;
+      latestRevision.version;
     return (
       planRevisions.find((rev) => rev.version === targetVer) ??
-      planRevisions[planRevisions.length - 1]
+      latestRevision
     );
   }, [planRevisions, planRecord?.currentVersion, selectedPlanVersion]);
   const pmqaRoundCount = useMemo(
@@ -1213,6 +1215,7 @@ export function AppView() {
     if (nextIndex !== null) {
       event.preventDefault();
       const nextTab = detailTabsOrder[nextIndex];
+      if (!nextTab) return;
       selectTabManual(nextTab);
       const nextButton = event.currentTarget.querySelector<HTMLButtonElement>(
         `#detail-tab-${nextTab}`,

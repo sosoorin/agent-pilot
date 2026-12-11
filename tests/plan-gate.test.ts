@@ -19,7 +19,6 @@ import {
   requirePlanReviewFor,
   validatePlanReviewInput,
 } from "../src/plan-gate.js";
-import { resolveProject } from "../src/project.js";
 import { AgentRunner } from "../src/runner.js";
 import { TaskStore } from "../src/store.js";
 import type { AgentPilotConfig, PlanRecord, TaskRecord } from "../src/types.js";
@@ -241,8 +240,8 @@ test("plan-gate unit helpers evaluate policy, stale reviews/approvals, circuit b
   assert.equal(failGate.planReviewPassed, false);
   assert.equal(failGate.readyForExecution, false);
   assert.equal(failGate.unresolvedItems.length, 2);
-  assert.equal(failGate.unresolvedItems[0].kind, "open_finding");
-  assert.equal(failGate.unresolvedItems[1].kind, "non_blocking");
+  assert.equal(failGate.unresolvedItems[0]?.kind, "open_finding");
+  assert.equal(failGate.unresolvedItems[1]?.kind, "non_blocking");
   assert.match(failGate.nextAction, /Revise Plan v1/);
 
   // Pass round with deferred non-blocking disposition + approval makes v1 ready.
@@ -274,8 +273,10 @@ test("plan-gate unit helpers evaluate policy, stale reviews/approvals, circuit b
   // Revising to v2 invalidates v1 review & v1 approval!
   plan.currentVersion = 2;
   plan.status = "drafted";
+  const v1Plan = plan.revisions[0];
+  assert.ok(v1Plan);
   plan.revisions.push({
-    ...plan.revisions[0],
+    ...v1Plan,
     version: 2,
     summary: "Updated plan",
     createdAt: "2026-12-09T00:05:00.000Z",
@@ -389,7 +390,7 @@ test("AgentRunner native AGY full Plan -> Plan Review -> Approval -> Dispatch ->
     });
     assert.equal(recorded.task.status, "planning");
     assert.equal(recorded.task.activeStage, undefined);
-    assert.equal(recorded.task.runs[0].status, "completed");
+    assert.equal(recorded.task.runs[0]?.status, "completed");
     assert.equal(recorded.spec.runNumber, 1);
     assert.equal(recorded.spec.tierReason, "Validates large plan gate");
     assert.equal(recorded.task.modelTier, "large");
@@ -425,8 +426,8 @@ test("AgentRunner native AGY full Plan -> Plan Review -> Approval -> Dispatch ->
     });
     assert.equal(reviewed.task.status, "planning");
     assert.equal(reviewed.task.activeStage, undefined);
-    assert.equal(reviewed.task.runs[1].status, "completed");
-    assert.equal(reviewed.plan.reviews[0].runNumber, 2);
+    assert.equal(reviewed.task.runs[1]?.status, "completed");
+    assert.equal(reviewed.plan.reviews[0]?.runNumber, 2);
     assert.equal(reviewed.planGate.planReviewPassed, true);
     assert.equal(reviewed.planGate.readyForExecution, false);
 
@@ -1016,7 +1017,7 @@ test("PMQA regressions: required during planning, nextAction after override/free
       summary: "Fail round 1",
       findings: [{ id: "PLAN-1", severity: "high", location: "Contract", description: "Gap 1" }],
     });
-    assert.equal(failRound1.plan.reviews[0].runNumber, 2);
+    assert.equal(failRound1.plan.reviews[0]?.runNumber, 2);
 
     assert.throws(
       () =>
@@ -1038,7 +1039,7 @@ test("PMQA regressions: required during planning, nextAction after override/free
       summary: "Fail round 2 (no runNumber reuse)",
       findings: [{ id: "PLAN-2", severity: "medium", location: "Contract", description: "Gap 2" }],
     });
-    assert.equal(failRound2.plan.reviews[1].runNumber, undefined);
+    assert.equal(failRound2.plan.reviews[1]?.runNumber, undefined);
     assert.equal(failRound2.circuitBreakerHit, true);
 
     const cbApproved = runner.approvePlan({

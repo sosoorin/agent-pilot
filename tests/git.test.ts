@@ -179,11 +179,11 @@ test("evaluateReviewWhitelist suggests Security only for security-sensitive surf
 
   const manifest = evaluateReviewWhitelist([fileStat("pnpm-lock.yaml", 4, 2)], "chore");
   assert.equal(manifest.securitySuggested, true);
-  assert.match(manifest.securityReasons[0], /package\/dependency manifest/);
+  assert.match(manifest.securityReasons[0] ?? "", /package\/dependency manifest/);
 
   const ci = evaluateReviewWhitelist([fileStat(".github/workflows/ci.yml", 3, 0)], "chore");
   assert.equal(ci.securitySuggested, true);
-  assert.match(ci.securityReasons[0], /build\/CI\/config/);
+  assert.match(ci.securityReasons[0] ?? "", /build\/CI\/config/);
 
   // Schema/migration changes are sensitive for PMQA but not a Security surface.
   const migration = evaluateReviewWhitelist([fileStat("db/schema.sql", 5, 0)], "chore");

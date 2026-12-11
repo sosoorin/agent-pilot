@@ -476,7 +476,7 @@ export interface PlanGateSummary {
 
 export interface TaskRunRecord {
   runNumber: number;
-  kind: "dispatch" | "resume" | "stage" | string;
+  kind: "dispatch" | "resume" | "stage" | (string & {});
   stage?: RunStage;
   engine: ExecutionEngine;
   startedAt: string;

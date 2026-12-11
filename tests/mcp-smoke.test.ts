@@ -210,6 +210,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     const readRes = await client.readResource({ uri: "ui://agent-pilot/console.html" });
     assert.equal(readRes.contents.length, 1);
     const content = readRes.contents[0];
+    assert.ok(content);
     assert.equal(content.mimeType, "text/html;profile=mcp-app");
     assert.ok("text" in content && content.text.includes('<div id="root"></div>'));
 

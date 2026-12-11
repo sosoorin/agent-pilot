@@ -540,8 +540,8 @@ test("unresolvedItems aggregates open findings, settled dispositions, and non-bl
     ],
   );
   // Waived/deferred risks stay visible instead of being silently dropped.
-  assert.equal(gate.unresolvedItems[0].severity, "medium");
-  assert.equal(gate.unresolvedItems[1].severity, "low");
+  assert.equal(gate.unresolvedItems[0]?.severity, "medium");
+  assert.equal(gate.unresolvedItems[1]?.severity, "low");
   assert.equal(gate.closed, false);
 });
 
@@ -762,8 +762,8 @@ test("recordReview persists gate inputs and reports the evaluated gate", () => {
     );
 
     const stored = store.getTask(taskId)!;
-    assert.equal(stored.reviews[0].securitySurface, true);
-    assert.equal(stored.reviews[0].securitySurfaceReason, "adds token refresh");
+    assert.equal(stored.reviews[0]?.securitySurface, true);
+    assert.equal(stored.reviews[0]?.securitySurfaceReason, "adds token refresh");
 
     // Security cannot be waived away while the surface is locked.
     assert.throws(
@@ -818,7 +818,7 @@ test("recordReview persists gate inputs and reports the evaluated gate", () => {
       securityRerun.reviewGate.unresolvedItems.map((item) => `${item.id}:${item.kind}`),
       ["S-2:open_finding"],
     );
-    assert.equal(store.getTask(taskId)!.reviews[2].dispositions?.length, 2);
+    assert.equal(store.getTask(taskId)!.reviews[2]?.dispositions?.length, 2);
 
     // Only a later fixed/rejected disposition clears the deferred risk.
     const securityRerunTwo = runner.recordReview(
@@ -954,7 +954,6 @@ function seedGitTask(
   fs.writeFileSync(path.join(repo, relPath), updated, "utf8");
 
   const store = new TaskStore(dataDir);
-  const runner = new AgentRunner(store);
   const taskId = `20260101-gate-git-${label}`;
   const task = makeTask({
     taskId,
@@ -1661,7 +1660,7 @@ function seedWorktreeTask(
 test("recordReview blocks PASS/FAIL on a dirty worktree and auto-populates reviewedCommit", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-record-"));
   try {
-    const { repo, taskId, store, runner, wt } = seedWorktreeTask(
+    const { taskId, store, runner, wt } = seedWorktreeTask(
       path.join(root, "case"),
       "record",
       [{ path: "index.ts", content: "export const a = 1;\n" }],
@@ -1680,7 +1679,7 @@ test("recordReview blocks PASS/FAIL on a dirty worktree and auto-populates revie
     const res = runner.recordReview(taskId, reviewInput("PMQA", "PASS"));
     const stored = store.getTask(taskId)!;
     assert.equal(stored.reviews.length, 1);
-    assert.equal(stored.reviews[0].reviewedCommit, commitSha);
+    assert.equal(stored.reviews[0]?.reviewedCommit, commitSha);
     assert.equal(res.reviewGate.pmqa.reviewedCommit, commitSha);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -1690,7 +1689,7 @@ test("recordReview blocks PASS/FAIL on a dirty worktree and auto-populates revie
 test("commitTask refuses forbidden files and commits clean worktree changes", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-commit-"));
   try {
-    const { repo, taskId, runner, wt } = seedWorktreeTask(
+    const { taskId, runner, wt } = seedWorktreeTask(
       path.join(root, "case"),
       "commit",
       [
@@ -1723,7 +1722,7 @@ test("commitTask refuses forbidden files and commits clean worktree changes", ()
 test("mergeTask enforces a closed review gate and performs a local merge + cleanup", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-gate-wt-merge-"));
   try {
-    const { repo, taskId, store, runner, wt } = seedWorktreeTask(
+    const { taskId, store, runner, wt } = seedWorktreeTask(
       path.join(root, "case"),
       "merge",
       [{ path: "index.ts", content: "export const a = 1;\n" }],
@@ -1918,7 +1917,7 @@ test("recordReview rejects a caller-supplied reviewedCommit that is not worktree
     );
     const stored = store.getTask(taskId)!;
     assert.equal(stored.reviews.length, 1);
-    assert.equal(stored.reviews[0].reviewedCommit, commitSha);
+    assert.equal(stored.reviews[0]?.reviewedCommit, commitSha);
     assert.equal(ok.reviewGate.security.reviewedCommit, commitSha);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

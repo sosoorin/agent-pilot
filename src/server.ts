@@ -249,7 +249,7 @@ const nonBlockingReviewFindingFields = {
  * Fields shared by both `pilot_record_*` review tools. Each tool contributes
  * its own fixed role plus, for PMQA, the security-surface signals.
  */
-const sharedReviewInputFields: Record<string, z.ZodTypeAny> = {
+const sharedReviewInputFields = {
   taskId: z.string().trim().min(1).max(512),
   verdict: z.enum(["PASS", "FAIL", "N/A"]),
   reviewedCommit: z.string().trim().max(512).optional(),
@@ -277,7 +277,7 @@ const sharedReviewInputFields: Record<string, z.ZodTypeAny> = {
     .describe("Optional attached stage run number associated with this review round."),
   findings: z.array(z.object(reviewFindingFields)).max(100).optional(),
   nonBlocking: z.array(z.object(nonBlockingReviewFindingFields)).max(100).optional(),
-};
+} satisfies Record<string, z.ZodTypeAny>;
 
 const securitySurfaceInputFields: Record<string, z.ZodTypeAny> = {
   securitySurface: z
@@ -295,7 +295,7 @@ const securitySurfaceInputFields: Record<string, z.ZodTypeAny> = {
 };
 
 /** Input shape accepted by the PMQA record tool (Stage 1 owns the surface flag). */
-const PMQA_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
+const PMQA_REVIEW_INPUT_SCHEMA = {
   taskId: sharedReviewInputFields.taskId,
   cwd: REQUIRED_CWD_FIELD,
   verdict: sharedReviewInputFields.verdict,
@@ -308,10 +308,10 @@ const PMQA_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
   runNumber: sharedReviewInputFields.runNumber,
   findings: sharedReviewInputFields.findings,
   nonBlocking: sharedReviewInputFields.nonBlocking,
-};
+} satisfies Record<string, z.ZodTypeAny>;
 
 /** Input shape accepted by the Security record tool (no surface flag of its own). */
-const SECURITY_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
+const SECURITY_REVIEW_INPUT_SCHEMA = {
   taskId: sharedReviewInputFields.taskId,
   cwd: REQUIRED_CWD_FIELD,
   verdict: sharedReviewInputFields.verdict,
@@ -323,7 +323,7 @@ const SECURITY_REVIEW_INPUT_SCHEMA: Record<string, z.ZodTypeAny> = {
   runNumber: sharedReviewInputFields.runNumber,
   findings: sharedReviewInputFields.findings,
   nonBlocking: sharedReviewInputFields.nonBlocking,
-};
+} satisfies Record<string, z.ZodTypeAny>;
 
 /** Wire shape of a `pilot_record_*` tool call, minus the fixed role. */
 interface ReviewToolArgs {

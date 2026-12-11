@@ -139,7 +139,7 @@ function parseListItem(line: string): string | null {
     rest = line.slice(2);
   } else {
     const match = /^(\d{1,9})[.)]\s+(.*)$/.exec(line);
-    if (match) rest = match[2];
+    if (match && match[2] !== undefined) rest = match[2];
   }
   if (rest === null) return null;
   const item = rest.trim();
@@ -191,7 +191,8 @@ export function parseBlockedResponse(
   // blank lines and at most one closing markdown fence.
   let sentinelIndex = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    if (isSentinelLine(lines[i])) sentinelIndex = i;
+    const line = lines[i];
+    if (line !== undefined && isSentinelLine(line)) sentinelIndex = i;
   }
   if (sentinelIndex === -1) return null;
 
@@ -225,7 +226,9 @@ export function parseBlockedResponse(
   };
 
   for (let i = sentinelIndex + 1; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
+    const line = lines[i];
+    if (line === undefined) continue;
+    const trimmed = line.trim();
 
     if (sawClosingFence) {
       // Only blank lines may follow the closing fence.

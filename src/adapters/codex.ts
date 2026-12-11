@@ -154,12 +154,14 @@ function scanCodexConfigToml(filePath: string): CodexConfigScan | null {
 
     const assignment = /^model\s*=\s*(.*)$/.exec(line);
     if (!assignment) continue;
+    const rawValue = assignment[1];
+    if (rawValue === undefined) continue;
 
     const isTopLevel = section === "";
     const isProfile = isProfileSection(section);
     if (!isTopLevel && !isProfile) continue;
 
-    const value = parseQuotedTomlValue(assignment[1]);
+    const value = parseQuotedTomlValue(rawValue);
     if (!value) continue;
     (isTopLevel ? scan.topLevel : scan.profiles).push(value);
   }

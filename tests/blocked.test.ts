@@ -387,9 +387,9 @@ test("AgentRunner persists blocked state and clears it when the task is resumed"
     assert.deepEqual(task.blocked?.affectedFiles, ["package.json"]);
 
     assert.equal(task.runs.length, 1);
-    assert.equal(task.runs[0].status, "blocked");
-    assert.equal(task.runs[0].blocked?.reason, "forbidden_file");
-    assert.equal(task.runs[0].failureReason, undefined);
+    assert.equal(task.runs[0]?.status, "blocked");
+    assert.equal(task.runs[0]?.blocked?.reason, "forbidden_file");
+    assert.equal(task.runs[0]?.failureReason, undefined);
 
     const blockedEvent = store
       .readEvents(task.taskId, 50)
@@ -407,15 +407,16 @@ test("AgentRunner persists blocked state and clears it when the task is resumed"
     assert.equal(resumed.status, "running");
     assert.equal(resumed.blocked, undefined);
     assert.equal(resumed.runs.length, 2);
-    assert.equal(resumed.runs[1].status, "running");
+    assert.equal(resumed.runs[1]?.status, "running");
 
     const { tasks } = await runner.waitForTasks([task.taskId], 5);
     const settled = tasks[0];
+    assert.ok(settled);
     assert.equal(settled.status, "completed");
     assert.equal(settled.blocked, undefined);
     assert.equal(settled.lastError, undefined);
-    assert.equal(settled.runs[1].status, "completed");
-    assert.equal(settled.runs[1].blocked, undefined);
+    assert.equal(settled.runs[1]?.status, "completed");
+    assert.equal(settled.runs[1]?.blocked, undefined);
   } finally {
     if (previousPiBin === undefined) delete process.env.PI_BIN;
     else process.env.PI_BIN = previousPiBin;

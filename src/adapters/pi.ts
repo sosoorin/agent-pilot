@@ -148,15 +148,22 @@ export class PiJsonStreamParser implements StreamParser {
     }
 
     if (type === "auto_retry_start") {
+      const attempt = typeof event.attempt === "number" || typeof event.attempt === "string" ? String(event.attempt) : "?";
+      const maxAttempts =
+        typeof event.maxAttempts === "number" || typeof event.maxAttempts === "string"
+          ? String(event.maxAttempts)
+          : "?";
+      const errMsg = typeof event.errorMessage === "string" ? event.errorMessage : "";
       return {
         seq: ++this.seq,
         timestamp: now,
         kind: "retry",
-        message: `Auto-retry attempt ${String(event.attempt ?? "?")}/${String(event.maxAttempts ?? "?")}: ${String(event.errorMessage ?? "")}`,
+        message: `Auto-retry attempt ${attempt}/${maxAttempts}: ${errMsg}`,
       };
     }
 
     if (type === "auto_retry_end") {
+      const finalError = typeof event.finalError === "string" ? event.finalError : "";
       return {
         seq: ++this.seq,
         timestamp: now,
@@ -165,7 +172,7 @@ export class PiJsonStreamParser implements StreamParser {
         message:
           event.success === true
             ? "Auto-retry succeeded"
-            : `Auto-retry failed: ${String(event.finalError ?? "")}`,
+            : `Auto-retry failed: ${finalError}`,
       };
     }
 
@@ -178,12 +185,10 @@ export class PiJsonStreamParser implements StreamParser {
     const cacheRead = numOrZero(raw.cacheRead);
     const cacheWrite = numOrZero(raw.cacheWrite);
     const totalTokens = numOrZero(raw.totalTokens) || input + output + cacheRead + cacheWrite;
-    let costTotal = 0;
-    if (raw.cost && typeof raw.cost === "object") {
-      costTotal = numOrZero((raw.cost as Record<string, unknown>).total);
-    } else {
-      costTotal = numOrZero(raw.cost);
-    }
+    const costTotal =
+      raw.cost && typeof raw.cost === "object"
+        ? numOrZero((raw.cost as Record<string, unknown>).total)
+        : numOrZero(raw.cost);
     this.usage = {
       input: Math.max(this.usage.input, input),
       output: Math.max(this.usage.output, output),
@@ -277,6 +282,7 @@ export function parsePiListModels(raw: string): EngineModelOption[] {
     if (cols.length >= 2) {
       const provider = cols[0];
       const model = cols[1];
+      if (!provider || !model) continue;
       models.push({
         id: `${provider}/${model}`,
         label: model,

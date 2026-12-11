@@ -559,8 +559,15 @@ export function resolveExecutionTarget(
   const globalStage = globalUsable ? global : undefined;
 
   if (engine === "agy") {
-    const agyModel: AgyModelTier =
-      (projectStage?.agyModel || globalStage?.agyModel || "inherit") as AgyModelTier;
+    const projectAgy =
+      projectStage?.agyModel && (projectStage.agyModel as string) !== ""
+        ? projectStage.agyModel
+        : undefined;
+    const globalAgy =
+      globalStage?.agyModel && (globalStage.agyModel as string) !== ""
+        ? globalStage.agyModel
+        : undefined;
+    const agyModel: AgyModelTier = projectAgy ?? globalAgy ?? "inherit";
     return {
       tier,
       engine,
@@ -598,9 +605,9 @@ export function resolveExecutionTarget(
     modelSource = "auto";
   }
 
-  const projectThinking =
+  const projectThinking: ThinkingLevel | undefined =
     projectStage?.thinking && (projectStage.thinking as string) !== ""
-      ? (projectStage.thinking as ThinkingLevel)
+      ? projectStage.thinking
       : undefined;
   const thinking: ThinkingLevel | undefined =
     input.explicitThinking ?? projectThinking ?? globalStage?.thinking ?? undefined;
@@ -725,11 +732,11 @@ export function resolveStageExecutionTarget(
   const globalStage = globalUsable ? global : undefined;
 
   if (engine === "agy") {
-    const projectAgy =
+    const projectAgy: AgyModelTier | undefined =
       projectStage?.agyModel && (projectStage.agyModel as string) !== ""
-        ? (projectStage.agyModel as AgyModelTier)
+        ? projectStage.agyModel
         : undefined;
-    const agyModel: AgyModelTier = (projectAgy ?? globalStage?.agyModel ?? "inherit") as AgyModelTier;
+    const agyModel: AgyModelTier = projectAgy ?? globalStage?.agyModel ?? "inherit";
     const modelSource =
       input.explicitEngine === "agy" && !projectAgy && !globalStage?.agyModel
         ? "explicit"
@@ -773,9 +780,9 @@ export function resolveStageExecutionTarget(
     modelSource = "auto";
   }
 
-  const projectThinking =
+  const projectThinking: ThinkingLevel | undefined =
     projectStage?.thinking && (projectStage.thinking as string) !== ""
-      ? (projectStage.thinking as ThinkingLevel)
+      ? projectStage.thinking
       : undefined;
   const thinking: ThinkingLevel | undefined =
     input.explicitThinking ?? projectThinking ?? globalStage?.thinking ?? undefined;

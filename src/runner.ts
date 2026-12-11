@@ -594,6 +594,7 @@ export class AgentRunner {
     }
     for (let i = existing.runs.length - 1; i >= 0; i -= 1) {
       const run = existing.runs[i];
+      if (!run) continue;
       if (run.kind === "dispatch" || run.kind === "resume") {
         break;
       }
@@ -739,6 +740,9 @@ export class AgentRunner {
       );
       const created = this.store.getTask(taskId, project.projectId)!;
       const lastRun = created.runs[0];
+      if (!lastRun) {
+        throw new Error(`Opened AGY planning task "${taskId}" without a run record.`);
+      }
       return {
         task: created,
         lastRun,
@@ -1235,7 +1239,9 @@ export class AgentRunner {
         stage: "plan_review",
         ...(reviewerEngine ? { engine: reviewerEngine } : {}),
         isError: params.verdict === "FAIL",
-        message: `Plan Review round #${latestRound.round} (Plan v${latestRound.planVersion}): ${params.verdict}`,
+        message: latestRound
+          ? `Plan Review round #${latestRound.round} (Plan v${latestRound.planVersion}): ${params.verdict}`
+          : `Plan Review: ${params.verdict}`,
       },
       updated.projectId,
     );
@@ -2269,6 +2275,9 @@ export class AgentRunner {
         },
         task.projectId,
       );
+      if (!latestRun) {
+        throw new Error(`Attached AGY stage "${params.stage}" did not persist a run record.`);
+      }
       return {
         task: updated,
         run: latestRun,
@@ -2308,7 +2317,11 @@ export class AgentRunner {
 
     if (params.wait === false) {
       const latest = this.store.getTask(task.taskId, task.projectId)!;
-      return { task: latest, run: latest.runs[nextRunNumber - 1], workdir };
+      const run = latest.runs[nextRunNumber - 1];
+      if (!run) {
+        throw new Error(`Stage "${params.stage}" run #${nextRunNumber} was not persisted.`);
+      }
+      return { task: latest, run, workdir };
     }
     const settled = await this.awaitWithTimeout(
       task.taskId,
@@ -2316,7 +2329,11 @@ export class AgentRunner {
       params.waitTimeoutSeconds ?? 300,
       task.projectId,
     );
-    return { task: settled, run: settled.runs[nextRunNumber - 1], workdir };
+    const run = settled.runs[nextRunNumber - 1];
+    if (!run) {
+      throw new Error(`Stage "${params.stage}" run #${nextRunNumber} was not persisted.`);
+    }
+    return { task: settled, run, workdir };
   }
 
   updateTask(params: UpdateTaskParams): UpdateTaskResult {
@@ -2594,8 +2611,9 @@ export class AgentRunner {
         (t) => {
           let run: RunRecord | undefined;
           for (let i = t.runs.length - 1; i >= 0; i -= 1) {
-            if (t.runs[i].kind !== "stage") {
-              run = t.runs[i];
+            const candidate = t.runs[i];
+            if (candidate && candidate.kind !== "stage") {
+              run = candidate;
               break;
             }
           }
@@ -2765,11 +2783,12 @@ export class AgentRunner {
     const records = taskIds.map((id) => this.store.getTask(id, resolvedProjectId));
     const deadline = Date.now() + timeoutSeconds * 1000;
     const pending = records
-      .map((record, index) =>
-        record
-          ? this.active.get(this.activeKey(record.projectId, taskIds[index]))?.completionPromise
-          : undefined,
-      )
+      .map((record, index) => {
+        const taskId = taskIds[index];
+        return record && taskId
+          ? this.active.get(this.activeKey(record.projectId, taskId))?.completionPromise
+          : undefined;
+      })
       .filter((p): p is Promise<TaskRecord> => Boolean(p));
 
     let timedOut = false;

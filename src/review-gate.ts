@@ -105,7 +105,7 @@ function latestRoundFor(task: TaskRecord, role: ReviewRole): ReviewRound | undef
 export function latestIndexFor(task: TaskRecord, role: ReviewRole): number {
   const reviews = task.reviews ?? [];
   for (let index = reviews.length - 1; index >= 0; index -= 1) {
-    if (reviews[index].role === role) return index;
+    if (reviews[index]?.role === role) return index;
   }
   return -1;
 }
@@ -215,33 +215,35 @@ function unresolvedItemsForRole(
   const items: ReviewGateUnresolvedItem[] = [];
   const seen = new Set<string>();
 
-  if (latest.verdict === "FAIL") {
-    for (const finding of latest.findings ?? []) {
-      if (isSettled(finding.id) || seen.has(finding.id)) continue;
-      items.push({
-        role,
-        id: finding.id,
-        severity: finding.severity,
-        location: finding.location,
-        description: finding.description,
-        kind: "open_finding",
-      });
-      seen.add(finding.id);
+  if (latest) {
+    if (latest.verdict === "FAIL") {
+      for (const finding of latest.findings ?? []) {
+        if (isSettled(finding.id) || seen.has(finding.id)) continue;
+        items.push({
+          role,
+          id: finding.id,
+          severity: finding.severity,
+          location: finding.location,
+          description: finding.description,
+          kind: "open_finding",
+        });
+        seen.add(finding.id);
+      }
     }
-  }
 
-  if (latest.verdict === "PASS" || latest.verdict === "FAIL") {
-    for (const finding of latest.nonBlocking ?? []) {
-      if (seen.has(finding.id)) continue;
-      items.push({
-        role,
-        id: finding.id,
-        severity: finding.severity,
-        location: finding.location,
-        description: finding.description,
-        kind: "non_blocking",
-      });
-      seen.add(finding.id);
+    if (latest.verdict === "PASS" || latest.verdict === "FAIL") {
+      for (const finding of latest.nonBlocking ?? []) {
+        if (seen.has(finding.id)) continue;
+        items.push({
+          role,
+          id: finding.id,
+          severity: finding.severity,
+          location: finding.location,
+          description: finding.description,
+          kind: "non_blocking",
+        });
+        seen.add(finding.id);
+      }
     }
   }
 
@@ -347,9 +349,10 @@ function nextActionFor(
 
   if (hitRoles.length > 0) {
     const names = hitRoles.map((state) => state.role).join(" + ");
+    const firstHit = hitRoles[0];
     const detail =
-      hitRoles.length === 1
-        ? `${hitRoles[0].failCount}/${hitRoles[0].maxRounds} failed round(s)`
+      hitRoles.length === 1 && firstHit
+        ? `${firstHit.failCount}/${firstHit.maxRounds} failed round(s)`
         : hitRoles.map((state) => `${state.role} ${state.failCount}/${state.maxRounds}`).join(", ");
     return `Review circuit breaker hit for ${names} (${detail}): escalate model tier, accept the risk explicitly, or take over manually`;
   }

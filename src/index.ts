@@ -29,14 +29,18 @@ function parseCliArgs(argv: string[]): { dataDir: string; uiHtmlPath: string } {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (!arg) continue;
+    const nextArg = argv[i + 1];
     if (arg.startsWith("--data_dir=")) {
       dataDir = arg.slice("--data_dir=".length);
-    } else if (arg === "--data_dir" && argv[i + 1]) {
-      dataDir = argv[++i];
+    } else if (arg === "--data_dir" && nextArg) {
+      dataDir = nextArg;
+      i += 1;
     } else if (arg.startsWith("--ui_html=")) {
       uiHtmlPath = arg.slice("--ui_html=".length);
-    } else if (arg === "--ui_html" && argv[i + 1]) {
-      uiHtmlPath = argv[++i];
+    } else if (arg === "--ui_html" && nextArg) {
+      uiHtmlPath = nextArg;
+      i += 1;
     }
   }
 

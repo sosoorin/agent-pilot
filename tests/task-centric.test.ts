@@ -284,7 +284,7 @@ test("Pure AGY task full lifecycle: dispatch -> worktree -> blocked -> resume ->
     assert.equal(roTask.modelTier, "research");
     assert.equal(roTask.worktree, false);
     assert.equal(roTask.activeStage, "research");
-    assert.equal(roTask.runs[0].stage, "research");
+    assert.equal(roTask.runs[0]?.stage, "research");
     const roDone = runner.updateTask({
       taskId: roTask.taskId,
       cwd: repoDir,
@@ -315,9 +315,9 @@ test("Pure AGY task full lifecycle: dispatch -> worktree -> blocked -> resume ->
     assert.equal(task.branch, `agent-pilot/${task.taskId}`);
     assert.equal(task.baseCommit, baseCommit);
     assert.equal(task.runs.length, 1);
-    assert.equal(task.runs[0].kind, "dispatch");
-    assert.equal(task.runs[0].stage, "implement");
-    assert.equal(task.runs[0].engine, "agy");
+    assert.equal(task.runs[0]?.kind, "dispatch");
+    assert.equal(task.runs[0]?.stage, "implement");
+    assert.equal(task.runs[0]?.engine, "agy");
     assert.match(store.readBrief(task.taskId, task.projectId), /Bump exported version to 2/);
 
     // 4. commitTask, mergeTask, cleanupTask, recordReview all refuse while running.
@@ -381,9 +381,9 @@ test("Pure AGY task full lifecycle: dispatch -> worktree -> blocked -> resume ->
     assert.equal(resumed.blocked, undefined);
     assert.equal(resumed.model, "pro");
     assert.equal(resumed.runs.length, 2);
-    assert.equal(resumed.runs[1].kind, "resume");
-    assert.equal(resumed.runs[1].stage, "rework");
-    assert.equal(resumed.runs[1].engine, "agy");
+    assert.equal(resumed.runs[1]?.kind, "resume");
+    assert.equal(resumed.runs[1]?.stage, "rework");
+    assert.equal(resumed.runs[1]?.engine, "agy");
 
     // 7. Apply edits inside the isolated worktree and settle via updateTask.
     fs.writeFileSync(path.join(task.worktreePath!, "src", "app.ts"), "export const v = 2;\n", "utf8");
@@ -403,7 +403,7 @@ test("Pure AGY task full lifecycle: dispatch -> worktree -> blocked -> resume ->
     // 8. Diff -> Commit -> PMQA PASS -> Security N/A -> Merge!
     const diff = runner.getDiff(task.taskId, false, { cwd: repoDir });
     assert.equal(diff.files.length, 1);
-    assert.equal(diff.files[0].path, "src/app.ts");
+    assert.equal(diff.files[0]?.path, "src/app.ts");
     assert.deepEqual(diff.forbiddenViolations, []);
 
     const committed = runner.commitTask(
@@ -473,8 +473,8 @@ test("stopTask stops a running primary AGY task and a running attached AGY stage
     const stopped = await runner.stopTask(task.taskId, { cwd: repoDir });
     assert.equal(stopped.status, "stopped");
     assert.equal(stopped.activeStage, undefined);
-    assert.equal(stopped.runs[0].status, "stopped");
-    assert.ok(stopped.runs[0].endedAt);
+    assert.equal(stopped.runs[0]?.status, "stopped");
+    assert.ok(stopped.runs[0]?.endedAt);
     assert.equal(stopped.lastError, "Stopped by user");
 
     // Complete it, attach an AGY stage, then stop the attached stage -> restores "completed".
@@ -499,7 +499,7 @@ test("stopTask stops a running primary AGY task and a running attached AGY stage
     assert.equal(stoppedStage.status, "completed");
     assert.equal(stoppedStage.activeStage, undefined);
     assert.equal(stoppedStage.stageBaseStatus, undefined);
-    assert.equal(stoppedStage.runs[1].status, "stopped");
+    assert.equal(stoppedStage.runs[1]?.status, "stopped");
     assert.equal(stoppedStage.lastError, "Stage run stopped by user");
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -593,13 +593,14 @@ test("runStage attaches CLI stage runs to an existing task without creating new 
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as { cwd: string; args: string[] });
-    assert.equal(invocations.length, 1);
-    assert.equal(fs.realpathSync(invocations[0].cwd), fs.realpathSync(parentTask.worktreePath!));
-    const toolsIdx = invocations[0].args.indexOf("--tools");
-    assert.equal(invocations[0].args[toolsIdx + 1], "read,grep,find,ls");
-    const sdIdx = invocations[0].args.indexOf("--session-dir");
+    const firstInvocation = invocations[0];
+    assert.ok(firstInvocation);
+    assert.equal(fs.realpathSync(firstInvocation.cwd), fs.realpathSync(parentTask.worktreePath!));
+    const toolsIdx = firstInvocation.args.indexOf("--tools");
+    assert.equal(firstInvocation.args[toolsIdx + 1], "read,grep,find,ls");
+    const sdIdx = firstInvocation.args.indexOf("--session-dir");
     assert.equal(
-      invocations[0].args[sdIdx + 1],
+      firstInvocation.args[sdIdx + 1],
       path.join(parentTask.sessionDir, "stage-pmqa-run-2"),
     );
 
@@ -626,7 +627,7 @@ test("runStage attaches CLI stage runs to an existing task without creating new 
       },
       { cwd: repoDir },
     );
-    assert.equal(pmqaReview.task.reviews[0].runNumber, 2);
+    assert.equal(pmqaReview.task.reviews[0]?.runNumber, 2);
 
     // CLI-managed primary task rejects manual status override, but allows pure eventMessage.
     assert.throws(
@@ -773,11 +774,11 @@ test("runStage with AGY auto-settles when matching recordReview is called and re
     assert.equal(recorded.task.status, "completed");
     assert.equal(recorded.task.activeStage, undefined);
     assert.equal(recorded.task.stageBaseStatus, undefined);
-    assert.equal(recorded.task.runs[1].status, "completed");
-    assert.ok(recorded.task.runs[1].endedAt);
-    assert.equal(recorded.task.runs[1].model, "pro");
-    assert.equal(recorded.task.runs[1].finalResponse, "PMQA clean");
-    assert.equal(recorded.task.reviews[0].runNumber, 2);
+    assert.equal(recorded.task.runs[1]?.status, "completed");
+    assert.ok(recorded.task.runs[1]?.endedAt);
+    assert.equal(recorded.task.runs[1]?.model, "pro");
+    assert.equal(recorded.task.runs[1]?.finalResponse, "PMQA clean");
+    assert.equal(recorded.task.reviews[0]?.runNumber, 2);
 
     // Attached read-only stage refuses transition to blocked.
     await runner.runStage({
@@ -923,12 +924,12 @@ test("reconcileOnBoot restores stageBaseStatus on interrupted attached stages an
     store.createTask(t3, "# Brief\n");
     const t3Path = path.join(store.taskDir(t3.taskId, identity.projectId), "task.json");
     const rawT3 = JSON.parse(fs.readFileSync(t3Path, "utf8")) as { runs: Array<Record<string, unknown>> };
-    delete rawT3.runs[0].engine;
+    delete rawT3.runs[0]?.engine;
     fs.writeFileSync(t3Path, JSON.stringify(rawT3, null, 2), "utf8");
 
     const loadedT3 = store.getTask(t3.taskId, identity.projectId);
     assert.equal(loadedT3?.engine, "agy");
-    assert.equal(loadedT3?.runs[0].engine, "agy");
+    assert.equal(loadedT3?.runs[0]?.engine, "agy");
 
     const fixed = store.reconcileOnBoot();
     assert.equal(fixed, 2);
@@ -937,19 +938,21 @@ test("reconcileOnBoot restores stageBaseStatus on interrupted attached stages an
     assert.equal(r1.status, "blocked");
     assert.equal(r1.activeStage, undefined);
     assert.equal(r1.stageBaseStatus, undefined);
-    assert.equal(r1.runs[1].status, "stopped");
-    assert.ok(r1.runs[1].endedAt);
-    assert.equal(r1.runs[1].failureReason, "Interrupted by MCP server restart");
+    assert.equal(r1.runs[1]?.status, "stopped");
+    assert.ok(r1.runs[1]?.endedAt);
+    assert.equal(r1.runs[1]?.failureReason, "Interrupted by MCP server restart");
     const r1Events = store.readEvents(r1.taskId, 20, identity.projectId);
-    assert.equal(r1Events[r1Events.length - 1].runNumber, 2);
-    assert.equal(r1Events[r1Events.length - 1].stage, "pmqa");
-    assert.equal(r1Events[r1Events.length - 1].engine, "pi");
+    const lastR1Event = r1Events.at(-1);
+    assert.ok(lastR1Event);
+    assert.equal(lastR1Event.runNumber, 2);
+    assert.equal(lastR1Event.stage, "pmqa");
+    assert.equal(lastR1Event.engine, "pi");
 
     const r2 = store.getTask("20261209-reconcile-noprimary-02", identity.projectId)!;
     assert.equal(r2.status, "stopped");
     assert.equal(r2.activeStage, undefined);
     assert.equal(r2.stageBaseStatus, undefined);
-    assert.equal(r2.runs[0].status, "stopped");
+    assert.equal(r2.runs[0]?.status, "stopped");
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -973,7 +976,7 @@ test("PMQA-1: updateTask rejects attaching a stage while primary AGY run is stil
     });
     assert.equal(task.status, "running");
     assert.equal(task.runs.length, 1);
-    assert.equal(task.runs[0].status, "running");
+    assert.equal(task.runs[0]?.status, "running");
 
     for (const stage of ["plan", "pmqa", "security", "research"] as const) {
       assert.throws(
@@ -993,7 +996,7 @@ test("PMQA-1: updateTask rejects attaching a stage while primary AGY run is stil
     assert.equal(reloaded.status, "running");
     assert.equal(reloaded.activeStage, "implement");
     assert.equal(reloaded.runs.length, 1);
-    assert.equal(reloaded.runs[0].status, "running");
+    assert.equal(reloaded.runs[0]?.status, "running");
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -1047,7 +1050,7 @@ test("PMQA-2 & PMQA-5: recordReview auto-link stops at primary runs, never reuse
       },
       { cwd: repoDir },
     );
-    assert.equal(round1A.task.reviews[0].runNumber, 2);
+    assert.equal(round1A.task.reviews[0]?.runNumber, 2);
 
     // Rework via resume (Run #3), commit, then record Round 2 without a new pmqa stage run.
     await runner.resume({ taskId: taskA.taskId, cwd: repoDir, message: "Fix to v=11" });
@@ -1067,7 +1070,7 @@ test("PMQA-2 & PMQA-5: recordReview auto-link stops at primary runs, never reuse
       },
       { cwd: repoDir },
     );
-    assert.equal(round2A.task.reviews[1].runNumber, undefined);
+    assert.equal(round2A.task.reviews[1]?.runNumber, undefined);
 
     // PMQA-5: Invalid explicit runNumber is rejected cleanly.
     assert.throws(
@@ -1125,7 +1128,7 @@ test("PMQA-2 & PMQA-5: recordReview auto-link stops at primary runs, never reuse
       },
       { cwd: repoDir },
     );
-    assert.equal(round1B.task.reviews[0].runNumber, 2);
+    assert.equal(round1B.task.reviews[0]?.runNumber, 2);
 
     const round2B = runner.recordReview(
       taskB.taskId,
@@ -1138,7 +1141,7 @@ test("PMQA-2 & PMQA-5: recordReview auto-link stops at primary runs, never reuse
       },
       { cwd: repoDir },
     );
-    assert.equal(round2B.task.reviews[1].runNumber, undefined);
+    assert.equal(round2B.task.reviews[1]?.runNumber, undefined);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -1172,7 +1175,7 @@ test("PMQA-3 & PMQA-4: AGY model/tier/source resolution on dispatch/resume/runSt
     assert.equal(dispatched.modelTier, "small");
     assert.equal(dispatched.agyModel, "flash");
     assert.equal(dispatched.modelSource, "explicit");
-    assert.equal(dispatched.runs[0].modelSource, "explicit");
+    assert.equal(dispatched.runs[0]?.modelSource, "explicit");
 
     // PMQA-4: updateTask with both eventMessage and status emits strictly distinct seq values.
     runner.updateTask({
@@ -1185,6 +1188,7 @@ test("PMQA-3 & PMQA-4: AGY model/tier/source resolution on dispatch/resume/runSt
     const eventsAfterPrimary = store.readEvents(dispatched.taskId, 20, dispatched.projectId);
     const lastTwoPrimary = eventsAfterPrimary.slice(-2);
     assert.equal(lastTwoPrimary.length, 2);
+    assert.ok(lastTwoPrimary[0] && lastTwoPrimary[1]);
     assert.equal(lastTwoPrimary[0].message, "Finished primary implementation");
     assert.ok(lastTwoPrimary[1].seq > lastTwoPrimary[0].seq);
 
@@ -1199,10 +1203,10 @@ test("PMQA-3 & PMQA-4: AGY model/tier/source resolution on dispatch/resume/runSt
     assert.equal(resumedByTier.agyModel, "pro");
     assert.equal(resumedByTier.model, "pro");
     assert.equal(resumedByTier.modelSource, "global-config");
-    assert.equal(resumedByTier.runs[1].modelTier, "large");
-    assert.equal(resumedByTier.runs[1].agyModel, "pro");
-    assert.equal(resumedByTier.runs[1].model, "pro");
-    assert.equal(resumedByTier.runs[1].modelSource, "global-config");
+    assert.equal(resumedByTier.runs[1]?.modelTier, "large");
+    assert.equal(resumedByTier.runs[1]?.agyModel, "pro");
+    assert.equal(resumedByTier.runs[1]?.model, "pro");
+    assert.equal(resumedByTier.runs[1]?.modelSource, "global-config");
 
     runner.updateTask({ taskId: dispatched.taskId, cwd: repoDir, status: "completed", summary: "Done 2" });
 
@@ -1215,8 +1219,8 @@ test("PMQA-3 & PMQA-4: AGY model/tier/source resolution on dispatch/resume/runSt
     });
     assert.equal(resumedExplicit.model, "custom-agy-model");
     assert.equal(resumedExplicit.modelSource, "explicit");
-    assert.equal(resumedExplicit.runs[2].model, "custom-agy-model");
-    assert.equal(resumedExplicit.runs[2].modelSource, "explicit");
+    assert.equal(resumedExplicit.runs[2]?.model, "custom-agy-model");
+    assert.equal(resumedExplicit.runs[2]?.modelSource, "explicit");
 
     runner.updateTask({ taskId: dispatched.taskId, cwd: repoDir, status: "completed", summary: "Done 3" });
 
@@ -1243,6 +1247,7 @@ test("PMQA-3 & PMQA-4: AGY model/tier/source resolution on dispatch/resume/runSt
     const eventsAfterStage = store.readEvents(dispatched.taskId, 20, dispatched.projectId);
     const lastTwoStage = eventsAfterStage.slice(-2);
     assert.equal(lastTwoStage.length, 2);
+    assert.ok(lastTwoStage[0] && lastTwoStage[1]);
     assert.equal(lastTwoStage[0].message, "Plan finalized");
     assert.ok(lastTwoStage[1].seq > lastTwoStage[0].seq);
   } finally {
@@ -1294,7 +1299,7 @@ test("Security-4(a): updateTask always rejects mismatched stage while an attache
     const reloaded = store.getTask(task.taskId, task.projectId)!;
     assert.equal(reloaded.status, "running");
     assert.equal(reloaded.activeStage, "pmqa");
-    assert.equal(reloaded.runs[1].status, "running");
+    assert.equal(reloaded.runs[1]?.status, "running");
 
     // Matching stage (or omitted stage) still settles cleanly.
     const settled = runner.updateTask({
@@ -1305,7 +1310,7 @@ test("Security-4(a): updateTask always rejects mismatched stage while an attache
       summary: "PMQA done",
     });
     assert.equal(settled.task.status, "completed");
-    assert.equal(settled.task.runs[1].status, "completed");
+    assert.equal(settled.task.runs[1]?.status, "completed");
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });

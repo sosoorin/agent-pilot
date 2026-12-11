@@ -287,12 +287,12 @@ test("parsePiListModels parses the pi --list-models table", () => {
 
   const models = parsePiListModels(raw);
   assert.equal(models.length, 2);
-  assert.equal(models[0].id, "anthropic/claude-sonnet-4");
-  assert.equal(models[0].label, "claude-sonnet-4");
-  assert.equal(models[0].provider, "anthropic");
-  assert.equal(models[0].context, "200K");
-  assert.equal(models[0].maxOut, "64K");
-  assert.equal(models[1].id, "openai/gpt-5");
+  assert.equal(models[0]?.id, "anthropic/claude-sonnet-4");
+  assert.equal(models[0]?.label, "claude-sonnet-4");
+  assert.equal(models[0]?.provider, "anthropic");
+  assert.equal(models[0]?.context, "200K");
+  assert.equal(models[0]?.maxOut, "64K");
+  assert.equal(models[1]?.id, "openai/gpt-5");
 });
 
 test("resolvePiBinary honors PI_BIN when the file exists", () => {
@@ -849,10 +849,10 @@ test("discoverClaudeLocalModels honors precedence and dedupes by trimmed id", (t
     ["shared-model", "local-only", "project-only", "global-only", "global-env-model", "process-env-model"],
   );
   // First (highest precedence) occurrence wins for both id and label.
-  assert.equal(models[0].label, "shared-model (settings.local.json)");
-  assert.equal(models[3].label, "global-only (settings.json)");
-  assert.equal(models[4].label, "global-env-model (settings.json)");
-  assert.equal(models[5].label, "process-env-model (env)");
+  assert.equal(models[0]?.label, "shared-model (settings.local.json)");
+  assert.equal(models[3]?.label, "global-only (settings.json)");
+  assert.equal(models[4]?.label, "global-env-model (settings.json)");
+  assert.equal(models[5]?.label, "process-env-model (env)");
 });
 
 test("discoverClaudeLocalModels ignores secret keys and skips empty/default ids", (t) => {
@@ -921,8 +921,8 @@ test("ClaudeAdapter.listModels merges discovered models ahead of expanded aliase
 
   assert.deepEqual(ids, ["custom-sonnet-model", "sonnet", "opus", "haiku", "fable", "best"]);
   // Discovered entry wins on a duplicate id.
-  assert.equal(models[1].provider, "local-config");
-  assert.equal(models[2].provider, "anthropic");
+  assert.equal(models[1]?.provider, "local-config");
+  assert.equal(models[2]?.provider, "anthropic");
 
   const probe = adapter.probe(fx.cwd);
   assert.equal(probe.supportsModelDiscovery, true);
@@ -1012,8 +1012,8 @@ test("discoverCodexLocalModels reads CODEX_MODEL / OPENAI_MODEL env and dedupes"
     models.map((m) => m.id),
     ["shared-model", "env-only-model"],
   );
-  assert.equal(models[0].label, "shared-model (config.toml)");
-  assert.equal(models[1].label, "env-only-model (env)");
+  assert.equal(models[0]?.label, "shared-model (config.toml)");
+  assert.equal(models[1]?.label, "env-only-model (env)");
 });
 
 test("CodexAdapter.listModels merges discovered models ahead of presets", (t) => {
@@ -1044,7 +1044,7 @@ test("CodexAdapter.listModels merges discovered models ahead of presets", (t) =>
     models.map((m) => m.id),
     ["custom-codex-model", "o3", "gpt-5-codex", "o4-mini", "gpt-4.1"],
   );
-  assert.equal(models[1].provider, "local-config");
+  assert.equal(models[1]?.provider, "local-config");
 
   const probe = adapter.probe(fx.cwd);
   assert.equal(probe.supportsModelDiscovery, true);

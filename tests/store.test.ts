@@ -86,8 +86,8 @@ test("TaskStore persists tasks, events, and reconciles stale running tasks on bo
     const reloaded = store.getTask(task.taskId);
     assert.equal(reloaded?.status, "stopped");
     assert.equal(reloaded?.engine, "claude");
-    assert.equal(reloaded?.runs[0].engine, "claude");
-    assert.equal(reloaded?.runs[0].status, "stopped");
+    assert.equal(reloaded?.runs[0]?.engine, "claude");
+    assert.equal(reloaded?.runs[0]?.status, "stopped");
     assert.match(reloaded?.lastError ?? "", /restarted|restart/i);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -340,7 +340,9 @@ test("migrateLegacyTasks moves legacy tasks into projects, rewrites session path
       sessionDir: path.join(legacyDir, "sessions"),
       sessionFile: path.join(legacyDir, "sessions", "run.jsonl"),
     });
-    legacyTask.runs[0].sessionFile = path.join(legacyDir, "sessions", "run0.jsonl");
+    const legacyRun0 = legacyTask.runs[0];
+    assert.ok(legacyRun0);
+    legacyRun0.sessionFile = path.join(legacyDir, "sessions", "run0.jsonl");
     fs.writeFileSync(
       path.join(legacyDir, "task.json"),
       JSON.stringify(legacyTask, null, 2),
@@ -376,7 +378,7 @@ test("migrateLegacyTasks moves legacy tasks into projects, rewrites session path
     assert.equal(migrated.projectRoot, identity.projectRoot);
     assert.equal(migrated.sessionDir, path.join(targetDir, "sessions"));
     assert.equal(migrated.sessionFile, path.join(targetDir, "sessions", "run.jsonl"));
-    assert.equal(migrated.runs[0].sessionFile, path.join(targetDir, "sessions", "run0.jsonl"));
+    assert.equal(migrated.runs[0]?.sessionFile, path.join(targetDir, "sessions", "run0.jsonl"));
 
     // The symlinked task.json entry was skipped, never followed.
     assert.equal(fs.existsSync(path.join(store.legacyTasksRoot, linkId)), true);
@@ -397,6 +399,7 @@ test("migrateLegacyTasks moves legacy tasks into projects, rewrites session path
     assert.equal(store.listTasks(identity.projectId).length, 1);
     assert.equal(store.listProjects().length, 1);
     const summary = store.listProjects()[0];
+    assert.ok(summary);
     assert.equal(summary.projectId, identity.projectId);
     assert.equal(summary.taskCount, 1);
     assert.equal(summary.isGitRepo, true);
@@ -562,8 +565,8 @@ test("listProjects aggregates counts and lastUpdatedAt per project", () => {
         withEmpty.map((p) => p.projectId),
         [idB.projectId, idA.projectId, idC.projectId],
       );
-      assert.equal(withEmpty[2].lastUpdatedAt, undefined);
-      assert.equal(withEmpty[2].taskCount, 0);
+      assert.equal(withEmpty[2]?.lastUpdatedAt, undefined);
+      assert.equal(withEmpty[2]?.taskCount, 0);
     } finally {
       fs.rmSync(rootC, { recursive: true, force: true });
     }
@@ -788,7 +791,7 @@ test("TaskStore archive/unarchive persists across reloads and filters listTasks/
     assert.equal(unarchived.archivedAt, undefined);
     assert.equal(store.getTask("20261208-archive-a1-01")?.archivedAt, undefined);
     assert.equal(store.listTasks(undefined, { includeArchived: false }).length, 3);
-    assert.equal(store.listProjects()[0].archivedCount, 0);
+    assert.equal(store.listProjects()[0]?.archivedCount, 0);
 
     // Persistence: an archived record survives a full store reload.
     store.archiveTask("20261208-archive-a1-01", true);

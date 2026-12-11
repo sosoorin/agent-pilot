@@ -272,6 +272,7 @@ function globToRegex(pattern: string): RegExp {
   let i = 0;
   while (i < normalized.length) {
     const ch = normalized[i];
+    if (ch === undefined) break;
     if (ch === "*" && normalized[i + 1] === "*") {
       if (normalized[i + 2] === "/") {
         regex += "(?:.*/)?";
@@ -467,8 +468,8 @@ function parseNumstatFiles(
     if (!line.trim()) continue;
     const parts = line.split("\t");
     if (parts.length < 3) continue;
-    const addedRaw = parts[0];
-    const deletedRaw = parts[1];
+    const addedRaw = parts[0] ?? "";
+    const deletedRaw = parts[1] ?? "";
     const filePath = parts.slice(2).join("\t");
     const binary = addedRaw === "-" || deletedRaw === "-";
     const added = binary ? 0 : Number.parseInt(addedRaw, 10) || 0;
@@ -568,7 +569,9 @@ function computeCleanedWorktreeDiff(
     };
   }
 
-  const statusMap = nameStatusRes.ok ? parseNameStatus(nameStatusRes.stdout) : new Map();
+  const statusMap: Map<string, ChangedFileStat["status"]> = nameStatusRes.ok
+    ? parseNameStatus(nameStatusRes.stdout)
+    : new Map<string, ChangedFileStat["status"]>();
   const { files } = parseNumstatFiles(numstatRes.stdout, statusMap, task.forbiddenFiles);
   const forbiddenViolations = files.filter((f) => f.forbidden).map((f) => f.path);
   const reviewWhitelist = evaluateReviewWhitelist(files, task.taskKind);
@@ -678,7 +681,9 @@ export function computeDiff(
     );
   }
 
-  const statusMap = nameStatusRes.ok ? parseNameStatus(nameStatusRes.stdout) : new Map();
+  const statusMap: Map<string, ChangedFileStat["status"]> = nameStatusRes.ok
+    ? parseNameStatus(nameStatusRes.stdout)
+    : new Map<string, ChangedFileStat["status"]>();
   const { files, seen } = parseNumstatFiles(numstatRes.stdout, statusMap, task.forbiddenFiles);
 
   for (const line of untrackedRes.stdout.split("\n")) {
@@ -876,7 +881,7 @@ export function commitWorktreeChanges(
   if (!commitSha) {
     throw new Error("Commit succeeded but HEAD could not be resolved.");
   }
-  return { commitSha, summary: message.split("\n")[0] };
+  return { commitSha, summary: message.split("\n")[0] ?? message };
 }
 
 export interface MergeWorktreeOptions {
@@ -1021,11 +1026,12 @@ export function createGitHubPr(
     if (e.code === "ENOENT") {
       throw new Error(
         "GitHub CLI (`gh`) is required to create a pull request but was not found on PATH.",
+        { cause: err },
       );
     }
     const detail =
       typeof e.stderr === "string" ? e.stderr : e.stderr?.toString("utf8") ?? e.message ?? "";
-    throw new Error(`gh pr create failed: ${detail}`);
+    throw new Error(`gh pr create failed: ${detail}`, { cause: err });
   }
 
   // Treat gh output as untrusted: it must be exactly one line and a well-formed

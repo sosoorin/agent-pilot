@@ -411,8 +411,8 @@ test("deriveLifecycleSteps tracks planning, approval block, circuit breaker fail
       ["merge", "pending", "diff"],
     ],
   );
-  assert.equal(draftingSteps[2].targetReviewRole, "PMQA");
-  assert.equal(draftingSteps[3].targetReviewRole, "Security");
+  assert.equal(draftingSteps[2]?.targetReviewRole, "PMQA");
+  assert.equal(draftingSteps[3]?.targetReviewRole, "Security");
 
   const awaitingApproval = deriveLifecycleSteps({
     task: {
@@ -432,8 +432,8 @@ test("deriveLifecycleSteps tracks planning, approval block, circuit breaker fail
       nextAction: "Approve Plan v1",
     },
   });
-  assert.equal(awaitingApproval[0].state, "blocked");
-  assert.equal(awaitingApproval[1].state, "pending");
+  assert.equal(awaitingApproval[0]?.state, "blocked");
+  assert.equal(awaitingApproval[1]?.state, "pending");
 
   const planFailed = deriveLifecycleSteps({
     task: {
@@ -453,7 +453,7 @@ test("deriveLifecycleSteps tracks planning, approval block, circuit breaker fail
       nextAction: "Revise or override",
     },
   });
-  assert.equal(planFailed[0].state, "failed");
+  assert.equal(planFailed[0]?.state, "failed");
 
   const runningImpl = deriveLifecycleSteps({
     task: {
@@ -474,9 +474,9 @@ test("deriveLifecycleSteps tracks planning, approval block, circuit breaker fail
       nextAction: "",
     },
   });
-  assert.equal(runningImpl[0].state, "skipped");
-  assert.equal(runningImpl[1].state, "active");
-  assert.equal(runningImpl[4].state, "pending");
+  assert.equal(runningImpl[0]?.state, "skipped");
+  assert.equal(runningImpl[1]?.state, "active");
+  assert.equal(runningImpl[4]?.state, "pending");
 
   const readyToMerge = deriveLifecycleSteps({
     task: {
@@ -523,13 +523,13 @@ test("deriveLifecycleSteps tracks planning, approval block, circuit breaker fail
       security: { status: "pending", policy: "auto" },
     },
   });
-  assert.equal(researchMergedCheck[0].state, "skipped");
-  assert.equal(researchMergedCheck[1].state, "blocked");
-  assert.equal(researchMergedCheck[2].state, "failed");
-  assert.equal(researchMergedCheck[3].state, "pending");
-  assert.match(researchMergedCheck[3].tooltip, /Auth file touched/);
-  assert.equal(researchMergedCheck[4].state, "skipped");
-  assert.equal(researchMergedCheck[4].tooltip, "No worktree merge required");
+  assert.equal(researchMergedCheck[0]?.state, "skipped");
+  assert.equal(researchMergedCheck[1]?.state, "blocked");
+  assert.equal(researchMergedCheck[2]?.state, "failed");
+  assert.equal(researchMergedCheck[3]?.state, "pending");
+  assert.match(researchMergedCheck[3]?.tooltip ?? "", /Auth file touched/);
+  assert.equal(researchMergedCheck[4]?.state, "skipped");
+  assert.equal(researchMergedCheck[4]?.tooltip, "No worktree merge required");
 });
 
 test("deriveLifecycleSteps handles running review stages, merged state, and cleaned worktree", () => {
@@ -549,9 +549,9 @@ test("deriveLifecycleSteps handles running review stages, merged state, and clea
       security: { status: "pending", policy: "auto" },
     },
   });
-  assert.equal(pmqaRunning[1].state, "done");
-  assert.equal(pmqaRunning[2].state, "active");
-  assert.equal(pmqaRunning[4].state, "skipped");
+  assert.equal(pmqaRunning[1]?.state, "done");
+  assert.equal(pmqaRunning[2]?.state, "active");
+  assert.equal(pmqaRunning[4]?.state, "skipped");
 
   const mergedTask = deriveLifecycleSteps({
     task: {
@@ -570,9 +570,9 @@ test("deriveLifecycleSteps handles running review stages, merged state, and clea
     },
     gitState: { dirty: false, aheadCount: 0, merged: true },
   });
-  assert.equal(mergedTask[3].state, "done");
-  assert.equal(mergedTask[4].state, "done");
-  assert.match(mergedTask[4].tooltip, /main/);
+  assert.equal(mergedTask[3]?.state, "done");
+  assert.equal(mergedTask[4]?.state, "done");
+  assert.match(mergedTask[4]?.tooltip ?? "", /main/);
 });
 
 test("classifyPatchLines categorizes unified diff metadata, hunks, adds, dels, and context", () => {

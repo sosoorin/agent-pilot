@@ -2,7 +2,6 @@ import type {
   BlockedInfo,
   PlanGateSummary,
   PlanRecord,
-  ReviewGateSummary,
   ReviewRole,
   RunStage,
   TabKind,
