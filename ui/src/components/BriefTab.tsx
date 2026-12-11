@@ -1,3 +1,7 @@
 export function BriefTab({ brief }: { brief: string }) {
-  return <pre className="code-block">{brief || "No brief found."}</pre>;
+  return (
+    <article aria-label="Task brief">
+      <pre className="code-block">{brief || "No brief found."}</pre>
+    </article>
+  );
 }

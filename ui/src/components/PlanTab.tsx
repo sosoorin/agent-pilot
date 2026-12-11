@@ -43,6 +43,12 @@ export function PlanTab({
   onSelectRun,
 }: PlanTabProps) {
   const planRevisions = planRecord?.revisions ?? [];
+  const planReviews = planRecord?.reviews ?? [];
+  const unresolvedPlanItems = planGate?.unresolvedItems ?? [];
+  const planSteps = activePlanSpec?.steps ?? [];
+  const allowedFiles = activePlanSpec?.allowedFiles ?? [];
+  const forbiddenFiles = activePlanSpec?.forbiddenFiles ?? [];
+  const acceptanceCriteria = activePlanSpec?.acceptanceCriteria ?? [];
 
   return (
     <div>
@@ -176,6 +182,7 @@ export function PlanTab({
                 <strong>Confirm Plan v{planRecord.currentVersion} (Intake Gate)</strong>
                 <textarea
                   className="plan-note-input"
+                  aria-label="Plan approval or revision note"
                   rows={2}
                   placeholder={
                     planGate?.circuitBreakerHit && !planGate.approved
@@ -303,10 +310,10 @@ export function PlanTab({
                   <div className="plan-prose">{activePlanSpec.goal}</div>
 
                   <div className="review-subsection-title">
-                    Steps ({activePlanSpec.steps.length})
+                    Steps ({planSteps.length})
                   </div>
                   <ol className="plan-step-list">
-                    {activePlanSpec.steps.map((step, idx) => (
+                    {planSteps.map((step, idx) => (
                       <li key={`${idx}-${step.title}`}>
                         <strong>{step.title}</strong> — {step.description}
                         {step.files && step.files.length > 0 && (
@@ -324,8 +331,8 @@ export function PlanTab({
 
                   <div className="review-subsection-title">Allowed Files</div>
                   <ul className="finding-list">
-                    {activePlanSpec.allowedFiles.length > 0 ? (
-                      activePlanSpec.allowedFiles.map((f) => (
+                    {allowedFiles.length > 0 ? (
+                      allowedFiles.map((f) => (
                         <li key={f}>
                           <code className="mono">{f}</code>
                         </li>
@@ -337,8 +344,8 @@ export function PlanTab({
 
                   <div className="review-subsection-title">Forbidden Files</div>
                   <ul className="finding-list">
-                    {activePlanSpec.forbiddenFiles.length > 0 ? (
-                      activePlanSpec.forbiddenFiles.map((f) => (
+                    {forbiddenFiles.length > 0 ? (
+                      forbiddenFiles.map((f) => (
                         <li key={f}>
                           <code className="mono">{f}</code>
                         </li>
@@ -353,7 +360,7 @@ export function PlanTab({
 
                   <div className="review-subsection-title">Acceptance Criteria</div>
                   <ul className="finding-list">
-                    {activePlanSpec.acceptanceCriteria.map((c, idx) => (
+                    {acceptanceCriteria.map((c, idx) => (
                       <li key={`${idx}-${c}`}>{c}</li>
                     ))}
                   </ul>
@@ -419,13 +426,13 @@ export function PlanTab({
             </>
           )}
 
-          {planGate && planGate.unresolvedItems.length > 0 && (
+          {planGate && unresolvedPlanItems.length > 0 && (
             <div className="review-card review-unresolved">
               <strong>
-                Unresolved Plan Review Items ({planGate.unresolvedItems.length})
+                Unresolved Plan Review Items ({unresolvedPlanItems.length})
               </strong>
               <ul className="finding-list">
-                {planGate.unresolvedItems.map((item) => (
+                {unresolvedPlanItems.map((item) => (
                   <li key={`${item.kind}-${item.id}-${item.location}`}>
                     <code>[{item.id}]</code> <strong>{item.severity}</strong>{" "}
                     <code>{item.location}</code> — {item.description}
@@ -438,12 +445,15 @@ export function PlanTab({
             </div>
           )}
 
-          {planRecord.reviews.length > 0 && (
+          {planReviews.length > 0 && (
             <>
               <div className="review-subsection-title review-subsection-title-spaced">
-                CARD_REVIEW Rounds ({planRecord.reviews.length})
+                CARD_REVIEW Rounds ({planReviews.length})
               </div>
-              {planRecord.reviews.map((r) => (
+              {planReviews.map((r) => {
+                const findings = r.findings ?? [];
+                const nonBlocking = r.nonBlocking ?? [];
+                return (
                 <div key={`plan-review-${r.round}`} className="review-card">
                   <div className="task-card-head">
                     <strong>
@@ -471,11 +481,11 @@ export function PlanTab({
                     </div>
                   </div>
                   <div className="card-body-spaced">{r.summary}</div>
-                  {r.findings.length > 0 && (
+                  {findings.length > 0 && (
                     <>
                       <div className="review-subsection-title">Findings</div>
                       <ul className="finding-list">
-                        {r.findings.map((f) => (
+                        {findings.map((f) => (
                           <li key={f.id}>
                             <code>[{f.id}]</code> <strong>{f.severity}</strong>{" "}
                             <code>{f.location}</code> — {f.description}
@@ -484,11 +494,11 @@ export function PlanTab({
                       </ul>
                     </>
                   )}
-                  {(r.nonBlocking ?? []).length > 0 && (
+                  {nonBlocking.length > 0 && (
                     <>
                       <div className="review-subsection-title">Non-blocking</div>
                       <ul className="finding-list">
-                        {(r.nonBlocking ?? []).map((f) => (
+                        {nonBlocking.map((f) => (
                           <li key={f.id}>
                             <code>[{f.id}]</code> <strong>{f.severity}</strong>{" "}
                             <code>{f.location}</code> — {f.description}
@@ -511,7 +521,8 @@ export function PlanTab({
                     </>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </>
           )}
 

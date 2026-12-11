@@ -16,9 +16,11 @@ import {
   taskGateBadge,
   taskPlanBadge,
 } from "../utils/badges";
+import { matchesTaskSearch } from "../utils/ui-overhaul";
 
 export interface TaskListProps {
   filter: FilterKind;
+  searchQuery: string;
   selectedId?: string;
   selectedProjectId: string;
   active: TaskSummary[];
@@ -31,6 +33,7 @@ export interface TaskListProps {
   onToggleDoneExpanded: () => void;
   onArchiveCompleted: () => void;
   onFilterChange: (filter: FilterKind) => void;
+  onClearSearch?: () => void;
 }
 
 function TaskCard({
@@ -56,21 +59,30 @@ function TaskCard({
     { compact: true },
   );
   const displayedTools = t.totalToolCallCount ?? t.toolCallCount;
+  const relTime = formatRelativeTime(t.updatedAt ?? t.createdAt);
 
   return (
     <button
       type="button"
       className={`task-card ${selected ? "selected" : ""}`}
+      data-status={t.status}
+      aria-current={selected ? "true" : undefined}
       onClick={() => onSelect(t.taskId)}
     >
       <div className="task-card-head">
-        <span className="task-title">{t.title}</span>
+        <span className="task-title" title={t.title}>
+          {t.title}
+        </span>
         <span className={statusBadgeClass(t.status)}>
-          <span className={`dot ${t.status === "running" ? "pulse" : ""}`} />
+          <span
+            className={`dot ${t.status === "running" ? "pulse" : ""}`}
+            aria-hidden="true"
+          />
           {t.status}
         </span>
       </div>
-      <div className="task-meta">
+
+      <div className="task-card-exec">
         <span className={engineBadgeClass(t.engine)}>{t.engine}</span>
         {extraEngines.map((eng) => (
           <span
@@ -81,6 +93,21 @@ function TaskCard({
             +{eng}
           </span>
         ))}
+        {modelLabel && (
+          <span className="task-model mono" title={t.model || modelLabel}>
+            {modelLabel}
+          </span>
+        )}
+        {t.modelTier && (
+          <span
+            className="badge badge-neutral"
+            title={
+              t.tierReason ? `Tier ${t.modelTier}: ${t.tierReason}` : `Tier: ${t.modelTier}`
+            }
+          >
+            {t.modelTier}
+          </span>
+        )}
         {liveStageLabel && (
           <span
             className="badge badge-stage-live"
@@ -96,60 +123,40 @@ function TaskCard({
             {t.projectName}
           </span>
         )}
-        {t.modelTier && (
-          <span
-            className="badge badge-neutral"
-            title={
-              t.tierReason ? `Tier ${t.modelTier}: ${t.tierReason}` : `Tier: ${t.modelTier}`
-            }
-          >
-            {t.modelTier}
-          </span>
-        )}
-        {modelLabel && <span className="mono">{modelLabel}</span>}
-        {t.worktree && <span className="badge badge-neutral">worktree</span>}
-        {t.mergedAt && <span className="badge badge-completed">merged</span>}
-        {t.prUrl && <span className="badge badge-neutral">PR</span>}
-        <span>R{t.runCount}</span>
-        <span>{displayedTools} tools</span>
-        {t.reviewGate && (t.reviewCount > 0 || t.reviewGate.securityTriggered) ? (
-          <>
+      </div>
+
+      <div className="task-card-foot">
+        <span className="task-card-foot-left">
+          {planBadge ? (
+            <span className={planBadge.className} title={t.planGate?.nextAction}>
+              {planBadge.label}
+            </span>
+          ) : gateBadge ? (
+            <span className={gateBadge.className} title={t.reviewGate?.nextAction}>
+              {gateBadge.label}
+            </span>
+          ) : t.reviewGate && (t.reviewCount > 0 || t.reviewGate.securityTriggered) ? (
             <span
               className={reviewStatusBadgeClass(t.reviewGate.pmqaStatus)}
-              title={`PMQA: ${t.reviewGate.pmqaRounds ?? t.pmqaReviewCount ?? 0} round(s), ${t.reviewGate.pmqaFailCount ?? 0}/${t.reviewGate.pmqaMaxRounds ?? t.maxPmqaRounds ?? t.maxReviewRounds ?? 3} failed`}
+              title={`PMQA: ${t.reviewGate.pmqaStatus} · Security: ${t.reviewGate.securityStatus}`}
             >
-              PMQA {t.reviewGate.pmqaStatus}{" "}
-              {t.reviewGate.pmqaFailCount ?? 0}/
-              {t.reviewGate.pmqaMaxRounds ?? t.maxPmqaRounds ?? t.maxReviewRounds ?? 3}
+              PMQA {t.reviewGate.pmqaStatus} · Sec {t.reviewGate.securityStatus}
             </span>
-            <span
-              className={reviewStatusBadgeClass(t.reviewGate.securityStatus)}
-              title={`Security: ${t.reviewGate.securityRounds ?? t.securityReviewCount ?? 0} round(s), ${t.reviewGate.securityFailCount ?? 0}/${t.reviewGate.securityMaxRounds ?? t.maxSecurityRounds ?? t.maxReviewRounds ?? 3} failed`}
-            >
-              Sec {t.reviewGate.securityStatus}{" "}
-              {t.reviewGate.securityFailCount ?? 0}/
-              {t.reviewGate.securityMaxRounds ??
-                t.maxSecurityRounds ??
-                t.maxReviewRounds ??
-                3}
-            </span>
-          </>
-        ) : (
-          t.lastReview && (
+          ) : t.lastReview ? (
             <span className={reviewVerdictBadgeClass(t.lastReview.verdict)}>
               {t.lastReview.role} {t.lastReview.verdict}
             </span>
-          )
-        )}
-        {gateBadge && <span className={gateBadge.className}>{gateBadge.label}</span>}
-        {planBadge && (
-          <span className={planBadge.className} title={t.planGate?.nextAction}>
-            {planBadge.label}
-          </span>
-        )}
-        {(t.planVersion ?? 0) > 0 && (
-          <span className="badge badge-neutral">Plan v{t.planVersion}</span>
-        )}
+          ) : t.mergedAt ? (
+            <span className="badge badge-completed">merged</span>
+          ) : t.worktree ? (
+            <span className="badge badge-neutral">worktree</span>
+          ) : null}
+          {t.prUrl && <span className="badge badge-neutral">PR</span>}
+        </span>
+
+        <span className="task-card-foot-right mono" title={t.updatedAt ?? t.createdAt}>
+          R{t.runCount} · {displayedTools}t{relTime ? ` · ${relTime}` : ""}
+        </span>
       </div>
     </button>
   );
@@ -171,6 +178,8 @@ function CompactDoneCard({
     <button
       type="button"
       className={`task-card task-card-compact ${selected ? "selected" : ""}`}
+      data-status={t.status}
+      aria-current={selected ? "true" : undefined}
       onClick={() => onSelect(t.taskId)}
       title={t.title}
     >
@@ -204,6 +213,7 @@ function CompactDoneCard({
 
 export function TaskList({
   filter,
+  searchQuery,
   selectedId,
   selectedProjectId,
   active,
@@ -216,8 +226,27 @@ export function TaskList({
   onToggleDoneExpanded,
   onArchiveCompleted,
   onFilterChange,
+  onClearSearch,
 }: TaskListProps) {
   const showProjectBadge = selectedProjectId === "all";
+  const trimmedQuery = searchQuery.trim();
+  const hasSearch = trimmedQuery.length > 0;
+
+  const filteredActive = hasSearch
+    ? active.filter((t) => matchesTaskSearch(t, searchQuery))
+    : active;
+  const filteredDone = hasSearch
+    ? done.filter((t) => matchesTaskSearch(t, searchQuery))
+    : done;
+  const filteredArchived = hasSearch
+    ? archived.filter((t) => matchesTaskSearch(t, searchQuery))
+    : archived;
+  const searchedFilteredTasks = hasSearch
+    ? filteredTasks.filter((t) => matchesTaskSearch(t, searchQuery))
+    : filteredTasks;
+
+  const effectiveDoneExpanded =
+    doneExpanded || (hasSearch && filteredActive.length === 0 && filteredDone.length > 0);
 
   if (filter === "active") {
     if (active.length === 0 && done.length === 0) {
@@ -246,11 +275,26 @@ export function TaskList({
       );
     }
 
+    if (hasSearch && filteredActive.length === 0 && filteredDone.length === 0) {
+      return (
+        <aside className="task-list">
+          <div className="empty-state">
+            <p className="empty-state-note">No tasks match "{trimmedQuery}".</p>
+            {onClearSearch && (
+              <button type="button" className="pill-btn" onClick={onClearSearch}>
+                Clear search
+              </button>
+            )}
+          </div>
+        </aside>
+      );
+    }
+
     return (
       <aside className="task-list">
-        {active.length > 0 && (
+        {filteredActive.length > 0 && (
           <div className="task-group-items">
-            {active.map((t) => (
+            {filteredActive.map((t) => (
               <TaskCard
                 key={t.taskId}
                 task={t}
@@ -261,34 +305,34 @@ export function TaskList({
             ))}
           </div>
         )}
-        {done.length > 0 && (
+        {filteredDone.length > 0 && (
           <section className="task-group task-group-done">
             <div className="task-group-header">
               <button
                 type="button"
                 className="task-group-toggle"
-                aria-expanded={doneExpanded}
+                aria-expanded={effectiveDoneExpanded}
                 onClick={onToggleDoneExpanded}
               >
                 <span className="task-group-chevron" aria-hidden="true">
-                  {doneExpanded ? "▾" : "▸"}
+                  {effectiveDoneExpanded ? "▾" : "▸"}
                 </span>
                 <span>Done</span>
-                <span className="task-group-count">({done.length})</span>
+                <span className="task-group-count">({filteredDone.length})</span>
               </button>
               <button
                 type="button"
                 className="btn btn-inline"
-                disabled={busyAction}
-                title="Archive all settled done tasks (keeps audit history)"
+                disabled={busyAction || done.length === 0}
+                title={`Archive all ${done.length} settled done task(s) (keeps audit history)`}
                 onClick={onArchiveCompleted}
               >
                 Archive all
               </button>
             </div>
-            {doneExpanded && (
+            {effectiveDoneExpanded && (
               <div className="task-group-items">
-                {done.map((t) => (
+                {filteredDone.map((t) => (
                   <CompactDoneCard
                     key={t.taskId}
                     task={t}
@@ -308,22 +352,24 @@ export function TaskList({
   if (filter === "done") {
     return (
       <aside className="task-list">
-        {done.length === 0 ? (
-          <div className="empty-state">No done tasks.</div>
+        {filteredDone.length === 0 ? (
+          <div className="empty-state">
+            {hasSearch ? `No done tasks match "${trimmedQuery}".` : "No done tasks."}
+          </div>
         ) : (
           <>
             <div className="done-view-bar">
               <button
                 type="button"
                 className="btn btn-inline"
-                disabled={busyAction}
+                disabled={busyAction || done.length === 0}
                 title="Archive all settled done tasks (keeps audit history)"
                 onClick={onArchiveCompleted}
               >
                 Archive all done ({done.length})
               </button>
             </div>
-            {done.map((t) => (
+            {filteredDone.map((t) => (
               <CompactDoneCard
                 key={t.taskId}
                 task={t}
@@ -341,10 +387,14 @@ export function TaskList({
   if (filter === "archived") {
     return (
       <aside className="task-list">
-        {archived.length === 0 ? (
-          <div className="empty-state">No archived tasks.</div>
+        {filteredArchived.length === 0 ? (
+          <div className="empty-state">
+            {hasSearch
+              ? `No archived tasks match "${trimmedQuery}".`
+              : "No archived tasks."}
+          </div>
         ) : (
-          archived.map((t) => (
+          filteredArchived.map((t) => (
             <CompactDoneCard
               key={t.taskId}
               task={t}
@@ -360,10 +410,14 @@ export function TaskList({
 
   return (
     <aside className="task-list">
-      {filteredTasks.length === 0 ? (
-        <div className="empty-state">No {filter} tasks.</div>
+      {searchedFilteredTasks.length === 0 ? (
+        <div className="empty-state">
+          {hasSearch
+            ? `No ${filter} tasks match "${trimmedQuery}".`
+            : `No ${filter} tasks.`}
+        </div>
       ) : (
-        filteredTasks.map((t) =>
+        searchedFilteredTasks.map((t) =>
           isTaskSettled(t) ? (
             <CompactDoneCard
               key={t.taskId}

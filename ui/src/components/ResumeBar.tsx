@@ -39,6 +39,7 @@ export function ResumeBar({
     <div className="resume-bar">
       <select
         className="select-input"
+        aria-label="Model tier override"
         value={engine === "agy" ? "" : resumeTier}
         disabled={isDisabled}
         onChange={(e) => onTierChange(e.target.value as "" | ModelTier)}
@@ -58,6 +59,7 @@ export function ResumeBar({
       <input
         type="text"
         className="resume-input"
+        aria-label="Follow-up instructions"
         placeholder={placeholder}
         value={engine === "agy" || status === "planning" ? "" : resumeText}
         disabled={isDisabled}

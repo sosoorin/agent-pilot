@@ -428,176 +428,182 @@ export function SettingsView({
           autonomously chooses `small`, `large`, or `research` (`large` when uncertain);
           per-project `.agent-pilot.json` files can override these global stage mappings.
         </p>
-        <div className="stage-group-title">Planning</div>
-        <p className="settings-desc">
-          Pre-execution Plan Gate (`Plan → Plan Review → User Approval → Implement`). Under
-          `auto`, large/complex write tasks must pass planning first while small or
-          read-only tasks may dispatch directly; `required` enforces planning on all write
-          tasks. Project `.agent-pilot.json` overlays may tighten policies but never weaken
-          them.
-        </p>
-        <StageRow
-          slot="plan"
-          label="Planner"
-          sub="Task decomposition & contract"
-          value={getStage(configDraft, "plan")}
-          engines={engines}
-          onChange={onUpdateStage}
-        />
-        <div className="plan-settings-controls">
-          <label className="stage-policy">
-            <span className="field-sub">Plan policy</span>
-            <select
-              className="select-input"
-              value={configDraft.plan.policy ?? "auto"}
-              onChange={(e) =>
-                onChangeConfig((cur) => ({
-                  ...cur,
-                  plan: {
-                    ...cur.plan,
-                    policy: e.target.value as PlanPolicy,
-                  },
-                }))
-              }
-            >
-              <option value="auto">auto — large write tasks</option>
-              <option value="required">required — all write tasks</option>
-              <option value="skip">skip — direct dispatch allowed</option>
-            </select>
-          </label>
-          <label className="stage-max-rounds" htmlFor="plan-max-rounds-input">
-            <span className="field-sub">Max review rounds</span>
-            <input
-              id="plan-max-rounds-input"
-              type="number"
-              min={1}
-              max={5}
-              className="number-input stage-rounds-input"
-              value={configDraft.plan.maxPlanReviewRounds ?? 3}
-              onChange={(e) => {
-                const val = Math.min(5, Math.max(1, Number(e.target.value) || 3));
-                onChangeConfig((cur) => ({
-                  ...cur,
-                  plan: { ...cur.plan, maxPlanReviewRounds: val },
-                }));
-              }}
-            />
-            <span className="field-sub">(1–5)</span>
-          </label>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={configDraft.plan.requirePlanReview ?? true}
-              onChange={(e) =>
-                onChangeConfig((cur) => ({
-                  ...cur,
-                  plan: {
-                    ...cur.plan,
-                    requirePlanReview: e.target.checked,
-                  },
-                }))
-              }
-            />
-            <span className="field-sub">Require independent Plan Review</span>
-          </label>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={configDraft.plan.requireApproval ?? true}
-              onChange={(e) =>
-                onChangeConfig((cur) => ({
-                  ...cur,
-                  plan: {
-                    ...cur.plan,
-                    requireApproval: e.target.checked,
-                  },
-                }))
-              }
-            />
-            <span className="field-sub">Require explicit user approval</span>
-          </label>
+        <div className="stage-group-block">
+          <div className="stage-group-title">Planning</div>
+          <p className="settings-desc">
+            Pre-execution Plan Gate (`Plan → Plan Review → User Approval → Implement`). Under
+            `auto`, large/complex write tasks must pass planning first while small or
+            read-only tasks may dispatch directly; `required` enforces planning on all write
+            tasks. Project `.agent-pilot.json` overlays may tighten policies but never weaken
+            them.
+          </p>
+          <StageRow
+            slot="plan"
+            label="Planner"
+            sub="Task decomposition & contract"
+            value={getStage(configDraft, "plan")}
+            engines={engines}
+            onChange={onUpdateStage}
+          />
+          <div className="plan-settings-controls">
+            <label className="stage-policy">
+              <span className="field-sub">Plan policy</span>
+              <select
+                className="select-input"
+                value={configDraft.plan.policy ?? "auto"}
+                onChange={(e) =>
+                  onChangeConfig((cur) => ({
+                    ...cur,
+                    plan: {
+                      ...cur.plan,
+                      policy: e.target.value as PlanPolicy,
+                    },
+                  }))
+                }
+              >
+                <option value="auto">auto — large write tasks</option>
+                <option value="required">required — all write tasks</option>
+                <option value="skip">skip — direct dispatch allowed</option>
+              </select>
+            </label>
+            <label className="stage-max-rounds" htmlFor="plan-max-rounds-input">
+              <span className="field-sub">Max review rounds</span>
+              <input
+                id="plan-max-rounds-input"
+                type="number"
+                min={1}
+                max={5}
+                className="number-input stage-rounds-input"
+                value={configDraft.plan.maxPlanReviewRounds ?? 3}
+                onChange={(e) => {
+                  const val = Math.min(5, Math.max(1, Number(e.target.value) || 3));
+                  onChangeConfig((cur) => ({
+                    ...cur,
+                    plan: { ...cur.plan, maxPlanReviewRounds: val },
+                  }));
+                }}
+              />
+              <span className="field-sub">(1–5)</span>
+            </label>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={configDraft.plan.requirePlanReview ?? true}
+                onChange={(e) =>
+                  onChangeConfig((cur) => ({
+                    ...cur,
+                    plan: {
+                      ...cur.plan,
+                      requirePlanReview: e.target.checked,
+                    },
+                  }))
+                }
+              />
+              <span className="field-sub">Require independent Plan Review</span>
+            </label>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={configDraft.plan.requireApproval ?? true}
+                onChange={(e) =>
+                  onChangeConfig((cur) => ({
+                    ...cur,
+                    plan: {
+                      ...cur.plan,
+                      requireApproval: e.target.checked,
+                    },
+                  }))
+                }
+              />
+              <span className="field-sub">Require explicit user approval</span>
+            </label>
+          </div>
+          <StageRow
+            slot="plan_review"
+            label="Plan Reviewer"
+            sub="Independent CARD_REVIEW gate"
+            value={getStage(configDraft, "plan_review")}
+            engines={engines}
+            onChange={onUpdateStage}
+            allowInheritEngine={true}
+            inheritEngineLabel={`Inherit from PMQA (${configDraft.review.pmqa.engine})`}
+          />
         </div>
-        <StageRow
-          slot="plan_review"
-          label="Plan Reviewer"
-          sub="Independent CARD_REVIEW gate"
-          value={getStage(configDraft, "plan_review")}
-          engines={engines}
-          onChange={onUpdateStage}
-          allowInheritEngine={true}
-          inheritEngineLabel={`Inherit from PMQA (${configDraft.review.pmqa.engine})`}
-        />
 
-        <div className="stage-group-title">Worker Tiers</div>
-        <StageRow
-          slot="small"
-          label="Small / Fast"
-          sub="Routine edits & small tasks"
-          value={getStage(configDraft, "small")}
-          engines={engines}
-          onChange={onUpdateStage}
-        />
-        <StageRow
-          slot="large"
-          label="Large / Strong"
-          sub="Complex work & rework escalation"
-          value={getStage(configDraft, "large")}
-          engines={engines}
-          onChange={onUpdateStage}
-        />
-        <StageRow
-          slot="research"
-          label="Research"
-          sub="Read-only codebase exploration"
-          value={getStage(configDraft, "research")}
-          engines={engines}
-          onChange={onUpdateStage}
-        />
+        <div className="stage-group-block">
+          <div className="stage-group-title">Worker Tiers</div>
+          <StageRow
+            slot="small"
+            label="Small / Fast"
+            sub="Routine edits & small tasks"
+            value={getStage(configDraft, "small")}
+            engines={engines}
+            onChange={onUpdateStage}
+          />
+          <StageRow
+            slot="large"
+            label="Large / Strong"
+            sub="Complex work & rework escalation"
+            value={getStage(configDraft, "large")}
+            engines={engines}
+            onChange={onUpdateStage}
+          />
+          <StageRow
+            slot="research"
+            label="Research"
+            sub="Read-only codebase exploration"
+            value={getStage(configDraft, "research")}
+            engines={engines}
+            onChange={onUpdateStage}
+          />
+        </div>
 
-        <div className="stage-group-title">Independent Review</div>
-        <p className="settings-desc">
-          PMQA (Stage 1) and Security (Stage 2) close and limit rounds independently — each
-          role has its own `maxRounds` circuit breaker (1–5 failed rounds), records its own
-          rounds, and must reach `passed` or an explicit `N/A` before it counts as closed.
-          Unchecking "Required for task completion" makes a role advisory: it is still
-          evaluated and reported, but it does not block task completion. At least one role
-          must remain required. Security is mandatory when triggered (`required` policy,
-          PMQA `securitySurface`, or a security-sensitive diff).
-        </p>
-        <StageRow
-          slot="pmqa"
-          label="PMQA Review"
-          sub="Stage 1 — contract & QA verification"
-          value={getStage(configDraft, "pmqa")}
-          engines={engines}
-          onChange={onUpdateStage}
-          policy={effectiveReviewPolicy("pmqa", configDraft.review.pmqa)}
-          onPolicyChange={onUpdateReviewPolicy}
-          maxRounds={effectiveMaxRounds(
-            configDraft.review.pmqa,
-            configDraft.defaults.maxReviewRounds ?? 3,
-          )}
-          onMaxRoundsChange={onUpdateReviewMaxRounds}
-          requiredForCompletion={configDraft.review.pmqa.requiredForCompletion ?? true}
-          onRequiredChange={onUpdateReviewRequired}
-        />
-        <StageRow
-          slot="security"
-          label="Security Review"
-          sub="Stage 2 — trust-boundary audit"
-          value={getStage(configDraft, "security")}
-          engines={engines}
-          onChange={onUpdateStage}
-          policy={effectiveReviewPolicy("security", configDraft.review.security)}
-          onPolicyChange={onUpdateReviewPolicy}
-          maxRounds={effectiveMaxRounds(
-            configDraft.review.security,
-            configDraft.defaults.maxReviewRounds ?? 3,
-          )}
-          onMaxRoundsChange={onUpdateReviewMaxRounds}
-          requiredForCompletion={configDraft.review.security.requiredForCompletion ?? true}
-          onRequiredChange={onUpdateReviewRequired}
-        />
+        <div className="stage-group-block">
+          <div className="stage-group-title">Independent Review</div>
+          <p className="settings-desc">
+            PMQA (Stage 1) and Security (Stage 2) close and limit rounds independently — each
+            role has its own `maxRounds` circuit breaker (1–5 failed rounds), records its own
+            rounds, and must reach `passed` or an explicit `N/A` before it counts as closed.
+            Unchecking "Required for task completion" makes a role advisory: it is still
+            evaluated and reported, but it does not block task completion. At least one role
+            must remain required. Security is mandatory when triggered (`required` policy,
+            PMQA `securitySurface`, or a security-sensitive diff).
+          </p>
+          <StageRow
+            slot="pmqa"
+            label="PMQA Review"
+            sub="Stage 1 — contract & QA verification"
+            value={getStage(configDraft, "pmqa")}
+            engines={engines}
+            onChange={onUpdateStage}
+            policy={effectiveReviewPolicy("pmqa", configDraft.review.pmqa)}
+            onPolicyChange={onUpdateReviewPolicy}
+            maxRounds={effectiveMaxRounds(
+              configDraft.review.pmqa,
+              configDraft.defaults.maxReviewRounds ?? 3,
+            )}
+            onMaxRoundsChange={onUpdateReviewMaxRounds}
+            requiredForCompletion={configDraft.review.pmqa.requiredForCompletion ?? true}
+            onRequiredChange={onUpdateReviewRequired}
+          />
+          <StageRow
+            slot="security"
+            label="Security Review"
+            sub="Stage 2 — trust-boundary audit"
+            value={getStage(configDraft, "security")}
+            engines={engines}
+            onChange={onUpdateStage}
+            policy={effectiveReviewPolicy("security", configDraft.review.security)}
+            onPolicyChange={onUpdateReviewPolicy}
+            maxRounds={effectiveMaxRounds(
+              configDraft.review.security,
+              configDraft.defaults.maxReviewRounds ?? 3,
+            )}
+            onMaxRoundsChange={onUpdateReviewMaxRounds}
+            requiredForCompletion={configDraft.review.security.requiredForCompletion ?? true}
+            onRequiredChange={onUpdateReviewRequired}
+          />
+        </div>
       </section>
 
       <section className="settings-section">
@@ -630,7 +636,7 @@ export function SettingsView({
         </div>
       </section>
 
-      <div className="settings-actions">
+      <div className="settings-actions-dock">
         <button type="button" className="btn" onClick={onBackToTasks}>
           Back to Tasks
         </button>
