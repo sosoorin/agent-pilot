@@ -1,0 +1,167 @@
+:root {
+  color-scheme: light dark;
+
+  /* Typography */
+  --ap-font-sans: var(
+    --font-sans,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Roboto,
+    sans-serif
+  );
+  --ap-font-mono: var(
+    --font-mono,
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace
+  );
+
+  /* Core surfaces & text bridged to Antigravity host variables with DESIGN.md fallbacks */
+  --ap-bg-primary: var(--color-background-primary, var(--dm-color-surface));
+  --ap-bg-secondary: var(--color-background-secondary, var(--dm-color-surface-subtle));
+  --ap-bg-tertiary: var(--color-background-tertiary, var(--dm-color-surface-elevated));
+  --ap-bg-inverse: var(--color-background-inverse, var(--dm-color-inverse-bg));
+
+  --ap-text-primary: var(--color-text-primary, var(--dm-color-on-surface));
+  --ap-text-secondary: var(--color-text-secondary, var(--dm-color-on-surface-muted));
+  --ap-text-inverse: var(--color-text-inverse, var(--dm-color-inverse-fg));
+
+  --ap-border-primary: var(--color-border-primary, var(--dm-color-border-subtle));
+  --ap-border-secondary: var(--color-border-secondary, var(--dm-color-border-strong));
+
+  --ap-ring-primary: var(--color-ring-primary, var(--dm-color-primary));
+
+  /* Semantic tones */
+  --ap-info-bg: var(--color-background-info, var(--dm-color-info-bg));
+  --ap-info-text: var(--color-text-info, var(--dm-color-info));
+  --ap-info-border: rgba(37, 99, 235, 0.32);
+
+  --ap-success-bg: var(--color-background-success, var(--dm-color-success-bg));
+  --ap-success-text: var(--color-text-success, var(--dm-color-success));
+  --ap-success-border: var(--color-border-success, #16a34a);
+
+  --ap-warning-bg: var(--color-background-warning, var(--dm-color-warning-bg));
+  --ap-warning-text: var(--color-text-warning, var(--dm-color-warning));
+  --ap-warning-border: var(--color-border-warning, #d97706);
+
+  --ap-danger-bg: var(--color-background-danger, var(--dm-color-danger-bg));
+  --ap-danger-text: var(--color-text-danger, var(--dm-color-danger));
+  --ap-danger-border: var(--color-border-danger, #e57373);
+
+  /* Custom domain accents (Planning, Blocked Escalation, Native AGY Engine) */
+  --ap-planning-bg: var(--dm-color-planning-bg);
+  --ap-planning-text: var(--dm-color-planning);
+  --ap-planning-border: rgba(15, 118, 110, 0.28);
+
+  --ap-blocked-bg: var(--dm-color-warning-bg);
+  --ap-blocked-text: var(--dm-color-warning);
+  --ap-blocked-border: rgba(217, 119, 6, 0.36);
+  --ap-blocked-chip-bg: rgba(217, 119, 6, 0.12);
+  --ap-blocked-chip-text: #92400e;
+  --ap-blocked-hover-bg: rgba(245, 158, 11, 0.22);
+
+  --ap-agy-bg: var(--dm-color-accent-agy-bg);
+  --ap-agy-text: var(--dm-color-accent-agy);
+  --ap-agy-border: rgba(109, 40, 217, 0.32);
+
+  /* Radii & Shadows */
+  --ap-radius-xs: var(--dm-rounded-xs, 4px);
+  --ap-radius-sm: var(--dm-rounded-sm, 6px);
+  --ap-radius-md: var(--dm-rounded-md, 8px);
+  --ap-radius-full: var(--dm-rounded-full, 9999px);
+  --ap-shadow-pill: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="dark"] {
+  --ap-bg-primary: var(--color-background-primary, var(--dm-color-dark-surface));
+  --ap-bg-secondary: var(--color-background-secondary, var(--dm-color-dark-surface-subtle));
+  --ap-bg-tertiary: var(--color-background-tertiary, var(--dm-color-dark-surface-elevated));
+  --ap-bg-inverse: var(--color-background-inverse, var(--dm-color-dark-on-surface));
+
+  --ap-text-primary: var(--color-text-primary, var(--dm-color-dark-on-surface));
+  --ap-text-secondary: var(--color-text-secondary, var(--dm-color-dark-on-surface-muted));
+  --ap-text-inverse: var(--color-text-inverse, var(--dm-color-dark-surface));
+
+  --ap-border-primary: var(--color-border-primary, var(--dm-color-dark-border-subtle));
+  --ap-border-secondary: var(--color-border-secondary, var(--dm-color-dark-border-strong));
+
+  --ap-info-bg: var(--color-background-info, rgba(59, 130, 246, 0.16));
+  --ap-info-text: var(--color-text-info, var(--dm-color-dark-info));
+  --ap-info-border: rgba(96, 165, 250, 0.36);
+
+  --ap-success-bg: var(--color-background-success, rgba(34, 197, 94, 0.16));
+  --ap-success-text: var(--color-text-success, var(--dm-color-dark-success));
+
+  --ap-warning-bg: var(--color-background-warning, rgba(245, 158, 11, 0.16));
+  --ap-warning-text: var(--color-text-warning, var(--dm-color-dark-warning));
+
+  --ap-danger-bg: var(--color-background-danger, rgba(239, 68, 68, 0.16));
+  --ap-danger-text: var(--color-text-danger, var(--dm-color-dark-danger));
+
+  --ap-planning-bg: rgba(45, 212, 191, 0.14);
+  --ap-planning-text: var(--dm-color-dark-planning);
+  --ap-planning-border: rgba(45, 212, 191, 0.32);
+
+  --ap-blocked-bg: rgba(245, 158, 11, 0.14);
+  --ap-blocked-text: var(--dm-color-dark-warning);
+  --ap-blocked-border: rgba(251, 191, 36, 0.34);
+  --ap-blocked-chip-bg: rgba(245, 158, 11, 0.18);
+  --ap-blocked-chip-text: #fde68a;
+  --ap-blocked-hover-bg: rgba(245, 158, 11, 0.28);
+
+  --ap-agy-bg: rgba(167, 139, 250, 0.16);
+  --ap-agy-text: var(--dm-color-dark-accent-agy);
+  --ap-agy-border: rgba(167, 139, 250, 0.38);
+
+  --ap-shadow-pill: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ap-bg-primary: var(--color-background-primary, var(--dm-color-dark-surface));
+    --ap-bg-secondary: var(--color-background-secondary, var(--dm-color-dark-surface-subtle));
+    --ap-bg-tertiary: var(--color-background-tertiary, var(--dm-color-dark-surface-elevated));
+    --ap-bg-inverse: var(--color-background-inverse, var(--dm-color-dark-on-surface));
+
+    --ap-text-primary: var(--color-text-primary, var(--dm-color-dark-on-surface));
+    --ap-text-secondary: var(--color-text-secondary, var(--dm-color-dark-on-surface-muted));
+    --ap-text-inverse: var(--color-text-inverse, var(--dm-color-dark-surface));
+
+    --ap-border-primary: var(--color-border-primary, var(--dm-color-dark-border-subtle));
+    --ap-border-secondary: var(--color-border-secondary, var(--dm-color-dark-border-strong));
+
+    --ap-info-bg: var(--color-background-info, rgba(59, 130, 246, 0.16));
+    --ap-info-text: var(--color-text-info, var(--dm-color-dark-info));
+    --ap-info-border: rgba(96, 165, 250, 0.36);
+
+    --ap-success-bg: var(--color-background-success, rgba(34, 197, 94, 0.16));
+    --ap-success-text: var(--color-text-success, var(--dm-color-dark-success));
+
+    --ap-warning-bg: var(--color-background-warning, rgba(245, 158, 11, 0.16));
+    --ap-warning-text: var(--color-text-warning, var(--dm-color-dark-warning));
+
+    --ap-danger-bg: var(--color-background-danger, rgba(239, 68, 68, 0.16));
+    --ap-danger-text: var(--color-text-danger, var(--dm-color-dark-danger));
+
+    --ap-planning-bg: rgba(45, 212, 191, 0.14);
+    --ap-planning-text: var(--dm-color-dark-planning);
+    --ap-planning-border: rgba(45, 212, 191, 0.32);
+
+    --ap-blocked-bg: rgba(245, 158, 11, 0.14);
+    --ap-blocked-text: var(--dm-color-dark-warning);
+    --ap-blocked-border: rgba(251, 191, 36, 0.34);
+    --ap-blocked-chip-bg: rgba(245, 158, 11, 0.18);
+    --ap-blocked-chip-text: #fde68a;
+    --ap-blocked-hover-bg: rgba(245, 158, 11, 0.28);
+
+    --ap-agy-bg: rgba(167, 139, 250, 0.16);
+    --ap-agy-text: var(--dm-color-dark-accent-agy);
+    --ap-agy-border: rgba(167, 139, 250, 0.38);
+
+    --ap-shadow-pill: 0 1px 2px rgba(0, 0, 0, 0.35);
+  }
+}

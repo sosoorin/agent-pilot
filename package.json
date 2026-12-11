@@ -19,6 +19,8 @@
     "build:ui": "vite build",
     "build": "pnpm run build:server && pnpm run build:ui",
     "test": "node --test --import tsx tests/*.test.ts",
+    "design:lint": "designmd lint --format text DESIGN.md",
+    "design:export": "designmd export DESIGN.md --format css-vars --prefix dm > ui/src/styles/tokens.generated.css",
     "deploy": "pnpm run build && node scripts/deploy.mjs"
   },
   "dependencies": {
@@ -26,6 +28,7 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@google/design.md": "^0.4.0",
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
