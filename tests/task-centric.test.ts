@@ -1520,3 +1520,374 @@ test("dispatch enforces required tier on write tasks, defaults read_only to rese
     fs.rmSync(binDir, { recursive: true, force: true });
   }
 });
+
+test("mergeTask succeeds when a task branch merges parallel main changes touching forbiddenFiles", async () => {
+  const dataDir = tempDir("parallel-merge-data");
+  const repoDir = tempDir("parallel-merge-repo");
+  try {
+    const c0 = initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, "forbidden.ts"), "export const locked = 1;\n", "utf8");
+    execFileSync("git", ["add", "forbidden.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "chore: add forbidden.ts"], { cwd: repoDir });
+    const baseAtDispatch = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+    assert.notEqual(baseAtDispatch, c0);
+
+    saveGlobalConfig(dataDir, { plan: { policy: "skip" } });
+    const store = new TaskStore(dataDir);
+    const runner = new AgentRunner(store);
+
+    const task = await runner.dispatch({
+      title: "Parallel merge task",
+      cwd: repoDir,
+      engine: "agy",
+      tier: "small",
+      brief: {
+        goal: "Update src/app.ts",
+        allowedFiles: ["src/app.ts"],
+        forbiddenFiles: ["forbidden.ts"],
+      },
+    });
+
+    // Parallel commit C1 on main modifies forbidden.ts.
+    fs.writeFileSync(path.join(repoDir, "forbidden.ts"), "export const locked = 2;\n", "utf8");
+    execFileSync("git", ["add", "forbidden.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "chore: update forbidden on main"], { cwd: repoDir });
+    const c1 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+
+    // Task updates only src/app.ts, merges main into its task branch, and commits.
+    fs.writeFileSync(path.join(task.worktreePath!, "src", "app.ts"), "export const v = 2;\n", "utf8");
+    runner.updateTask({ taskId: task.taskId, cwd: repoDir, status: "completed", summary: "Updated app.ts" });
+    runner.commitTask(task.taskId, { message: "feat: update app" }, { cwd: repoDir });
+    execFileSync("git", ["merge", "--no-edit", "main"], { cwd: task.worktreePath! });
+
+    runner.recordReview(
+      task.taskId,
+      { role: "PMQA", verdict: "PASS", summary: "ok", findings: [], nonBlocking: [] },
+      { cwd: repoDir },
+    );
+    runner.recordReview(
+      task.taskId,
+      { role: "Security", verdict: "N/A", summary: "no security surface", findings: [], nonBlocking: [] },
+      { cwd: repoDir },
+    );
+
+    const merged = runner.mergeTask(task.taskId, { cleanup: true }, { cwd: repoDir });
+    assert.ok(merged.mergeCommit);
+    assert.equal(merged.task.mergeBaseCommit, c1);
+    assert.equal(fs.readFileSync(path.join(repoDir, "src", "app.ts"), "utf8"), "export const v = 2;\n");
+
+    // Second task with cleanup: false persists mergeBaseCommit and keeps aheadCount > 0 and non-empty diff.
+    const taskKeep = await runner.dispatch({
+      title: "Parallel merge keep worktree",
+      cwd: repoDir,
+      engine: "agy",
+      tier: "small",
+      brief: {
+        goal: "Update src/app.ts to 3",
+        allowedFiles: ["src/app.ts"],
+        forbiddenFiles: ["forbidden.ts"],
+      },
+    });
+    fs.writeFileSync(path.join(repoDir, "forbidden.ts"), "export const locked = 3;\n", "utf8");
+    execFileSync("git", ["add", "forbidden.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "chore: update forbidden again on main"], { cwd: repoDir });
+    const c2 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+
+    fs.writeFileSync(path.join(taskKeep.worktreePath!, "src", "app.ts"), "export const v = 3;\n", "utf8");
+    runner.updateTask({ taskId: taskKeep.taskId, cwd: repoDir, status: "completed", summary: "Updated app.ts to 3" });
+    runner.commitTask(taskKeep.taskId, { message: "feat: update app to 3" }, { cwd: repoDir });
+    execFileSync("git", ["merge", "--no-edit", "main"], { cwd: taskKeep.worktreePath! });
+
+    runner.recordReview(
+      taskKeep.taskId,
+      { role: "PMQA", verdict: "PASS", summary: "ok", findings: [], nonBlocking: [] },
+      { cwd: repoDir },
+    );
+    runner.recordReview(
+      taskKeep.taskId,
+      { role: "Security", verdict: "N/A", summary: "no security surface", findings: [], nonBlocking: [] },
+      { cwd: repoDir },
+    );
+
+    // Invalid targetBranch rejects before diffing.
+    for (const badRef of ["main~1", "main@{1}"]) {
+      assert.throws(
+        () => runner.mergeTask(taskKeep.taskId, { targetBranch: badRef }, { cwd: repoDir }),
+        /Target branch.*invalid sequence/,
+      );
+    }
+
+    const mergedKeep = runner.mergeTask(taskKeep.taskId, { cleanup: false }, { cwd: repoDir });
+    assert.ok(mergedKeep.mergeCommit);
+    assert.equal(mergedKeep.removedWorktree, false);
+    assert.equal(mergedKeep.task.mergeBaseCommit, c2);
+    assert.ok(mergedKeep.gitState.aheadCount > 0);
+    const postMergeDiff = runner.getDiff(taskKeep.taskId, false, { cwd: repoDir });
+    assert.equal(postMergeDiff.baseCommit, c2);
+    assert.deepEqual(postMergeDiff.files.map((f) => f.path), ["src/app.ts"]);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("direct dispatch rejects write taskKind='research', allows read_only research, and sanitizes ANSI/bidi evidenceRequirement at rest", async () => {
+  const dataDir = tempDir("dispatch-guards-data");
+  const repoDir = tempDir("dispatch-guards-repo");
+  try {
+    initGitRepo(repoDir);
+    saveGlobalConfig(dataDir, { plan: { policy: "skip" } });
+    const store = new TaskStore(dataDir);
+    const runner = new AgentRunner(store);
+
+    // 1. Direct dispatch Branch B rejects toolProfile="code" + taskKind="research".
+    await assert.rejects(
+      () =>
+        runner.dispatch({
+          title: "Write research guard",
+          cwd: repoDir,
+          engine: "agy",
+          tier: "small",
+          toolProfile: "code",
+          brief: { goal: "Investigate code", taskKind: "research" },
+        }),
+      /Cannot dispatch write-capable worktree execution with taskKind "research"/,
+    );
+
+    // 2. read_only + taskKind="research" is allowed.
+    const roRes = await runner.dispatch({
+      title: "Read-only research allowed",
+      cwd: repoDir,
+      engine: "agy",
+      toolProfile: "read_only",
+      brief: { goal: "Investigate code", taskKind: "research" },
+    });
+    assert.equal(roRes.taskKind, "research");
+    assert.equal(roRes.toolProfile, "read_only");
+    runner.updateTask({ taskId: roRes.taskId, cwd: repoDir, status: "completed", summary: "Done" });
+
+    // 3. ANSI/bidi-only evidenceRequirement normalizes to undefined across startPlan, recordPlan, and direct dispatch.
+    const ansiOnly = "\u001b[31m\u202e   \u001b[0m";
+
+    const started = await runner.startPlan({
+      title: "ANSI only startPlan",
+      cwd: repoDir,
+      goal: "Update src/app.ts",
+      taskKind: "perf",
+      evidenceRequirement: ansiOnly,
+    });
+    assert.equal(started.task.evidenceRequirement, undefined);
+    assert.equal(
+      store.readBrief(started.task.taskId, started.task.projectId).includes("### Required Behavioral Evidence"),
+      false,
+    );
+
+    const recorded = runner.recordPlan({
+      taskId: started.task.taskId,
+      cwd: repoDir,
+      summary: "Plan with ANSI-only evidence",
+      recommendedTier: "small",
+      tierReason: "Single file",
+      steps: [{ title: "Step 1", description: "Edit app.ts", files: ["src/app.ts"] }],
+      allowedFiles: ["src/app.ts"],
+      contract: "Keep exports",
+      acceptanceCriteria: ["Passes"],
+      evidenceRequirement: ansiOnly,
+    });
+    assert.equal(recorded.spec.evidenceRequirement, undefined);
+    assert.equal(recorded.task.evidenceRequirement, undefined);
+    assert.equal(
+      store.readPlanMarkdown(started.task.taskId, started.task.projectId).includes("### Evidence Requirement"),
+      false,
+    );
+
+    const directAnsi = await runner.dispatch({
+      title: "Direct ANSI-only evidence",
+      cwd: repoDir,
+      engine: "agy",
+      tier: "small",
+      brief: {
+        goal: "Optimize src/app.ts",
+        taskKind: "perf",
+        evidenceRequirement: ansiOnly,
+      },
+    });
+    assert.equal(directAnsi.evidenceRequirement, undefined);
+    assert.equal(
+      store.readBrief(directAnsi.taskId, directAnsi.projectId).includes("### Required Behavioral Evidence"),
+      false,
+    );
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("mergeTask with createPr validates prBase before executing git push", async () => {
+  const dataDir = tempDir("pr-base-validate-data");
+  const repoDir = tempDir("pr-base-validate-repo");
+  const remoteDir = tempDir("pr-base-validate-remote");
+  try {
+    initGitRepo(repoDir);
+    execFileSync("git", ["init", "--bare"], { cwd: remoteDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
+
+    saveGlobalConfig(dataDir, { plan: { policy: "skip" } });
+    const store = new TaskStore(dataDir);
+    const runner = new AgentRunner(store);
+
+    const task = await runner.dispatch({
+      title: "Validate prBase before push",
+      cwd: repoDir,
+      engine: "agy",
+      tier: "small",
+      brief: {
+        goal: "Update src/app.ts",
+        allowedFiles: ["src/app.ts"],
+      },
+    });
+
+    fs.writeFileSync(path.join(task.worktreePath!, "src", "app.ts"), "export const v = 2;\n", "utf8");
+    runner.updateTask({ taskId: task.taskId, cwd: repoDir, status: "completed", summary: "Updated app.ts" });
+    runner.commitTask(task.taskId, { message: "feat: update app" }, { cwd: repoDir });
+    runner.recordReview(
+      task.taskId,
+      { role: "PMQA", verdict: "PASS", summary: "ok", findings: [], nonBlocking: [] },
+      { cwd: repoDir },
+    );
+    runner.recordReview(
+      task.taskId,
+      { role: "Security", verdict: "N/A", summary: "no security surface", findings: [], nonBlocking: [] },
+      { cwd: repoDir },
+    );
+
+    for (const badPrBase of ["main~1", "main@{1}"]) {
+      assert.throws(
+        () =>
+          runner.mergeTask(
+            task.taskId,
+            { createPr: true, push: true, prBase: badPrBase },
+            { cwd: repoDir },
+          ),
+        /PR base branch.*invalid sequence/,
+      );
+    }
+
+    const remoteRefs = execFileSync("git", ["show-ref"], { cwd: remoteDir, encoding: "utf8" });
+    assert.equal(remoteRefs.includes(task.branch!), false);
+    assert.equal(store.getTask(task.taskId, task.projectId)?.pushedAt, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(remoteDir, { recursive: true, force: true });
+  }
+});
+
+test("mergeTask with createPr computes forbiddenViolations against prBase rather than targetBranch or task.baseBranch", async () => {
+  const dataDir = tempDir("pr-base-diff-data");
+  const repoDir = tempDir("pr-base-diff-repo");
+  const remoteDir = tempDir("pr-base-diff-remote");
+  const binDir = tempDir("pr-base-diff-bin");
+  const prevPath = process.env.PATH;
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, "forbidden.ts"), "export const locked = 1;\n", "utf8");
+    execFileSync("git", ["add", "forbidden.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "chore: add forbidden.ts"], { cwd: repoDir });
+
+    execFileSync("git", ["init", "--bare"], { cwd: remoteDir });
+    execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
+
+    // Create dev at the same commit as main before dispatch so task.baseBranch === "dev".
+    execFileSync("git", ["checkout", "-b", "dev"], { cwd: repoDir });
+
+    saveGlobalConfig(dataDir, { plan: { policy: "skip" } });
+    const store = new TaskStore(dataDir);
+    const runner = new AgentRunner(store);
+
+    const task = await runner.dispatch({
+      title: "PR base diff audit",
+      cwd: repoDir,
+      engine: "agy",
+      tier: "small",
+      brief: {
+        goal: "Update src/app.ts",
+        allowedFiles: ["src/app.ts"],
+        forbiddenFiles: ["forbidden.ts"],
+      },
+    });
+    assert.equal(task.baseBranch, "dev");
+
+    // Commit C1 on dev modifies forbidden.ts, while main does not contain C1.
+    fs.writeFileSync(path.join(repoDir, "forbidden.ts"), "export const locked = 2;\n", "utf8");
+    execFileSync("git", ["add", "forbidden.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "chore: modify forbidden on dev"], { cwd: repoDir });
+
+    // Task edits only src/app.ts, commits, and merges dev (bringing C1 into the task branch).
+    fs.writeFileSync(path.join(task.worktreePath!, "src", "app.ts"), "export const v = 2;\n", "utf8");
+    runner.updateTask({ taskId: task.taskId, cwd: repoDir, status: "completed", summary: "Updated app.ts" });
+    runner.commitTask(task.taskId, { message: "feat: update app" }, { cwd: repoDir });
+    execFileSync("git", ["merge", "--no-edit", "dev"], { cwd: task.worktreePath! });
+
+    runner.recordReview(
+      task.taskId,
+      { role: "PMQA", verdict: "PASS", summary: "ok", findings: [], nonBlocking: [] },
+      { cwd: repoDir },
+    );
+    runner.recordReview(
+      task.taskId,
+      { role: "Security", verdict: "N/A", summary: "no security surface", findings: [], nonBlocking: [] },
+      { cwd: repoDir },
+    );
+
+    // Must refuse both when targetBranch="dev" is passed explicitly and when it falls back to task.baseBranch="dev".
+    for (const mergeParams of [
+      { createPr: true, push: true, targetBranch: "dev", prBase: "main" },
+      { createPr: true, push: true, prBase: "main" },
+    ]) {
+      assert.throws(
+        () => runner.mergeTask(task.taskId, mergeParams, { cwd: repoDir }),
+        /Refusing to merge: forbidden files modified: forbidden\.ts/,
+      );
+    }
+
+    const remoteRefsAfterDeny = execFileSync("git", ["show-ref"], { cwd: remoteDir, encoding: "utf8" });
+    assert.equal(remoteRefsAfterDeny.includes(task.branch!), false);
+    assert.equal(store.getTask(task.taskId, task.projectId)?.pushedAt, undefined);
+
+    // When prBase="dev", C1 is parallel work already on prBase, so push + gh pr create succeed targeting dev.
+    const ghArgsFile = path.join(binDir, "gh-args.json");
+    const ghScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(ghArgsFile)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write("https://github.com/org/repo/pull/99\\n");
+`;
+    const ghPath = path.join(binDir, "gh");
+    fs.writeFileSync(ghPath, ghScript, "utf8");
+    fs.chmodSync(ghPath, 0o755);
+    process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ""}`;
+
+    const prResult = runner.mergeTask(
+      task.taskId,
+      { createPr: true, push: true, targetBranch: "main", prBase: "dev" },
+      { cwd: repoDir },
+    );
+    assert.equal(prResult.mode, "pr");
+    assert.equal(prResult.prUrl, "https://github.com/org/repo/pull/99");
+    const remoteRefsAfterAllow = execFileSync("git", ["show-ref"], { cwd: remoteDir, encoding: "utf8" });
+    assert.equal(remoteRefsAfterAllow.includes(`refs/heads/${task.branch!}`), true);
+    const ghArgs = JSON.parse(fs.readFileSync(ghArgsFile, "utf8")) as string[];
+    const baseFlagIdx = ghArgs.indexOf("--base");
+    assert.ok(baseFlagIdx >= 0);
+    assert.equal(ghArgs[baseFlagIdx + 1], "dev");
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(remoteDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});

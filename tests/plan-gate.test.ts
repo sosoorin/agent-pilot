@@ -1449,7 +1449,7 @@ test("evidenceRequirement persists, inherits, clears on whitespace, sanitizes, a
     const v3Section = planMdAfterClear.slice(0, v3SectionEnd);
     assert.equal(v3Section.includes("### Evidence Requirement"), false);
 
-    // v4 sets a new requirement (with ANSI/bidi to verify sanitization).
+    // v4 sets a new requirement (with ANSI/bidi to verify at-rest sanitization).
     const v4 = runner.recordPlan({
       taskId,
       cwd: repoDir,
@@ -1462,11 +1462,43 @@ test("evidenceRequirement persists, inherits, clears on whitespace, sanitizes, a
       acceptanceCriteria: ["Passes"],
       evidenceRequirement: "Run\u001b[31m benchmark\u202e\nBefore <= After",
     });
-    assert.equal(v4.task.evidenceRequirement, "Run\u001b[31m benchmark\u202e\nBefore <= After");
+    assert.equal(v4.task.evidenceRequirement, "Run benchmark\nBefore <= After");
+    assert.equal(v4.spec.evidenceRequirement, "Run benchmark\nBefore <= After");
     const planMdV4 = store.readPlanMarkdown(taskId, v4.task.projectId);
     assert.match(planMdV4, /### Evidence Requirement\nRun benchmark\nBefore <= After/);
 
-    runner.approvePlan({ taskId, cwd: repoDir, decision: "approve", planVersion: 4 });
+    // v5 passes ANSI/bidi-only evidenceRequirement -> clears to undefined at rest.
+    const v5Cleared = runner.recordPlan({
+      taskId,
+      cwd: repoDir,
+      summary: "Plan v5 cleared via ANSI/bidi",
+      recommendedTier: "large",
+      tierReason: "Needs full verification",
+      steps: [{ title: "Step 1", description: "Optimize", files: ["src/app.ts"] }],
+      allowedFiles: ["src/app.ts"],
+      contract: "Preserve exports",
+      acceptanceCriteria: ["Passes"],
+      evidenceRequirement: "\u001b[31m\u202e   ",
+    });
+    assert.equal(v5Cleared.spec.evidenceRequirement, undefined);
+    assert.equal(v5Cleared.task.evidenceRequirement, undefined);
+
+    // v6 restores requirement for downstream freeze/promotion tests.
+    const v6 = runner.recordPlan({
+      taskId,
+      cwd: repoDir,
+      summary: "Plan v6 with proof",
+      recommendedTier: "large",
+      tierReason: "Needs full verification",
+      steps: [{ title: "Step 1", description: "Optimize", files: ["src/app.ts"] }],
+      allowedFiles: ["src/app.ts"],
+      contract: "Preserve exports",
+      acceptanceCriteria: ["Passes"],
+      evidenceRequirement: "Run\u001b[31m benchmark\u202e\nBefore <= After",
+    });
+    assert.equal(v6.task.evidenceRequirement, "Run benchmark\nBefore <= After");
+
+    runner.approvePlan({ taskId, cwd: repoDir, decision: "approve", planVersion: 6 });
 
     // Branch A freeze guard rejects conflicting brief.evidenceRequirement (including empty string clearing).
     for (const conflicting of ["Different proof", ""]) {
@@ -1478,7 +1510,7 @@ test("evidenceRequirement persists, inherits, clears on whitespace, sanitizes, a
             engine: "agy",
             brief: { evidenceRequirement: conflicting },
           }),
-        /Cannot override approved Plan v4 contract field\(s\) \(evidenceRequirement\)/,
+        /Cannot override approved Plan v6 contract field\(s\) \(evidenceRequirement\)/,
       );
     }
 
@@ -1490,7 +1522,7 @@ test("evidenceRequirement persists, inherits, clears on whitespace, sanitizes, a
       brief: { evidenceRequirement: "Run\u001b[31m benchmark\u202e\nBefore <= After" },
     });
     assert.equal(promoted.taskKind, "perf");
-    assert.equal(promoted.evidenceRequirement, "Run\u001b[31m benchmark\u202e\nBefore <= After");
+    assert.equal(promoted.evidenceRequirement, "Run benchmark\nBefore <= After");
     const promotedBrief = store.readBrief(promoted.taskId, promoted.projectId);
     assert.match(promotedBrief, /\*\*Task Kind:\*\* `perf`/);
     assert.match(promotedBrief, /### Required Behavioral Evidence\nRun benchmark\nBefore <= After/);

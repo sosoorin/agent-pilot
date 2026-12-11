@@ -979,3 +979,147 @@ test("AgentRunner.createCompare supports top-level tier and tierReason without a
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("AgentRunner.createCompare propagates taskKind='perf' and sanitized evidenceRequirement across direct and planTaskId compares", async () => {
+  const root = tempDir("perf-evidence");
+  const prevPiBin = process.env.PI_BIN;
+  try {
+    const repoDir = path.join(root, "repo");
+    const dataDir = path.join(root, "data");
+    initGitRepo(repoDir);
+    const recordFile = path.join(root, "pi-calls.jsonl");
+    process.env.PI_BIN = writeFakePiBin(root, recordFile, { mode: "edit" });
+
+    const store = new TaskStore(dataDir);
+    const runner = new AgentRunner(store);
+    const project = resolveProject(repoDir);
+
+    // 1. Direct compare with taskKind: "perf" & sanitized evidenceRequirement.
+    const directCmp = await runner.createCompare({
+      cwd: repoDir,
+      title: "Direct perf compare",
+      tier: "small",
+      brief: {
+        goal: "Optimize src/index.ts",
+        taskKind: "perf",
+        evidenceRequirement: "Run\u001b[31m bench\u202e\nBefore <= After",
+      },
+      candidates: [{ engine: "pi" }, { engine: "agy", agyModel: "flash" }],
+      wait: true,
+    });
+    assert.equal(directCmp.compare.brief.taskKind, "perf");
+    assert.equal(directCmp.compare.brief.evidenceRequirement, "Run bench\nBefore <= After");
+    for (const cand of directCmp.candidates) {
+      const task = store.getTaskInProject(project.projectId, cand.taskId)!;
+      assert.equal(task.taskKind, "perf");
+      assert.equal(task.evidenceRequirement, "Run bench\nBefore <= After");
+      const briefMd = store.readBrief(cand.taskId, project.projectId);
+      assert.match(briefMd, /\*\*Task Kind:\*\* `perf`/);
+      assert.match(briefMd, /### Required Behavioral Evidence\nRun bench\nBefore <= After/);
+    }
+    await runner.stopTask(directCmp.agyCandidates[0]!.taskId, { projectId: project.projectId });
+
+    // 2. Direct compare with ANSI/bidi-only evidenceRequirement normalizes to undefined.
+    const emptyEvCmp = await runner.createCompare({
+      cwd: repoDir,
+      title: "ANSI only evidence compare",
+      tier: "small",
+      brief: {
+        goal: "Update src/index.ts",
+        taskKind: "perf",
+        evidenceRequirement: "\u001b[31m\u202e   \u001b[0m",
+      },
+      candidates: [{ engine: "agy", agyModel: "flash" }, { engine: "agy", agyModel: "pro" }],
+    });
+    assert.equal(emptyEvCmp.compare.brief.evidenceRequirement, undefined);
+    for (const cand of emptyEvCmp.candidates) {
+      const task = store.getTaskInProject(project.projectId, cand.taskId)!;
+      assert.equal(task.evidenceRequirement, undefined);
+      assert.equal(
+        store.readBrief(cand.taskId, project.projectId).includes("### Required Behavioral Evidence"),
+        false,
+      );
+      await runner.stopTask(cand.taskId, { projectId: project.projectId });
+    }
+
+    // 3. planTaskId-promoted compare propagates taskKind="perf" + evidenceRequirement and rejects overrides.
+    const opened = await runner.startPlan({
+      cwd: repoDir,
+      title: "Planned perf bake-off",
+      goal: "Optimize src/index.ts",
+      taskKind: "perf",
+      evidenceRequirement: "Initial p95 < 10ms",
+    });
+    const planTaskId = opened.task.taskId;
+    runner.recordPlan({
+      taskId: planTaskId,
+      cwd: repoDir,
+      summary: "Perf plan v1",
+      recommendedTier: "large",
+      tierReason: "Requires benchmark evidence",
+      steps: [{ title: "Step 1", description: "Optimize", files: ["src/index.ts"] }],
+      allowedFiles: ["src/index.ts"],
+      contract: "Keep export compatible",
+      acceptanceCriteria: ["Faster p95"],
+      evidenceRequirement: "Capture\u001b[31m before/after\u202e p95",
+    });
+    runner.recordPlanReview({
+      taskId: planTaskId,
+      cwd: repoDir,
+      verdict: "PASS",
+      summary: "Plan approved",
+    });
+    runner.approvePlan({
+      taskId: planTaskId,
+      cwd: repoDir,
+      decision: "approve",
+    });
+
+    await assert.rejects(
+      () =>
+        runner.createCompare({
+          cwd: repoDir,
+          planTaskId,
+          brief: { taskKind: "feature" },
+          candidates: [{ engine: "pi" }, { engine: "agy" }],
+        }),
+      /Cannot override approved Plan v1 contract field\(s\) \(taskKind\)/,
+    );
+    await assert.rejects(
+      () =>
+        runner.createCompare({
+          cwd: repoDir,
+          planTaskId,
+          brief: { evidenceRequirement: "Different proof" },
+          candidates: [{ engine: "pi" }, { engine: "agy" }],
+        }),
+      /Cannot override approved Plan v1 contract field\(s\) \(evidenceRequirement\)/,
+    );
+
+    const promotedCmp = await runner.createCompare({
+      cwd: repoDir,
+      planTaskId,
+      brief: {
+        taskKind: "perf",
+        evidenceRequirement: "Capture\u001b[31m before/after\u202e p95",
+      },
+      candidates: [{ engine: "pi" }, { engine: "agy", agyModel: "pro" }],
+      wait: true,
+    });
+    assert.equal(promotedCmp.compare.brief.taskKind, "perf");
+    assert.equal(promotedCmp.compare.brief.evidenceRequirement, "Capture before/after p95");
+    for (const cand of promotedCmp.candidates) {
+      const task = store.getTaskInProject(project.projectId, cand.taskId)!;
+      assert.equal(task.taskKind, "perf");
+      assert.equal(task.evidenceRequirement, "Capture before/after p95");
+      const briefMd = store.readBrief(cand.taskId, project.projectId);
+      assert.match(briefMd, /\*\*Task Kind:\*\* `perf`/);
+      assert.match(briefMd, /### Required Behavioral Evidence\nCapture before\/after p95/);
+    }
+    await runner.stopTask(promotedCmp.agyCandidates[0]!.taskId, { projectId: project.projectId });
+  } finally {
+    if (prevPiBin === undefined) delete process.env.PI_BIN;
+    else process.env.PI_BIN = prevPiBin;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

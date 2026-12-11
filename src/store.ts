@@ -63,6 +63,12 @@ function assertInsideRoot(root: string, target: string, label: string): void {
 
 /** Non-symlink directory names directly under `root` (empty when absent). */
 function listDirNames(root: string): string[] {
+  try {
+    const stat = fs.lstatSync(root);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return [];
+  } catch {
+    return [];
+  }
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(root, { withFileTypes: true });
@@ -200,16 +206,72 @@ export class TaskStore {
     fs.renameSync(tmp, target);
   }
 
-  /** Reads `project.json` for a project, or null when absent/corrupt. */
+  /**
+   * Ensures `target` is a real non-symlink directory and that every segment
+   * strictly inside `anchorRoot` (defaulting to `this.dataDir`) is a real
+   * non-symlink directory, never checking parents above the anchor so system
+   * symlinks like `/var -> /private/var` on macOS remain valid.
+   */
+  private ensureSafeDir(
+    target: string,
+    label: string,
+    anchorRoot?: string,
+    checkAnchor = true,
+  ): void {
+    const anchor = path.resolve(anchorRoot ?? this.dataDir);
+    const resolvedTarget = path.resolve(target);
+
+    if (checkAnchor) {
+      let anchorStat: fs.Stats;
+      try {
+        anchorStat = fs.lstatSync(anchor);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT" && anchor === this.dataDir) {
+          fs.mkdirSync(anchor, { recursive: true });
+          anchorStat = fs.lstatSync(anchor);
+        } else {
+          throw err;
+        }
+      }
+      if (anchorStat.isSymbolicLink() || !anchorStat.isDirectory()) {
+        throw new Error(`Refusing symlinked or non-directory ${label} root: ${anchor}`);
+      }
+    }
+
+    assertInsideRoot(anchor, resolvedTarget, label);
+    const rel = path.relative(anchor, resolvedTarget);
+    const segments = rel.split(path.sep).filter((s) => s.length > 0);
+    let current = anchor;
+    for (const segment of segments) {
+      current = path.join(current, segment);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(current);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+        fs.mkdirSync(current);
+        stat = fs.lstatSync(current);
+      }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error(`Refusing symlinked or non-directory ${label}: ${current}`);
+      }
+    }
+  }
+
+  /** Reads `project.json` for a project, or null when absent/corrupt/symlinked. */
   getProject(projectId: string): ProjectIdentity | null {
     try {
       assertSafeProjectId(projectId);
-    } catch {
-      return null;
-    }
-    const metaPath = this.projectMetaPath(projectId);
-    if (!pathExistsNoFollow(metaPath)) return null;
-    try {
+      const rootStat = fs.lstatSync(this.projectsRoot);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
+      const dir = this.projectDir(projectId);
+      const dirStat = fs.lstatSync(dir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+      const metaPath = this.projectMetaPath(projectId);
+      const metaStat = fs.lstatSync(metaPath);
+      if (metaStat.isSymbolicLink() || !metaStat.isFile()) return null;
       const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as ProjectIdentity;
       return meta &&
         typeof meta.projectId === "string" &&
@@ -225,10 +287,24 @@ export class TaskStore {
   /** Atomically creates/updates `project.json` and the project directory layout. */
   ensureProject(project: ProjectIdentity): void {
     assertSafeProjectId(project.projectId);
+    this.ensureSafeDir(this.projectsRoot, "projects root");
     const dir = this.projectDir(project.projectId);
-    fs.mkdirSync(path.join(dir, "tasks"), { recursive: true });
-    fs.mkdirSync(path.join(dir, "worktrees"), { recursive: true });
-    this.writeJsonAtomic(this.projectMetaPath(project.projectId), {
+    assertInsideRoot(this.projectsRoot, dir, `Project directory "${project.projectId}"`);
+    this.ensureSafeDir(dir, "project directory", this.projectsRoot);
+    this.ensureSafeDir(path.join(dir, "tasks"), "project tasks directory", dir);
+    this.ensureSafeDir(path.join(dir, "worktrees"), "project worktrees directory", dir);
+    const metaPath = this.projectMetaPath(project.projectId);
+    try {
+      const stat = fs.lstatSync(metaPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error(`Refusing symlinked or non-file project metadata: ${metaPath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+    this.writeJsonAtomic(metaPath, {
       projectId: project.projectId,
       projectName: project.projectName,
       projectRoot: project.projectRoot,
@@ -250,9 +326,38 @@ export class TaskStore {
       isGitRepo: task.isGitRepo,
     });
     const dir = this.taskDir(task.taskId, task.projectId);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.mkdirSync(task.sessionDir, { recursive: true });
-    fs.writeFileSync(this.briefPath(task.taskId, task.projectId), briefMarkdown, "utf8");
+    this.ensureSafeDir(dir, "task directory", this.projectTasksRoot(task.projectId));
+
+    const resolvedSessionDir = path.resolve(task.sessionDir);
+    const relToData = path.relative(this.dataDir, resolvedSessionDir);
+    const sessionInsideDataDir =
+      relToData !== "" &&
+      relToData !== ".." &&
+      !relToData.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relToData);
+    if (sessionInsideDataDir) {
+      this.ensureSafeDir(resolvedSessionDir, "session directory", this.dataDir);
+    } else {
+      this.ensureSafeDir(
+        resolvedSessionDir,
+        "session directory",
+        path.dirname(resolvedSessionDir),
+        false,
+      );
+    }
+
+    const briefFile = path.join(dir, "brief.md");
+    try {
+      const briefStat = fs.lstatSync(briefFile);
+      if (briefStat.isSymbolicLink() || !briefStat.isFile()) {
+        throw new Error(`Refusing symlinked or non-file brief path: ${briefFile}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+    fs.writeFileSync(briefFile, briefMarkdown, "utf8");
     this.writeTaskAtomic(task);
   }
 
@@ -263,9 +368,19 @@ export class TaskStore {
     // (e.g. an unmigrated legacy task read via the read-only fallback).
     let target = this.taskJsonPath(task.taskId);
     if (task.projectId) {
-      const candidate = path.join(this.taskDir(task.taskId, task.projectId), "task.json");
-      if (fs.existsSync(path.dirname(candidate))) {
-        target = candidate;
+      const taskDirectory = this.taskDir(task.taskId, task.projectId);
+      try {
+        const stat = fs.lstatSync(taskDirectory);
+        if (stat.isSymbolicLink()) {
+          throw new Error(`Refusing symlinked task directory: ${taskDirectory}`);
+        }
+        if (stat.isDirectory()) {
+          target = path.join(taskDirectory, "task.json");
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
       }
     }
     this.writeJsonAtomic(target, task);
@@ -276,12 +391,24 @@ export class TaskStore {
     try {
       assertSafeProjectId(projectId);
       assertSafeTaskId(taskId);
+      const projectsStat = fs.lstatSync(this.projectsRoot);
+      if (projectsStat.isSymbolicLink() || !projectsStat.isDirectory()) return null;
+      const projDir = this.projectDir(projectId);
+      const projStat = fs.lstatSync(projDir);
+      if (projStat.isSymbolicLink() || !projStat.isDirectory()) return null;
+      const tasksRoot = this.projectTasksRoot(projectId);
+      const tasksStat = fs.lstatSync(tasksRoot);
+      if (tasksStat.isSymbolicLink() || !tasksStat.isDirectory()) return null;
+      const tDir = this.taskDir(taskId, projectId);
+      const tDirStat = fs.lstatSync(tDir);
+      if (tDirStat.isSymbolicLink() || !tDirStat.isDirectory()) return null;
+      const target = path.join(tDir, "task.json");
+      const targetStat = fs.lstatSync(target);
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) return null;
+      return this.readTaskJson(target, projectId);
     } catch {
       return null;
     }
-    const target = path.join(this.taskDir(taskId, projectId), "task.json");
-    if (!pathExistsNoFollow(target)) return null;
-    return this.readTaskJson(target, projectId);
   }
 
   getTask(taskId: string, projectId?: string): TaskRecord | null {
@@ -415,6 +542,21 @@ export class TaskStore {
     options: { create: boolean; throwOnInvalid: boolean },
   ): string | null {
     assertSafeProjectId(projectId);
+    try {
+      const prStat = fs.lstatSync(this.projectsRoot);
+      if (prStat.isSymbolicLink() || !prStat.isDirectory()) {
+        if (options.throwOnInvalid) {
+          throw new Error(`Refusing symlinked or non-directory projects root: ${this.projectsRoot}`);
+        }
+        return null;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        if (options.throwOnInvalid) throw err;
+        return null;
+      }
+      if (!options.create) return null;
+    }
     const projectDir = this.projectDir(projectId);
     try {
       const pStat = fs.lstatSync(projectDir);

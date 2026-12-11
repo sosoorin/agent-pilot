@@ -436,6 +436,89 @@ function resolveCommitObject(repoRoot: string, ref: string | undefined): string 
   return /^[0-9a-f]{40}$/i.test(sha) ? sha : undefined;
 }
 
+function resolveRefCommit(repoRoot: string, refSpec: string): string | undefined {
+  const res = runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${refSpec}^{commit}`]);
+  const sha = res.ok ? res.stdout.trim() : "";
+  return /^[0-9a-f]{40}$/i.test(sha) ? sha : undefined;
+}
+
+/**
+ * Resolves the effective comparison base commit for a worktree task so parallel
+ * commits merged from `baseBranch` / `targetBranch` into the task branch are
+ * not falsely attributed to the task diff. Post-merge lookups never query
+ * mutable branch heads (which already contain the merged task commit).
+ */
+function resolveEffectiveBaseCommit(
+  workdir: string,
+  task: TaskRecord,
+  headCommit: string | undefined,
+  targetBranch?: string,
+): string | undefined {
+  if (targetBranch !== undefined) {
+    assertSafeGitRefName(targetBranch, "Target branch", workdir);
+  }
+  if (task.worktree !== true || !task.baseCommit || !headCommit) {
+    return task.baseCommit;
+  }
+  const baseSha = resolveCommitObject(workdir, task.baseCommit);
+  if (!baseSha) {
+    return task.baseCommit;
+  }
+
+  if (task.mergedAt) {
+    const mb = resolveCommitObject(workdir, task.mergeBaseCommit);
+    if (
+      mb &&
+      mb !== headCommit &&
+      isAncestorCommit(workdir, baseSha, mb) &&
+      isAncestorCommit(workdir, mb, headCommit)
+    ) {
+      return mb;
+    }
+    if (task.mergeStrategy !== "squash" && task.mergeStrategy !== "ff-only") {
+      const mergeSha = resolveCommitObject(workdir, task.mergeCommit);
+      if (mergeSha && resolveRefCommit(workdir, `${mergeSha}^2`)) {
+        const parent1 = resolveRefCommit(workdir, `${mergeSha}^1`);
+        if (parent1) {
+          const mbRes = runGit(workdir, ["merge-base", parent1, headCommit]);
+          const legacyMb = mbRes.ok ? mbRes.stdout.trim() : "";
+          if (
+            /^[0-9a-f]{40}$/i.test(legacyMb) &&
+            legacyMb !== headCommit &&
+            isAncestorCommit(workdir, baseSha, legacyMb) &&
+            isAncestorCommit(workdir, legacyMb, headCommit)
+          ) {
+            return legacyMb;
+          }
+        }
+      }
+    }
+    return task.baseCommit;
+  }
+
+  const candidateBranch = targetBranch ?? task.baseBranch?.trim();
+  if (!candidateBranch || candidateBranch === task.branch) {
+    return task.baseCommit;
+  }
+  if (targetBranch === undefined) {
+    try {
+      assertSafeGitRefName(candidateBranch, "Base branch", workdir);
+    } catch {
+      return task.baseCommit;
+    }
+  }
+  const branchSha = resolveRefCommit(workdir, `refs/heads/${candidateBranch}`);
+  if (!branchSha) {
+    return task.baseCommit;
+  }
+  const mbRes = runGit(workdir, ["merge-base", branchSha, headCommit]);
+  const mb = mbRes.ok ? mbRes.stdout.trim() : "";
+  if (/^[0-9a-f]{40}$/i.test(mb) && mb !== baseSha && isAncestorCommit(workdir, baseSha, mb)) {
+    return mb;
+  }
+  return task.baseCommit;
+}
+
 function parseNameStatus(stdout: string): Map<string, ChangedFileStat["status"]> {
   const statusMap = new Map<string, ChangedFileStat["status"]>();
   for (const line of stdout.split("\n")) {
@@ -511,17 +594,18 @@ function computeCleanedWorktreeDiff(
   let fromSha: string | undefined;
   let toSha: string | undefined;
   if (repoRoot && baseSha && reviewedSha) {
-    fromSha = baseSha;
     toSha = reviewedSha;
+    fromSha = resolveEffectiveBaseCommit(repoRoot, task, reviewedSha) ?? baseSha;
   } else if (repoRoot && mergeSha) {
-    if (task.mergeStrategy === "squash") {
-      const parentRes = runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${mergeSha}^1^{commit}`]);
-      const parentSha = parentRes.ok ? parentRes.stdout.trim() : "";
-      fromSha = /^[0-9a-f]{40}$/i.test(parentSha) ? parentSha : baseSha;
-    } else {
-      fromSha = baseSha;
-    }
     toSha = mergeSha;
+    if (
+      task.mergeStrategy === "squash" ||
+      (task.mergeStrategy !== "ff-only" && Boolean(resolveRefCommit(repoRoot, `${mergeSha}^2`)))
+    ) {
+      fromSha = resolveRefCommit(repoRoot, `${mergeSha}^1`) ?? baseSha;
+    } else {
+      fromSha = resolveEffectiveBaseCommit(repoRoot, task, mergeSha) ?? baseSha;
+    }
   }
 
   if (!repoRoot || !fromSha || !toSha) {
@@ -607,9 +691,17 @@ function computeCleanedWorktreeDiff(
 
 export function computeDiff(
   task: TaskRecord,
-  options: { includePatch?: boolean; maxPatchBytes?: number } = {},
+  options: { includePatch?: boolean; maxPatchBytes?: number; targetBranch?: string } = {},
 ): DiffSummary {
   const workdir = task.worktreePath ?? task.cwd;
+  if (options.targetBranch !== undefined) {
+    const validationCwd = fs.existsSync(workdir)
+      ? workdir
+      : task.repoRoot && fs.existsSync(task.repoRoot)
+        ? task.repoRoot
+        : undefined;
+    assertSafeGitRefName(options.targetBranch, "Target branch", validationCwd);
+  }
 
   if (!task.isGitRepo || !task.baseCommit) {
     const headCommit =
@@ -640,6 +732,8 @@ export function computeDiff(
   }
 
   const headCommit = getHeadCommit(workdir);
+  const effectiveBase =
+    resolveEffectiveBaseCommit(workdir, task, headCommit, options.targetBranch) ?? task.baseCommit;
 
   // `core.quotePath=false` keeps non-ASCII paths literal so pattern checks see
   // the real file name; `--no-renames` prevents a rename from hiding the new
@@ -650,7 +744,7 @@ export function computeDiff(
     "diff",
     "--numstat",
     "--no-renames",
-    task.baseCommit,
+    effectiveBase,
   ]);
   const nameStatusRes = runGit(workdir, [
     "-c",
@@ -658,7 +752,7 @@ export function computeDiff(
     "diff",
     "--name-status",
     "--no-renames",
-    task.baseCommit,
+    effectiveBase,
   ]);
   const untrackedRes = runGit(workdir, [
     "-c",
@@ -672,7 +766,7 @@ export function computeDiff(
   // list (which would clear the review whitelist and the Security trigger).
   if (!numstatRes.ok) {
     throw new Error(
-      `Failed to compute git diff --numstat for task "${task.taskId}" (base ${task.baseCommit}): ${numstatRes.stderr || numstatRes.stdout}`,
+      `Failed to compute git diff --numstat for task "${task.taskId}" (base ${effectiveBase}): ${numstatRes.stderr || numstatRes.stdout}`,
     );
   }
   if (!untrackedRes.ok) {
@@ -708,7 +802,7 @@ export function computeDiff(
   let patchTruncated = false;
   if (options.includePatch) {
     const maxBytes = options.maxPatchBytes ?? 64 * 1024;
-    const patchRes = runGit(workdir, ["diff", task.baseCommit]);
+    const patchRes = runGit(workdir, ["diff", effectiveBase]);
     if (patchRes.ok) {
       if (Buffer.byteLength(patchRes.stdout, "utf8") > maxBytes) {
         patch = `${patchRes.stdout.slice(0, maxBytes)}\n... [patch truncated]`;
@@ -723,7 +817,7 @@ export function computeDiff(
     taskId: task.taskId,
     isGitRepo: true,
     workdir,
-    baseCommit: task.baseCommit,
+    baseCommit: effectiveBase,
     headCommit,
     files,
     forbiddenViolations,
@@ -813,8 +907,9 @@ export function inspectTaskGitState(task: TaskRecord): TaskGitState {
   const dirty = stagedCount + unstagedCount + untrackedCount > 0;
 
   let aheadCount = 0;
-  if (task.baseCommit) {
-    const aheadRes = runGit(workdir, ["rev-list", "--count", `${task.baseCommit}..HEAD`]);
+  const effectiveBase = resolveEffectiveBaseCommit(workdir, task, headCommit) ?? task.baseCommit;
+  if (effectiveBase) {
+    const aheadRes = runGit(workdir, ["rev-list", "--count", `${effectiveBase}..HEAD`]);
     if (aheadRes.ok) {
       aheadCount = Number.parseInt(aheadRes.stdout.trim(), 10) || 0;
     }

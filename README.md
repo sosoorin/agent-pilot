@@ -19,7 +19,8 @@ Missing or uninstalled CLIs are reported by `pilot_list_engines` and fail gracef
 - **1 Task = 1 Card + Stage 0 Contract Gate**: Track planning, independent Plan Review, user approval, `taskKind`-driven execution discipline (incl. `perf`), `evidenceRequirement` checks, and reviews on a single task card ([Workflow & Gates](./docs/workflow.md#stage-0-contract-gate)).
 - **Project & Git worktree isolation**: Physically isolate tasks per Git repository and run write-capable tasks on dedicated `agent-pilot/<taskId>` worktrees ([Architecture & Storage](./docs/architecture.md#project-isolation--storage)).
 - **Two-Key Evidence Gate (`PMQA` + `Security`)**: Enforce independent per-role review gates (`PASS | FAIL | N/A`), behavioral-evidence & minimalism checks, `securitySurface` triggers, and circuit breakers before merge ([Two-Key Evidence Gate](./docs/workflow.md#two-key-evidence-gate)).
-- **Interactive Desktop Console**: Monitor timelines, diffs, plans, split `PMQA | Security` reviews, and stage routing from Antigravity's side pane or sidebar ([Desktop Console](./docs/architecture.md#desktop-console)).
+- **Cross-Engine Compare (Bake-Off)**: Fan out 2–4 isolated worktree candidates across engines/models with a shared contract and evaluation rubric, record judge notes, graft improvements, and promote one winner through `Commit -> PMQA -> Security -> Merge` ([Cross-Engine Compare](./docs/mcp-tools.md#cross-engine-compare-bake-off)).
+- **Interactive Desktop Console**: Monitor timelines, diffs, plans, Cross-Engine Compare bake-offs, split `PMQA | Security` reviews, and stage routing from Antigravity's side pane or sidebar ([Desktop Console](./docs/architecture.md#desktop-console)).
 - **Bundled Workflow Skills**: Ships `agent-pilot`, `agent-pilot-plan`, `agent-pilot-pmqa`, and `agent-pilot-security` skills with full rubrics and prompts ([Plugin Bundle](./docs/configuration.md#plugin-bundle--mcp-registration)).
 
 ## Workflow at a Glance
@@ -55,7 +56,7 @@ Stage routing lives in `${PLUGIN_DATA}/config.json` with optional per-repo overr
 | --- | --- |
 | [Workflow & Engineering Gates](./docs/workflow.md) | `1 Task = 1 Card`, Stage 0 Contract Gate, `taskKind` discipline, Git worktree lifecycle, Two-Key Evidence Gate (`PMQA` + `Security`) |
 | [Configuration & Deployment](./docs/configuration.md) | `config.json` schema, tier selection, AGY rules, env vars, plugin bundle layout & skills |
-| [MCP Tools Reference](./docs/mcp-tools.md) | Project-scoping rules and all 21 `pilot_*` MCP tools |
+| [MCP Tools Reference](./docs/mcp-tools.md) | Project-scoping rules and all 24 `pilot_*` MCP tools |
 | [Architecture, Storage & Console](./docs/architecture.md) | Process orchestration, `<dataDir>` isolation & migration, task lifecycle, Desktop Console UI |
 
 ## Development

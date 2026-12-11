@@ -1099,3 +1099,147 @@ test("AgentRunner.archiveCompletedTasks archives settled tasks in scope and is i
     fs.rmSync(rootB, { recursive: true, force: true });
   }
 });
+
+test("TaskStore refuses symlinked projectsRoot, projectDir, project.json, and tasks/<taskId> across ensureProject, createTask, saveCompare, and getProject", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-store-symlink-"));
+  const repoDir = path.join(root, "repo");
+  const outsideTarget = path.join(root, "outside-target");
+  try {
+    gitInit(repoDir);
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    const identity = resolveProject(repoDir);
+
+    const makeCompare = (compareId: string) => ({
+      compareId,
+      title: "Symlink guard compare",
+      status: "ready" as const,
+      createdAt: "2026-12-11T08:00:00.000Z",
+      updatedAt: "2026-12-11T08:00:00.000Z",
+      cwd: identity.projectRoot,
+      projectId: identity.projectId,
+      projectName: identity.projectName,
+      projectRoot: identity.projectRoot,
+      brief: { goal: "Test symlink safety" },
+      rubric: ["R1", "R2", "R3"],
+      candidateTaskIds: ["t1", "t2"],
+      candidateSpecs: [{ engine: "pi" as const }, { engine: "agy" as const }],
+      judgeNotes: [],
+    });
+
+    // 1. Symlinked projectsRoot
+    const data1 = path.join(root, "data-1");
+    const store1 = new TaskStore(data1);
+    const outsideProjects = path.join(outsideTarget, "projects-trap");
+    fs.mkdirSync(outsideProjects, { recursive: true });
+    fs.mkdirSync(path.join(outsideProjects, identity.projectId), { recursive: true });
+    fs.writeFileSync(
+      path.join(outsideProjects, identity.projectId, "project.json"),
+      JSON.stringify(identity),
+      "utf8",
+    );
+    fs.rmSync(store1.projectsRoot, { recursive: true, force: true });
+    fs.symlinkSync(outsideProjects, store1.projectsRoot);
+
+    assert.equal(store1.getProject(identity.projectId), null);
+    assert.throws(() => store1.ensureProject(identity), /symlinked/);
+    assert.throws(
+      () =>
+        store1.createTask(
+          makeSampleTask("20261211-sym-1", store1.sessionsDir("20261211-sym-1", identity.projectId), "completed", {
+            cwd: identity.projectRoot,
+            repoRoot: identity.projectRoot,
+            projectId: identity.projectId,
+            projectName: identity.projectName,
+            projectRoot: identity.projectRoot,
+          }),
+          "# brief\n",
+        ),
+      /symlinked/,
+    );
+    assert.throws(() => store1.saveCompare(makeCompare("20261211-cmp-sym-0001")), /symlinked/);
+    assert.equal(fs.existsSync(path.join(outsideProjects, identity.projectId, "tasks")), false);
+    assert.equal(fs.existsSync(path.join(outsideProjects, identity.projectId, "compares")), false);
+
+    // 2. Symlinked projectDir
+    const data2 = path.join(root, "data-2");
+    const store2 = new TaskStore(data2);
+    const outsideProjDir = path.join(outsideTarget, "project-dir-trap");
+    fs.mkdirSync(outsideProjDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideProjDir, "project.json"), JSON.stringify(identity), "utf8");
+    fs.symlinkSync(outsideProjDir, store2.projectDir(identity.projectId));
+
+    assert.equal(store2.getProject(identity.projectId), null);
+    assert.throws(() => store2.ensureProject(identity), /symlinked/);
+    assert.throws(
+      () =>
+        store2.createTask(
+          makeSampleTask("20261211-sym-2", store2.sessionsDir("20261211-sym-2", identity.projectId), "completed", {
+            cwd: identity.projectRoot,
+            repoRoot: identity.projectRoot,
+            projectId: identity.projectId,
+            projectName: identity.projectName,
+            projectRoot: identity.projectRoot,
+          }),
+          "# brief\n",
+        ),
+      /symlinked/,
+    );
+    assert.throws(() => store2.saveCompare(makeCompare("20261211-cmp-sym-0002")), /symlinked/);
+    assert.equal(fs.existsSync(path.join(outsideProjDir, "tasks")), false);
+    assert.equal(fs.existsSync(path.join(outsideProjDir, "worktrees")), false);
+    assert.equal(fs.existsSync(path.join(outsideProjDir, "compares")), false);
+
+    // 3. Symlinked project.json
+    const data3 = path.join(root, "data-3");
+    const store3 = new TaskStore(data3);
+    const outsideMeta = path.join(outsideTarget, "outside-project.json");
+    fs.writeFileSync(outsideMeta, JSON.stringify(identity), "utf8");
+    fs.mkdirSync(store3.projectDir(identity.projectId), { recursive: true });
+    fs.symlinkSync(outsideMeta, store3.projectMetaPath(identity.projectId));
+
+    assert.equal(store3.getProject(identity.projectId), null);
+    assert.throws(() => store3.ensureProject(identity), /symlinked/);
+    assert.throws(
+      () =>
+        store3.createTask(
+          makeSampleTask("20261211-sym-3", store3.sessionsDir("20261211-sym-3", identity.projectId), "completed", {
+            cwd: identity.projectRoot,
+            repoRoot: identity.projectRoot,
+            projectId: identity.projectId,
+            projectName: identity.projectName,
+            projectRoot: identity.projectRoot,
+          }),
+          "# brief\n",
+        ),
+      /symlinked/,
+    );
+    assert.throws(() => store3.saveCompare(makeCompare("20261211-cmp-sym-0003")), /symlinked/);
+
+    // 4. Symlinked tasks/<taskId>
+    const data4 = path.join(root, "data-4");
+    const store4 = new TaskStore(data4);
+    store4.ensureProject(identity);
+    const outsideTaskDir = path.join(outsideTarget, "task-dir-trap");
+    fs.mkdirSync(outsideTaskDir, { recursive: true });
+    const symlinkTaskId = "20261211-sym-4";
+    fs.symlinkSync(outsideTaskDir, store4.taskDir(symlinkTaskId, identity.projectId));
+
+    assert.throws(
+      () =>
+        store4.createTask(
+          makeSampleTask(symlinkTaskId, store4.sessionsDir(symlinkTaskId, identity.projectId), "completed", {
+            cwd: identity.projectRoot,
+            repoRoot: identity.projectRoot,
+            projectId: identity.projectId,
+            projectName: identity.projectName,
+            projectRoot: identity.projectRoot,
+          }),
+          "# brief\n",
+        ),
+      /symlinked/,
+    );
+    assert.deepEqual(fs.readdirSync(outsideTaskDir), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

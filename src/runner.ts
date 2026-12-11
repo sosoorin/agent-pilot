@@ -33,6 +33,7 @@ import {
   validatePlanReviewInput,
 } from "./plan-gate.js";
 import {
+  assertSafeGitRefName,
   assertWorktreeOnTaskBranch,
   canonicalizeExistingPath,
   cleanupWorktree,
@@ -360,6 +361,10 @@ function sanitizeTierReason(raw?: string): string | undefined {
   );
 }
 
+function sanitizeEvidenceRequirement(raw?: string): string | undefined {
+  return raw ? sanitizeWorkerText(raw, true).trim() || undefined : undefined;
+}
+
 function sameStringList(a?: string[], b?: string[]): boolean {
   const na = (a ?? []).map((item) => item.trim());
   const nb = (b ?? []).map((item) => item.trim());
@@ -410,8 +415,8 @@ function findPlanContractConflicts(
   }
   if (
     brief.evidenceRequirement !== undefined &&
-    (brief.evidenceRequirement.trim() || undefined) !==
-      (spec.evidenceRequirement?.trim() || undefined)
+    sanitizeEvidenceRequirement(brief.evidenceRequirement) !==
+      sanitizeEvidenceRequirement(spec.evidenceRequirement)
   ) {
     conflicts.push("evidenceRequirement");
   }
@@ -445,9 +450,7 @@ export function renderBriefMarkdown(
     items && items.length > 0 ? items.map((i) => `- ${i}`).join("\n") : `- ${fallback}`;
 
   const cleanTierReason = sanitizeTierReason(gitContext?.tierReason);
-  const cleanEvidenceRequirement = brief.evidenceRequirement
-    ? sanitizeWorkerText(brief.evidenceRequirement, true).trim()
-    : "";
+  const cleanEvidenceRequirement = sanitizeEvidenceRequirement(brief.evidenceRequirement) ?? "";
 
   const tierLineParts: string[] = [];
   if (gitContext?.planVersion !== undefined && gitContext.planVersion > 0) {
@@ -815,7 +818,7 @@ export class AgentRunner {
       reviews: [],
     };
 
-    const evidenceRequirement = params.evidenceRequirement?.trim() || undefined;
+    const evidenceRequirement = sanitizeEvidenceRequirement(params.evidenceRequirement);
     const briefMarkdown = renderBriefMarkdown(
       title,
       {
@@ -1097,10 +1100,10 @@ export class AgentRunner {
     const plannerModel = params.plannerModel?.trim() || linkedRun?.model;
     const resolvedEvidenceRequirement =
       params.evidenceRequirement !== undefined
-        ? params.evidenceRequirement.trim() || undefined
+        ? sanitizeEvidenceRequirement(params.evidenceRequirement)
         : previousSpec
-          ? previousSpec.evidenceRequirement
-          : existing.evidenceRequirement;
+          ? sanitizeEvidenceRequirement(previousSpec.evidenceRequirement)
+          : sanitizeEvidenceRequirement(existing.evidenceRequirement);
     const now = new Date().toISOString();
     const nextVersion = (existing.plan?.currentVersion ?? 0) + 1;
 
@@ -1643,7 +1646,7 @@ export class AgentRunner {
         contract: spec.contract,
         acceptanceCriteria: spec.acceptanceCriteria,
         verificationCommand: spec.verificationCommand,
-        evidenceRequirement: spec.evidenceRequirement,
+        evidenceRequirement: sanitizeEvidenceRequirement(spec.evidenceRequirement),
         extraContext: params.brief?.extraContext?.trim() || spec.extraContext,
       };
 
@@ -1884,6 +1887,11 @@ export class AgentRunner {
     if (!goal) {
       throw new Error("goal is required when taskId is omitted.");
     }
+    if (!isReadOnly && params.brief?.taskKind === "research") {
+      throw new Error(
+        'Cannot dispatch write-capable worktree execution with taskKind "research"; use toolProfile "read_only" or a write taskKind.',
+      );
+    }
 
     let resolvedTier: ModelTier;
     if (isReadOnly) {
@@ -1947,7 +1955,7 @@ export class AgentRunner {
       fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
     });
 
-    const evidenceRequirement = params.brief?.evidenceRequirement?.trim() || undefined;
+    const evidenceRequirement = sanitizeEvidenceRequirement(params.brief?.evidenceRequirement);
     const brief: BriefInput = {
       ...params.brief,
       goal,
@@ -3300,6 +3308,12 @@ export class AgentRunner {
         "createPr=true requires push=true so the task branch is explicitly pushed before opening a PR.",
       );
     }
+    if (params.targetBranch !== undefined) {
+      assertSafeGitRefName(params.targetBranch, "Target branch", task.repoRoot);
+    }
+    if (params.prBase !== undefined) {
+      assertSafeGitRefName(params.prBase, "PR base branch", task.repoRoot);
+    }
 
     const gitState = inspectTaskGitState(task);
     if (gitState.dirty) {
@@ -3321,7 +3335,14 @@ export class AgentRunner {
       );
     }
 
-    const diff = computeDiff(task);
+    const repoBranch = inspectRepo(task.repoRoot).branch;
+    const targetBranch =
+      params.targetBranch ??
+      task.baseBranch ??
+      (repoBranch && repoBranch !== "HEAD" ? repoBranch : undefined);
+    const diffTargetBranch =
+      params.createPr === true ? (params.prBase ?? targetBranch) : targetBranch;
+    const diff = computeDiff(task, { targetBranch: diffTargetBranch });
     if (diff.forbiddenViolations.length > 0) {
       throw new Error(
         `Refusing to merge: forbidden files modified: ${diff.forbiddenViolations.join(", ")}.`,
@@ -3388,12 +3409,7 @@ export class AgentRunner {
 
     if (params.createPr === true) {
       const remote = params.remote ?? "origin";
-      const repoBranch = inspectRepo(task.repoRoot).branch;
-      const prBase =
-        params.prBase ??
-        params.targetBranch ??
-        task.baseBranch ??
-        (repoBranch && repoBranch !== "HEAD" ? repoBranch : undefined);
+      const prBase = diffTargetBranch;
       if (!prBase || prBase === "HEAD") {
         throw new Error("Cannot determine a valid PR base branch for createPr.");
       }
@@ -3475,11 +3491,6 @@ export class AgentRunner {
 
     // Local merge (default).
     const strategy = params.strategy ?? "merge";
-    const repoBranch = inspectRepo(task.repoRoot).branch;
-    const targetBranch =
-      params.targetBranch ??
-      task.baseBranch ??
-      (repoBranch && repoBranch !== "HEAD" ? repoBranch : undefined);
     const commitMessage =
       params.commitMessage?.trim() ||
       (strategy === "squash"
@@ -3497,6 +3508,9 @@ export class AgentRunner {
       (t) => {
         t.mergedAt = now;
         t.mergeCommit = mergeResult.mergeCommit;
+        if (diff.baseCommit) {
+          t.mergeBaseCommit = diff.baseCommit;
+        }
         t.mergeStrategy = mergeResult.strategy;
         t.mergedIntoBranch = mergeResult.targetBranch;
       },
@@ -4396,7 +4410,7 @@ export class AgentRunner {
         contract: spec.contract,
         acceptanceCriteria: spec.acceptanceCriteria,
         verificationCommand: spec.verificationCommand,
-        evidenceRequirement: spec.evidenceRequirement,
+        evidenceRequirement: sanitizeEvidenceRequirement(spec.evidenceRequirement),
         extraContext: params.brief?.extraContext?.trim() || spec.extraContext,
       };
     } else {
@@ -4415,7 +4429,7 @@ export class AgentRunner {
         ...params.brief,
         goal: rawGoal,
         taskKind: resolvedTaskKind,
-        evidenceRequirement: params.brief?.evidenceRequirement?.trim() || undefined,
+        evidenceRequirement: sanitizeEvidenceRequirement(params.brief?.evidenceRequirement),
       };
     }
 

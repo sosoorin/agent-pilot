@@ -387,6 +387,7 @@ export interface TaskRecord {
   baseCommit?: string;
   mergedAt?: string;
   mergeCommit?: string;
+  mergeBaseCommit?: string;
   mergeStrategy?: MergeStrategy;
   mergedIntoBranch?: string;
   pushedAt?: string;

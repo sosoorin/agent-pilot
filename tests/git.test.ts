@@ -994,3 +994,458 @@ test("resolveMainWorktreeRoot fails closed on spoofed .git files and symlinks", 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("computeDiff advances effective base across parallel branch merges to avoid forbiddenFiles false positives", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-git-parallel-merge-"));
+  const wtRoot = path.join(root, "_worktrees");
+  try {
+    const repo = makeRepo(root, "repo");
+    fs.writeFileSync(path.join(repo, "allowed.ts"), "export const allowed = 1;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "forbidden.ts"), "export const forbidden = 1;\n", "utf8");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "add allowed and forbidden");
+    const c0 = git(repo, "rev-parse", "HEAD");
+
+    const taskId = "20261211-parallel-0001";
+    const wt = createWorktree(repo, c0, taskId, wtRoot);
+
+    // Parallel commit C1 on main modifies forbidden.ts.
+    fs.writeFileSync(path.join(repo, "forbidden.ts"), "export const forbidden = 2;\n", "utf8");
+    git(repo, "add", "forbidden.ts");
+    git(repo, "commit", "-m", "parallel main change to forbidden");
+    const c1 = git(repo, "rev-parse", "HEAD");
+
+    // Task worktree modifies only allowed.ts (A1) and merges main -> A2.
+    fs.writeFileSync(path.join(wt.worktreePath, "allowed.ts"), "export const allowed = 2;\n", "utf8");
+    commitWorktreeChanges(wt.worktreePath, "feat: update allowed");
+    git(wt.worktreePath, "merge", "--no-edit", "main");
+
+    const task = makeLifecycleTask({
+      taskId,
+      cwd: repo,
+      repoRoot: repo,
+      baseCommit: c0,
+      baseBranch: "main",
+      worktreePath: wt.worktreePath,
+      branch: wt.branch,
+      allowedFiles: ["allowed.ts"],
+      forbiddenFiles: ["forbidden.ts"],
+    });
+
+    const diff = computeDiff(task);
+    assert.deepEqual(diff.forbiddenViolations, []);
+    assert.deepEqual(
+      diff.files.map((f) => f.path),
+      ["allowed.ts"],
+    );
+    assert.equal(diff.baseCommit, c1);
+
+    // 1b. A real forbidden edit on the task branch still flags forbiddenViolations.
+    fs.writeFileSync(path.join(wt.worktreePath, "forbidden.ts"), "export const forbidden = 99;\n", "utf8");
+    const realViolation = computeDiff(task);
+    assert.deepEqual(realViolation.forbiddenViolations, ["forbidden.ts"]);
+    git(wt.worktreePath, "checkout", "--", "forbidden.ts");
+
+    // 2. Non-worktree in-place task on baseBranch never advances baseCommit.
+    const inPlaceTask = makeLifecycleTask({
+      taskId: "20261211-inplace-0002",
+      cwd: repo,
+      repoRoot: repo,
+      worktree: false,
+      worktreePath: undefined,
+      branch: "main",
+      baseBranch: "main",
+      baseCommit: c0,
+    });
+    const inPlaceDiff = computeDiff(inPlaceTask);
+    assert.equal(inPlaceDiff.baseCommit, c0);
+    assert.deepEqual(
+      inPlaceDiff.files.map((f) => f.path),
+      ["forbidden.ts"],
+    );
+
+    // 3. Invalid targetBranch fails closed upfront in computeDiff (active worktree and cleaned worktree).
+    for (const badRef of ["main~1", "main@{1}"]) {
+      assert.throws(
+        () => computeDiff(task, { targetBranch: badRef }),
+        /Target branch.*invalid sequence/,
+      );
+      assert.throws(
+        () =>
+          computeDiff(
+            {
+              ...task,
+              worktreePath: path.join(root, "vanished-wt"),
+              cleanedUpAt: new Date().toISOString(),
+            },
+            { targetBranch: badRef },
+          ),
+        /Target branch.*invalid sequence/,
+      );
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("post-merge diffs and inspectTaskGitState remain non-empty across merge, 2-parent ff-only, squash, and tampered mergeBaseCommit", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-git-post-merge-"));
+  const wtRoot = path.join(root, "_worktrees");
+  try {
+    // Helper creating an isolated repo with C0, parallel C1 on main, and task A1+merge(main)=A2.
+    const setupReconciledBranch = (name: string, taskId: string) => {
+      const repo = makeRepo(root, name);
+      fs.writeFileSync(path.join(repo, "allowed.ts"), "export const allowed = 1;\n", "utf8");
+      fs.writeFileSync(path.join(repo, "parallel.ts"), "export const p = 1;\n", "utf8");
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "base");
+      const c0 = git(repo, "rev-parse", "HEAD");
+
+      const wt = createWorktree(repo, c0, taskId, wtRoot);
+
+      fs.writeFileSync(path.join(repo, "parallel.ts"), "export const p = 2;\n", "utf8");
+      git(repo, "add", "parallel.ts");
+      git(repo, "commit", "-m", "parallel on main");
+      const c1 = git(repo, "rev-parse", "HEAD");
+
+      fs.writeFileSync(path.join(wt.worktreePath, "allowed.ts"), "export const allowed = 2;\n", "utf8");
+      commitWorktreeChanges(wt.worktreePath, "feat: task edit");
+      git(wt.worktreePath, "merge", "--no-edit", "main");
+      const a2 = git(wt.worktreePath, "rev-parse", "HEAD");
+
+      return { repo, c0, c1, a2, wt };
+    };
+
+    // 1. strategy: "merge" with cleanup=false and cleanup=true.
+    {
+      const { repo, c0, c1, a2, wt } = setupReconciledBranch("repo-merge", "20261211-pm-merge-01");
+      const merged = mergeWorktreeBranch(repo, wt.branch, { strategy: "merge", commitMessage: "merge task" });
+      const baseTask = makeLifecycleTask({
+        taskId: "20261211-pm-merge-01",
+        cwd: repo,
+        repoRoot: repo,
+        baseCommit: c0,
+        baseBranch: "main",
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        mergedAt: new Date().toISOString(),
+        mergeCommit: merged.mergeCommit,
+        mergeBaseCommit: c1,
+        mergeStrategy: "merge",
+        mergedIntoBranch: "main",
+        reviews: [
+          {
+            round: 1,
+            role: "PMQA",
+            verdict: "PASS",
+            reviewedCommit: a2,
+            recordedAt: new Date().toISOString(),
+            summary: "ok",
+            findings: [],
+            nonBlocking: [],
+          },
+        ],
+      });
+
+      // cleanup: false keeps aheadCount > 0 and non-empty diff using mergeBaseCommit.
+      const stateKeep = inspectTaskGitState(baseTask);
+      assert.equal(stateKeep.baseCommit, c0);
+      assert.ok(stateKeep.aheadCount > 0, `expected aheadCount > 0, got ${stateKeep.aheadCount}`);
+      const diffKeep = computeDiff(baseTask, { includePatch: true });
+      assert.equal(diffKeep.baseCommit, c1);
+      assert.deepEqual(diffKeep.files.map((f) => f.path), ["allowed.ts"]);
+      assert.match(diffKeep.patch ?? "", /\+export const allowed = 2;/);
+
+      // PLAN-10: Tampered/reset mergeBaseCommit not an ancestor of headCommit safely falls back.
+      fs.writeFileSync(path.join(repo, "after.ts"), "export const after = 1;\n", "utf8");
+      git(repo, "add", "after.ts");
+      git(repo, "commit", "-m", "post-merge commit on main");
+      const postMergeSha = git(repo, "rev-parse", "HEAD");
+      const tamperedTask = { ...baseTask, mergeBaseCommit: postMergeSha };
+      const tamperedDiff = computeDiff(tamperedTask);
+      // Falls back to legacy merge-base(mergeCommit^1, a2) = c1 (never postMergeSha / never inverted).
+      assert.equal(tamperedDiff.baseCommit, c1);
+      assert.deepEqual(tamperedDiff.files.map((f) => f.path), ["allowed.ts"]);
+
+      // cleanup: true (with and without reviewedCommit).
+      cleanupWorktree(repo, wt.worktreePath, wt.branch, { deleteBranch: true });
+      const cleanedWithReview = computeDiff({
+        ...baseTask,
+        cleanedUpAt: new Date().toISOString(),
+      });
+      assert.equal(cleanedWithReview.baseCommit, c1);
+      assert.deepEqual(cleanedWithReview.files.map((f) => f.path), ["allowed.ts"]);
+
+      const cleanedNoReview = computeDiff({
+        ...baseTask,
+        reviews: [],
+        cleanedUpAt: new Date().toISOString(),
+      });
+      assert.ok(cleanedNoReview.files.some((f) => f.path === "allowed.ts"));
+    }
+
+    // 2. 2-parent ff-only (with mergeBaseCommit, legacy without mergeBaseCommit, and without reviewedCommit).
+    {
+      const { repo, c0, c1, a2, wt } = setupReconciledBranch("repo-ff", "20261211-pm-ff-02");
+      const merged = mergeWorktreeBranch(repo, wt.branch, { strategy: "ff-only" });
+      assert.equal(merged.mergeCommit, a2);
+      cleanupWorktree(repo, wt.worktreePath, wt.branch, { deleteBranch: true });
+
+      const withMb = computeDiff(
+        makeLifecycleTask({
+          taskId: "20261211-pm-ff-02",
+          cwd: repo,
+          repoRoot: repo,
+          baseCommit: c0,
+          baseBranch: "main",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          cleanedUpAt: new Date().toISOString(),
+          mergedAt: new Date().toISOString(),
+          mergeCommit: merged.mergeCommit,
+          mergeBaseCommit: c1,
+          mergeStrategy: "ff-only",
+          mergedIntoBranch: "main",
+          reviews: [
+            {
+              round: 1,
+              role: "PMQA",
+              verdict: "PASS",
+              reviewedCommit: a2,
+              recordedAt: new Date().toISOString(),
+              summary: "ok",
+              findings: [],
+              nonBlocking: [],
+            },
+          ],
+        }),
+      );
+      assert.equal(withMb.baseCommit, c1);
+      assert.deepEqual(withMb.files.map((f) => f.path), ["allowed.ts"]);
+
+      // Security-2: Self-referential mergeBaseCommit === headCommit must not collapse diff to empty;
+      // ff-only skips legacy mergeCommit parent1 and falls back to task.baseCommit (c0).
+      const selfRefFf = computeDiff(
+        makeLifecycleTask({
+          taskId: "20261211-pm-ff-02",
+          cwd: repo,
+          repoRoot: repo,
+          baseCommit: c0,
+          baseBranch: "main",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          cleanedUpAt: new Date().toISOString(),
+          mergedAt: new Date().toISOString(),
+          mergeCommit: merged.mergeCommit,
+          mergeBaseCommit: a2,
+          mergeStrategy: "ff-only",
+          mergedIntoBranch: "main",
+          reviews: [
+            {
+              round: 1,
+              role: "PMQA",
+              verdict: "PASS",
+              reviewedCommit: a2,
+              recordedAt: new Date().toISOString(),
+              summary: "ok",
+              findings: [],
+              nonBlocking: [],
+            },
+          ],
+        }),
+      );
+      assert.equal(selfRefFf.baseCommit, c0);
+      assert.ok(selfRefFf.files.some((f) => f.path === "allowed.ts"));
+
+      // Legacy ff-only without mergeBaseCommit (with reviewedCommit): falls back to c0 (non-empty, includes allowed.ts).
+      const legacyWithReview = computeDiff(
+        makeLifecycleTask({
+          taskId: "20261211-pm-ff-02",
+          cwd: repo,
+          repoRoot: repo,
+          baseCommit: c0,
+          baseBranch: "main",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          cleanedUpAt: new Date().toISOString(),
+          mergedAt: new Date().toISOString(),
+          mergeCommit: merged.mergeCommit,
+          mergeStrategy: "ff-only",
+          mergedIntoBranch: "main",
+          reviews: [
+            {
+              round: 1,
+              role: "PMQA",
+              verdict: "PASS",
+              reviewedCommit: a2,
+              recordedAt: new Date().toISOString(),
+              summary: "ok",
+              findings: [],
+              nonBlocking: [],
+            },
+          ],
+        }),
+      );
+      assert.equal(legacyWithReview.baseCommit, c0);
+      assert.ok(legacyWithReview.files.some((f) => f.path === "allowed.ts"));
+
+      // 2-parent ff-only without reviewedCommit (both with and without mergeBaseCommit).
+      const noReviewWithMb = computeDiff(
+        makeLifecycleTask({
+          taskId: "20261211-pm-ff-02",
+          cwd: repo,
+          repoRoot: repo,
+          baseCommit: c0,
+          baseBranch: "main",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          cleanedUpAt: new Date().toISOString(),
+          mergedAt: new Date().toISOString(),
+          mergeCommit: merged.mergeCommit,
+          mergeBaseCommit: c1,
+          mergeStrategy: "ff-only",
+          mergedIntoBranch: "main",
+          reviews: [],
+        }),
+      );
+      assert.equal(noReviewWithMb.baseCommit, c1);
+      assert.deepEqual(noReviewWithMb.files.map((f) => f.path), ["allowed.ts"]);
+
+      const noReviewLegacy = computeDiff(
+        makeLifecycleTask({
+          taskId: "20261211-pm-ff-02",
+          cwd: repo,
+          repoRoot: repo,
+          baseCommit: c0,
+          baseBranch: "main",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          cleanedUpAt: new Date().toISOString(),
+          mergedAt: new Date().toISOString(),
+          mergeCommit: merged.mergeCommit,
+          mergeStrategy: "ff-only",
+          mergedIntoBranch: "main",
+          reviews: [],
+        }),
+      );
+      assert.equal(noReviewLegacy.baseCommit, c0);
+      assert.ok(noReviewLegacy.files.some((f) => f.path === "allowed.ts"));
+    }
+
+    // 3. squash (with and without reviewedCommit).
+    {
+      const { repo, c0, c1, a2, wt } = setupReconciledBranch("repo-squash", "20261211-pm-squash-03");
+      const merged = mergeWorktreeBranch(repo, wt.branch, {
+        strategy: "squash",
+        commitMessage: "feat: squashed task",
+      });
+      cleanupWorktree(repo, wt.worktreePath, wt.branch, {
+        deleteBranch: true,
+        forceDeleteBranch: true,
+      });
+
+      const squashWithReview = computeDiff(
+        makeLifecycleTask({
+          taskId: "20261211-pm-squash-03",
+          cwd: repo,
+          repoRoot: repo,
+          baseCommit: c0,
+          baseBranch: "main",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          cleanedUpAt: new Date().toISOString(),
+          mergedAt: new Date().toISOString(),
+          mergeCommit: merged.mergeCommit,
+          mergeBaseCommit: c1,
+          mergeStrategy: "squash",
+          mergedIntoBranch: "main",
+          reviews: [
+            {
+              round: 1,
+              role: "PMQA",
+              verdict: "PASS",
+              reviewedCommit: a2,
+              recordedAt: new Date().toISOString(),
+              summary: "ok",
+              findings: [],
+              nonBlocking: [],
+            },
+          ],
+        }),
+      );
+      assert.equal(squashWithReview.baseCommit, c1);
+      assert.deepEqual(squashWithReview.files.map((f) => f.path), ["allowed.ts"]);
+
+      const squashNoReview = computeDiff(
+        makeLifecycleTask({
+          taskId: "20261211-pm-squash-03",
+          cwd: repo,
+          repoRoot: repo,
+          baseCommit: c0,
+          baseBranch: "main",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          cleanedUpAt: new Date().toISOString(),
+          mergedAt: new Date().toISOString(),
+          mergeCommit: merged.mergeCommit,
+          mergeBaseCommit: c1,
+          mergeStrategy: "squash",
+          mergedIntoBranch: "main",
+          reviews: [],
+        }),
+      );
+      assert.equal(squashNoReview.baseCommit, c1);
+      assert.deepEqual(squashNoReview.files.map((f) => f.path), ["allowed.ts"]);
+    }
+
+    // 4. Security-2: legacy merge-base(mergeCommit^1, headCommit) === headCommit falls back to task.baseCommit.
+    {
+      const { repo, c0, a2, wt } = setupReconciledBranch("repo-legacy-self", "20261211-pm-legacy-04");
+      git(repo, "checkout", "-b", "side", c0);
+      fs.writeFileSync(path.join(repo, "side.ts"), "export const side = 1;\n", "utf8");
+      git(repo, "add", "side.ts");
+      git(repo, "commit", "-m", "side commit");
+      const sideSha = git(repo, "rev-parse", "HEAD");
+      git(repo, "checkout", "main");
+      git(wt.worktreePath, "merge", "--no-edit", sideSha);
+      const mergeWithParent1AtA2 = git(wt.worktreePath, "rev-parse", "HEAD");
+      assert.equal(git(wt.worktreePath, "rev-parse", `${mergeWithParent1AtA2}^1`), a2);
+      git(repo, "tag", "legacy-self-merge", mergeWithParent1AtA2);
+      cleanupWorktree(repo, wt.worktreePath, wt.branch, { deleteBranch: true, forceDeleteBranch: true });
+
+      const legacySelfDiff = computeDiff(
+        makeLifecycleTask({
+          taskId: "20261211-pm-legacy-04",
+          cwd: repo,
+          repoRoot: repo,
+          baseCommit: c0,
+          baseBranch: "main",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          cleanedUpAt: new Date().toISOString(),
+          mergedAt: new Date().toISOString(),
+          mergeCommit: mergeWithParent1AtA2,
+          mergeBaseCommit: a2,
+          mergeStrategy: "merge",
+          mergedIntoBranch: "main",
+          reviews: [
+            {
+              round: 1,
+              role: "PMQA",
+              verdict: "PASS",
+              reviewedCommit: a2,
+              recordedAt: new Date().toISOString(),
+              summary: "ok",
+              findings: [],
+              nonBlocking: [],
+            },
+          ],
+        }),
+      );
+      assert.equal(legacySelfDiff.baseCommit, c0);
+      assert.ok(legacySelfDiff.files.some((f) => f.path === "allowed.ts"));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

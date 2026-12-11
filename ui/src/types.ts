@@ -107,8 +107,9 @@ export interface CompareRecord {
     contract?: string;
     acceptanceCriteria?: string[];
     verificationCommand?: string;
+    evidenceRequirement?: string;
     extraContext?: string;
-    taskKind?: string;
+    taskKind?: TaskKind | (string & {});
   };
   rubric: string[];
   candidateTaskIds: string[];
