@@ -65,15 +65,15 @@
 }
 
 .btn-danger-solid {
-  background: var(--dm-color-danger, #b91c1c);
+  background: var(--dm-color-danger);
   border-color: transparent;
-  color: var(--dm-color-on-primary, #ffffff);
+  color: var(--dm-color-on-primary);
   font-weight: 600;
 }
 
 .btn-danger-solid:hover:not(:disabled) {
   opacity: 0.92;
-  background: var(--dm-color-danger, #b91c1c);
+  background: var(--dm-color-danger);
   border-color: transparent;
 }
 

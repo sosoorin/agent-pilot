@@ -434,7 +434,7 @@
 .lifecycle-step.state-done {
   background: var(--ap-success-bg);
   color: var(--ap-success-text);
-  border-color: rgba(21, 128, 61, 0.28);
+  border-color: var(--ap-success-border-subtle);
 }
 
 .lifecycle-step.state-active {

@@ -15,12 +15,16 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "guardrails": "node scripts/check-guardrails.mjs",
     "build:server": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.mjs",
     "build:ui": "vite build",
     "build": "pnpm run build:server && pnpm run build:ui",
     "test": "node --test --import tsx tests/*.test.ts",
+    "test:e2e": "node --test --import tsx tests/e2e/*.test.ts",
     "design:lint": "designmd lint --format text DESIGN.md",
     "design:export": "designmd export DESIGN.md --format css-vars --prefix dm > ui/src/styles/tokens.generated.css",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run guardrails && pnpm run design:lint && pnpm run build && pnpm test && pnpm run test:e2e",
     "deploy": "pnpm run build && node scripts/deploy.mjs"
   },
   "dependencies": {
@@ -28,6 +32,7 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@google/design.md": "^0.4.0",
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@types/node": "^22.10.0",
@@ -35,10 +40,15 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "esbuild": "^0.25.0",
+    "eslint": "^10.16.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.0",
+    "playwright-core": "^1.65.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
+    "typescript-eslint": "^8.75.0",
     "vite": "^6.2.0",
     "vite-plugin-singlefile": "^2.2.0"
   }

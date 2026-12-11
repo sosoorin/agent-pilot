@@ -61,9 +61,14 @@ Stage routing lives in `${PLUGIN_DATA}/config.json` with optional per-repo overr
 ## Development
 
 ```bash
-pnpm run typecheck   # Type-check server, tests, and UI
+pnpm run typecheck   # Type-check server, tests, and UI (with strict indexed access)
+pnpm run lint        # Run type-aware ESLint + React hooks + shell-safety rules
+pnpm run guardrails  # Verify module DAG, no escape hatches, test integrity, and UI design tokens
+pnpm run design:lint # Validate DESIGN.md specification compliance
 pnpm run build       # Build dist/server.mjs and dist/console.html
 pnpm test            # Run unit, git integration, adapter, and MCP stdio smoke tests
+pnpm run test:e2e    # Run multi-CLI lifecycle E2E and Playwright Console UI E2E
+pnpm run check       # Run the full verification pipeline end-to-end
 pnpm run deploy      # Build and install to ~/.gemini/config/plugins/agent-pilot
 ```
 
