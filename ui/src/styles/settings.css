@@ -65,7 +65,7 @@
 
 .stage-row {
   display: grid;
-  grid-template-columns: 150px minmax(130px, 168px) minmax(0, 1fr);
+  grid-template-columns: 150px minmax(130px, 200px) minmax(0, 1fr);
   gap: 8px;
   align-items: center;
   padding: 8px 10px;

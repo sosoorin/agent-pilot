@@ -374,12 +374,17 @@ export function classifyPatchLines(patch: string): ClassifiedPatchLine[] {
   if (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
   }
+  let inHunk = false;
   return lines.map((text, index) => {
     let kind: PatchLineKind;
-    if (PATCH_META_PREFIXES.some((prefix) => text.startsWith(prefix))) {
+    if (text.startsWith("diff --git ")) {
+      inHunk = false;
       kind = "meta";
     } else if (text.startsWith("@@ ")) {
+      inHunk = true;
       kind = "hunk";
+    } else if (!inHunk && PATCH_META_PREFIXES.some((prefix) => text.startsWith(prefix))) {
+      kind = "meta";
     } else if (text.startsWith("+")) {
       kind = "add";
     } else if (text.startsWith("-")) {
