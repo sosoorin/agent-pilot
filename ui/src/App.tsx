@@ -13,6 +13,7 @@ import {
 } from "react";
 import { z } from "zod/v4";
 import { BriefTab } from "./components/BriefTab";
+import { CompareView } from "./components/CompareView";
 import { DiffTab } from "./components/DiffTab";
 import { FilterBar } from "./components/FilterBar";
 import { PlanTab } from "./components/PlanTab";
@@ -23,6 +24,13 @@ import { TaskDetailHeader } from "./components/TaskDetailHeader";
 import { TaskList } from "./components/TaskList";
 import { TimelineTab } from "./components/TimelineTab";
 import { TopBar } from "./components/TopBar";
+import {
+  buildCompareGraftChatMessage,
+  countActiveCompares,
+  hasActiveCompareWork,
+  resolveSelectedCompareId,
+  sortComparesForList,
+} from "./compare-helpers";
 import {
   buildSendToChatMessage,
   getPollIntervalMs,
@@ -41,7 +49,9 @@ import {
 } from "./task-list";
 import type {
   AgentPilotConfig,
+  AgyCompareResumePayload,
   BannerState,
+  CompareEntry,
   EngineInfo,
   FilterKind,
   MergeStrategy,
@@ -103,18 +113,32 @@ export function AppView() {
   const [configDraft, setConfigDraft] = useState<AgentPilotConfig | null>(null);
   const [globalConfigPath, setGlobalConfigPath] = useState<string>("");
   const [engines, setEngines] = useState<EngineInfo[]>([]);
+  const [compares, setCompares] = useState<CompareEntry[]>([]);
+  const [selectedCompareId, setSelectedCompareId] = useState<string | undefined>(undefined);
+  const [compareDetail, setCompareDetail] = useState<CompareEntry | null>(null);
+  const [compareMobilePane, setCompareMobilePane] = useState<"list" | "detail">("list");
+  const [agyResumeByCompare, setAgyResumeByCompare] = useState<
+    Record<string, AgyCompareResumePayload>
+  >({});
 
   const selectedIdRef = useRef<string | undefined>(undefined);
   selectedIdRef.current = selectedId;
+  const selectedCompareIdRef = useRef<string | undefined>(undefined);
+  selectedCompareIdRef.current = selectedCompareId;
   const selectedProjectIdRef = useRef<string>("all");
   selectedProjectIdRef.current = selectedProjectId;
   const tasksRef = useRef<TaskSummary[]>([]);
+  const comparesRef = useRef<CompareEntry[]>([]);
   const detailRef = useRef<TaskDetailPayload | null>(null);
   detailRef.current = detail;
+  const compareDetailRef = useRef<CompareEntry | null>(null);
+  compareDetailRef.current = compareDetail;
   const viewModeRef = useRef<ViewMode>(viewMode);
   viewModeRef.current = viewMode;
   const refreshInFlightRef = useRef(false);
+  const compareRefreshInFlightRef = useRef(false);
   const listRequestSeqRef = useRef(0);
+  const compareRequestSeqRef = useRef(0);
   const pollErrorActiveRef = useRef(false);
   const manualTabByTaskRef = useRef<Set<string>>(new Set());
   const lastAutoSwitchedTaskIdRef = useRef<string | undefined>(undefined);
@@ -176,6 +200,126 @@ export function AppView() {
       }
     },
     [showBanner],
+  );
+
+  const loadCompareDetail = useCallback(
+    async (compareId: string, options?: { background?: boolean }) => {
+      const app = appRef.current;
+      if (!app) return;
+      const background = Boolean(options?.background);
+      const projectId = comparesRef.current.find(
+        (c) => c.compare.compareId === compareId,
+      )?.compare.projectId;
+      try {
+        const res = await app.callServerTool({
+          name: "app_get_compare_detail",
+          arguments: {
+            compareId,
+            includePatches: true,
+            ...(projectId ? { projectId } : {}),
+          },
+        });
+        if (selectedCompareIdRef.current !== compareId) {
+          return;
+        }
+        if (res.isError) {
+          const msg =
+            res.content.find((c) => c.type === "text")?.text ??
+            "Failed to load compare detail";
+          showBanner({ kind: "error", text: msg }, background);
+          return;
+        }
+        if (res.structuredContent) {
+          if (pollErrorActiveRef.current) {
+            showBanner(null);
+          }
+          setCompareDetail(res.structuredContent as unknown as CompareEntry);
+        }
+      } catch (err) {
+        if (selectedCompareIdRef.current !== compareId) {
+          return;
+        }
+        showBanner(
+          {
+            kind: "error",
+            text: err instanceof Error ? err.message : String(err),
+          },
+          background,
+        );
+      }
+    },
+    [showBanner],
+  );
+
+  const refreshCompares = useCallback(
+    async (options?: { forceDetail?: boolean; background?: boolean; projectId?: string }) => {
+      const app = appRef.current;
+      if (!app) return;
+      const background = Boolean(options?.background);
+      if (background && compareRefreshInFlightRef.current) return;
+
+      compareRefreshInFlightRef.current = true;
+      const requestedProjectId = options?.projectId ?? selectedProjectIdRef.current;
+      const requestSeq = ++compareRequestSeqRef.current;
+      const superseded = () =>
+        selectedProjectIdRef.current !== requestedProjectId ||
+        requestSeq !== compareRequestSeqRef.current;
+      try {
+        const res = await app.callServerTool({
+          name: "app_list_compares",
+          arguments: { projectId: requestedProjectId },
+        });
+        if (superseded()) {
+          return;
+        }
+        if (res.isError) {
+          const msg =
+            res.content.find((c) => c.type === "text")?.text ??
+            "Failed to load comparisons";
+          showBanner({ kind: "error", text: msg }, background);
+          return;
+        }
+        const sc = res.structuredContent as { compares?: CompareEntry[] } | undefined;
+        if (sc && Array.isArray(sc.compares)) {
+          if (pollErrorActiveRef.current) {
+            showBanner(null);
+          }
+          const ordered = sortComparesForList(sc.compares);
+          comparesRef.current = ordered;
+          setCompares(ordered);
+          const curCompareId = selectedCompareIdRef.current;
+          const nextCompareId = resolveSelectedCompareId(curCompareId, ordered);
+          if (nextCompareId !== curCompareId) {
+            selectedCompareIdRef.current = nextCompareId;
+            setSelectedCompareId(nextCompareId);
+            if (!nextCompareId || nextCompareId !== compareDetailRef.current?.compare.compareId) {
+              setCompareDetail(null);
+            }
+          }
+          const shouldLoadDetail =
+            Boolean(nextCompareId) &&
+            (options?.forceDetail ||
+              viewModeRef.current === "compare" ||
+              compareDetailRef.current?.compare.compareId !== nextCompareId);
+          if (nextCompareId && shouldLoadDetail && viewModeRef.current === "compare") {
+            await loadCompareDetail(nextCompareId, { background });
+          }
+        }
+      } catch (err) {
+        if (!superseded()) {
+          showBanner(
+            {
+              kind: "error",
+              text: err instanceof Error ? err.message : String(err),
+            },
+            background,
+          );
+        }
+      } finally {
+        compareRefreshInFlightRef.current = false;
+      }
+    },
+    [loadCompareDetail, showBanner],
   );
 
   const refreshList = useCallback(
@@ -309,11 +453,18 @@ export function AppView() {
         tasksRef.current = sc.tasks;
         setTasks(sc.tasks);
         if (sc.selectedProjectId) {
-          if (sc.selectedProjectId !== selectedProjectIdRef.current) {
+          const projectChanged = sc.selectedProjectId !== selectedProjectIdRef.current;
+          if (projectChanged) {
             setDoneExpandedOverride(null);
           }
           selectedProjectIdRef.current = sc.selectedProjectId;
           setSelectedProjectId(sc.selectedProjectId);
+          if (projectChanged || viewModeRef.current === "compare") {
+            void refreshCompares({
+              forceDetail: viewModeRef.current === "compare",
+              projectId: sc.selectedProjectId,
+            });
+          }
         }
         const { active, done, archived } = splitTasksByLifecycle(sc.tasks);
         const targetId =
@@ -350,7 +501,7 @@ export function AppView() {
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
         setCanMessage(Boolean(app.getHostCapabilities()?.message));
-        await refreshList();
+        await Promise.all([refreshList(), refreshCompares({ forceDetail: false })]);
       } catch (err) {
         showBanner({
           kind: "error",
@@ -364,12 +515,17 @@ export function AppView() {
     return () => {
       appRef.current = null;
     };
-  }, [refreshList, showBanner]);
+  }, [refreshCompares, refreshList, showBanner]);
 
   useEffect(() => {
     if (!connected || !selectedId) return;
     void loadDetail(selectedId);
   }, [connected, selectedId, loadDetail]);
+
+  useEffect(() => {
+    if (!connected || viewMode !== "compare" || !selectedCompareId) return;
+    void loadCompareDetail(selectedCompareId);
+  }, [connected, viewMode, selectedCompareId, loadCompareDetail]);
 
   useEffect(() => {
     setDeleteConfirmTaskId(null);
@@ -400,7 +556,11 @@ export function AppView() {
     }
   }, [detail, tab]);
 
-  const anyRunning = useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
+  const anyRunning = useMemo(
+    () => tasks.some((t) => t.status === "running") || hasActiveCompareWork(compares),
+    [tasks, compares],
+  );
+  const compareActiveCount = useMemo(() => countActiveCompares(compares), [compares]);
   const statusCounts = useMemo(() => {
     const counts = { planning: 0, running: 0, blocked: 0, failed: 0, stopped: 0 };
     for (const t of tasks) {
@@ -426,14 +586,30 @@ export function AppView() {
     const tick = async () => {
       if (cancelled) return;
       if (!document.hidden) {
-        await refreshList({ forceDetail: false, background: true });
+        if (viewModeRef.current === "compare") {
+          await Promise.all([
+            refreshCompares({ forceDetail: true, background: true }),
+            refreshList({ forceDetail: false, background: true }),
+          ]);
+        } else {
+          await Promise.all([
+            refreshList({ forceDetail: false, background: true }),
+            refreshCompares({ forceDetail: false, background: true }),
+          ]);
+        }
       }
       scheduleNext();
     };
 
     const handleVisibilityOrFocus = () => {
       if (cancelled || document.hidden) return;
-      void refreshList({ forceDetail: false, background: true });
+      if (viewModeRef.current === "compare") {
+        void refreshCompares({ forceDetail: true, background: true });
+        void refreshList({ forceDetail: false, background: true });
+      } else {
+        void refreshList({ forceDetail: false, background: true });
+        void refreshCompares({ forceDetail: false, background: true });
+      }
     };
 
     scheduleNext();
@@ -446,7 +622,7 @@ export function AppView() {
       document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener("focus", handleVisibilityOrFocus);
     };
-  }, [connected, anyRunning, refreshList]);
+  }, [connected, anyRunning, refreshCompares, refreshList]);
 
   const filteredTasks = useMemo(() => filterTasksByView(tasks, filter), [tasks, filter]);
   const lifecycle = useMemo(() => splitTasksByLifecycle(tasks), [tasks]);
@@ -488,8 +664,13 @@ export function AppView() {
       setDoneExpandedOverride(null);
       setDeleteConfirmTaskId(null);
       setMobilePane("list");
+      setCompareMobilePane("list");
       const app = appRef.current;
       if (!app) return;
+      void refreshCompares({
+        forceDetail: viewModeRef.current === "compare",
+        projectId: nextProjectId,
+      });
       const requestSeq = ++listRequestSeqRef.current;
       const superseded = () => requestSeq !== listRequestSeqRef.current;
       try {
@@ -537,7 +718,7 @@ export function AppView() {
         }
       }
     },
-    [showBanner],
+    [refreshCompares, showBanner],
   );
 
   const handleStop = async () => {
@@ -706,8 +887,116 @@ export function AppView() {
   }, [showBanner]);
 
   const handleReturnToTasks = () => {
+    viewModeRef.current = "tasks";
     setViewMode("tasks");
     void refreshList({ forceDetail: true });
+  };
+
+  const handleOpenCompare = (targetCompareId?: string) => {
+    viewModeRef.current = "compare";
+    setViewMode("compare");
+    if (targetCompareId) {
+      selectedCompareIdRef.current = targetCompareId;
+      setSelectedCompareId(targetCompareId);
+      setCompareMobilePane("detail");
+    } else {
+      setCompareMobilePane("list");
+    }
+    void refreshCompares({ forceDetail: true });
+  };
+
+  const handleOpenTaskFromCompare = (taskId: string, projectId?: string) => {
+    viewModeRef.current = "tasks";
+    selectedIdRef.current = taskId;
+    setViewMode("tasks");
+    setSelectedId(taskId);
+    setMobilePane("detail");
+    if (projectId && selectedProjectId !== "all" && selectedProjectId !== projectId) {
+      void handleProjectChange(projectId).then(() => loadDetail(taskId));
+      return;
+    }
+    void refreshList({ forceDetail: true });
+    void loadDetail(taskId);
+  };
+
+  const handleSelectCompareWinner = async (params: {
+    compareId: string;
+    winnerTaskId: string;
+    graftNotes?: string;
+  }) => {
+    const app = appRef.current;
+    if (!app) return;
+    setBusyAction(true);
+    showBanner(null);
+    try {
+      const targetProjectId = comparesRef.current.find(
+        (c) => c.compare.compareId === params.compareId,
+      )?.compare.projectId;
+      const res = await app.callServerTool({
+        name: "app_select_compare_winner",
+        arguments: {
+          compareId: params.compareId,
+          winnerTaskId: params.winnerTaskId,
+          ...(params.graftNotes ? { graftNotes: params.graftNotes } : {}),
+          ...(targetProjectId ? { projectId: targetProjectId } : {}),
+        },
+      });
+      if (res.isError) {
+        showBanner({
+          kind: "error",
+          text:
+            res.content.find((c) => c.type === "text")?.text ??
+            "Failed to select comparison winner",
+        });
+      } else {
+        const sc = res.structuredContent as
+          | { agyResume?: AgyCompareResumePayload }
+          | undefined;
+        if (sc?.agyResume) {
+          const agyResumePayload = sc.agyResume;
+          setAgyResumeByCompare((prev) => ({
+            ...prev,
+            [params.compareId]: agyResumePayload,
+          }));
+        }
+        showBanner({
+          kind: "info",
+          text: sc?.agyResume
+            ? `Winner selected (${params.winnerTaskId}). Use "Send to Chat" to run the native AGY graft rework.`
+            : `Winner selected (${params.winnerTaskId}) and losing candidates cleaned up.`,
+        });
+      }
+      await Promise.all([
+        refreshCompares({ forceDetail: true }),
+        refreshList({ forceDetail: true }),
+      ]);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSendCompareGraftToChat = async (entry: CompareEntry, graftNotes: string) => {
+    if (!appRef.current || !canMessage) return;
+    const winner = entry.candidates.find(
+      (c) => c.taskId === entry.compare.winnerTaskId,
+    );
+    if (!winner) return;
+    const msg = buildCompareGraftChatMessage({
+      compareId: entry.compare.compareId,
+      title: entry.compare.title,
+      winnerTaskId: winner.taskId,
+      winnerEngine: winner.engine,
+      winnerModel: winner.model,
+      agyModel: winner.agyModel,
+      winnerWorkdir: winner.workdir,
+      cwd: entry.compare.projectRoot || entry.compare.cwd,
+      branch: winner.branch,
+      graftNotes: graftNotes || entry.compare.graftNotes || "",
+    });
+    await appRef.current.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: msg }],
+    });
   };
 
   const handleOpenSettings = async () => {
@@ -1233,6 +1522,7 @@ export function AppView() {
         activeCount={lifecycle.active.length}
         doneCount={lifecycle.done.length}
         archivedCount={lifecycle.archived.length}
+        compareActiveCount={compareActiveCount}
         projects={projects}
         selectedProjectId={selectedProjectId}
         selectedProjectExists={selectedProjectExists}
@@ -1244,13 +1534,22 @@ export function AppView() {
             handleReturnToTasks();
           }
         }}
+        onOpenCompare={() => {
+          handleOpenCompare();
+        }}
         onOpenSettings={() => {
           if (viewMode !== "settings") {
             void handleOpenSettings();
           }
         }}
         onProjectChange={(id) => void handleProjectChange(id)}
-        onRefresh={() => void (viewMode === "settings" ? loadConfig() : refreshList())}
+        onRefresh={() => {
+          if (viewMode === "settings") {
+            void loadConfig();
+          }
+          void refreshCompares({ forceDetail: viewMode === "compare" });
+          void refreshList({ forceDetail: viewMode === "tasks" });
+        }}
         onDismissBanner={() => showBanner(null)}
       />
 
@@ -1269,6 +1568,25 @@ export function AppView() {
           onUpdateReviewMaxRounds={updateReviewMaxRounds}
           onBackToTasks={handleReturnToTasks}
           onSaveConfig={() => void handleSaveConfig()}
+        />
+      ) : viewMode === "compare" ? (
+        <CompareView
+          compares={compares}
+          selectedCompareId={selectedCompareId}
+          compareDetail={compareDetail}
+          agyResume={selectedCompareId ? (agyResumeByCompare[selectedCompareId] ?? null) : null}
+          busyAction={busyAction}
+          canMessage={canMessage}
+          mobilePane={compareMobilePane}
+          onMobilePaneChange={setCompareMobilePane}
+          onSelectCompare={(compareId) => {
+            selectedCompareIdRef.current = compareId;
+            setSelectedCompareId(compareId);
+            setCompareMobilePane("detail");
+          }}
+          onSelectWinner={(params) => void handleSelectCompareWinner(params)}
+          onSendGraftToChat={(entry, notes) => void handleSendCompareGraftToChat(entry, notes)}
+          onOpenTaskInTasks={handleOpenTaskFromCompare}
         />
       ) : (
         <div
@@ -1347,6 +1665,7 @@ export function AppView() {
                     selectTabManual(nextTab);
                     if (reviewRole) setReviewRoleTab(reviewRole);
                   }}
+                  onOpenCompareGroup={(compareId) => handleOpenCompare(compareId)}
                   onBackToList={() => setMobilePane("list")}
                 />
 

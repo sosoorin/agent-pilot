@@ -1,8 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { assertSafeCompareId } from "./compare.js";
 import { DEFAULT_MAX_REVIEW_ROUNDS } from "./config.js";
 import { assertSafeProjectId, canonicalizeExistingPath, deriveProjectForTask } from "./project.js";
 import type {
+  CompareRecord,
   ProjectIdentity,
   ProjectSummary,
   ReviewGateSummary,
@@ -115,6 +117,18 @@ export class TaskStore {
 
   projectWorktreesRoot(projectId: string): string {
     return path.join(this.projectDir(projectId), "worktrees");
+  }
+
+  projectComparesRoot(projectId: string): string {
+    return path.join(this.projectDir(projectId), "compares");
+  }
+
+  compareJsonPath(compareId: string, projectId: string): string {
+    assertSafeCompareId(compareId);
+    const root = this.projectComparesRoot(projectId);
+    const target = path.join(root, `${compareId}.json`);
+    assertInsideRoot(root, target, `Compare record "${projectId}/${compareId}"`);
+    return target;
   }
 
   projectMetaPath(projectId: string): string {
@@ -390,6 +404,230 @@ export class TaskStore {
 
   unarchiveTask(taskId: string, projectId?: string): TaskRecord {
     return this.archiveTask(taskId, false, projectId);
+  }
+
+  /**
+   * Validates `projects/<projectId>/compares` with `lstatSync` (never following
+   * symlinks). When `create` is true, initializes the directory on demand.
+   */
+  private resolveSafeComparesRoot(
+    projectId: string,
+    options: { create: boolean; throwOnInvalid: boolean },
+  ): string | null {
+    assertSafeProjectId(projectId);
+    const projectDir = this.projectDir(projectId);
+    try {
+      const pStat = fs.lstatSync(projectDir);
+      if (pStat.isSymbolicLink() || !pStat.isDirectory()) {
+        if (options.throwOnInvalid) {
+          throw new Error(`Refusing symlinked or non-directory project directory: ${projectDir}`);
+        }
+        return null;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        if (options.throwOnInvalid) throw err;
+        return null;
+      }
+      if (!options.create) return null;
+    }
+
+    const root = this.projectComparesRoot(projectId);
+    try {
+      const stat = fs.lstatSync(root);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        if (options.throwOnInvalid) {
+          throw new Error(`Refusing symlinked or non-directory compares directory: ${root}`);
+        }
+        return null;
+      }
+      return root;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        if (options.throwOnInvalid) throw err;
+        return null;
+      }
+      if (!options.create) return null;
+    }
+    fs.mkdirSync(root, { recursive: true });
+    const createdStat = fs.lstatSync(root);
+    if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+      throw new Error(`Refusing symlinked or non-directory compares directory: ${root}`);
+    }
+    return root;
+  }
+
+  /**
+   * Reads and validates one `<compareId>.json` without following symlinks.
+   * Fails closed (null) on symlinks, non-regular files, invalid IDs, or
+   * tampered `projectId` metadata.
+   */
+  private readCompareJson(target: string, expectedProjectId: string): CompareRecord | null {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(target);
+    } catch {
+      return null;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return null;
+    }
+    try {
+      const record = JSON.parse(fs.readFileSync(target, "utf8")) as CompareRecord;
+      if (!record || typeof record !== "object") return null;
+      assertSafeCompareId(record.compareId);
+      if (path.basename(target) !== `${record.compareId}.json`) return null;
+      if (typeof record.projectId !== "string" || record.projectId !== expectedProjectId) {
+        return null;
+      }
+      return {
+        ...record,
+        rubric: Array.isArray(record.rubric) ? record.rubric : [],
+        candidateTaskIds: Array.isArray(record.candidateTaskIds) ? record.candidateTaskIds : [],
+        candidateSpecs: Array.isArray(record.candidateSpecs) ? record.candidateSpecs : [],
+        judgeNotes: Array.isArray(record.judgeNotes) ? record.judgeNotes : [],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Atomically persists a compare record under `projects/<projectId>/compares/<compareId>.json`. */
+  saveCompare(record: CompareRecord): void {
+    assertSafeCompareId(record.compareId);
+    assertSafeProjectId(record.projectId);
+    if (!this.getProject(record.projectId)) {
+      this.ensureProject({
+        projectId: record.projectId,
+        projectName: record.projectName,
+        projectRoot: record.projectRoot,
+        isGitRepo: fs.existsSync(path.join(record.projectRoot, ".git")),
+      });
+    }
+    const root = this.resolveSafeComparesRoot(record.projectId, {
+      create: true,
+      throwOnInvalid: true,
+    });
+    if (!root) {
+      throw new Error(`Unable to resolve compares directory for project "${record.projectId}".`);
+    }
+    const target = this.compareJsonPath(record.compareId, record.projectId);
+    try {
+      const stat = fs.lstatSync(target);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error(`Refusing to write through symlinked or non-file compare path: ${target}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+    this.writeJsonAtomic(target, record);
+  }
+
+  /** Loads one compare record by ID (scoped to `projectId` when provided). */
+  getCompare(compareId: string, projectId?: string): CompareRecord | null {
+    assertSafeCompareId(compareId);
+    if (projectId !== undefined) {
+      assertSafeProjectId(projectId);
+      const root = this.resolveSafeComparesRoot(projectId, {
+        create: false,
+        throwOnInvalid: false,
+      });
+      if (!root) return null;
+      const target = this.compareJsonPath(compareId, projectId);
+      return this.readCompareJson(target, projectId);
+    }
+    for (const pid of this.listProjectIds()) {
+      const found = this.getCompare(compareId, pid);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  /** Lists compare records, newest first (scoped to `projectId` when provided). */
+  listCompares(projectId?: string): CompareRecord[] {
+    const out: CompareRecord[] = [];
+    const seen = new Set<string>();
+
+    const collectProject = (pid: string): void => {
+      const root = this.resolveSafeComparesRoot(pid, {
+        create: false,
+        throwOnInvalid: false,
+      });
+      if (!root) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(root, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json")) continue;
+        const compareId = entry.name.slice(0, -".json".length);
+        try {
+          assertSafeCompareId(compareId);
+        } catch {
+          continue;
+        }
+        const target = this.compareJsonPath(compareId, pid);
+        const rec = this.readCompareJson(target, pid);
+        if (!rec || seen.has(rec.compareId)) continue;
+        seen.add(rec.compareId);
+        out.push(rec);
+      }
+    };
+
+    if (projectId !== undefined) {
+      assertSafeProjectId(projectId);
+      collectProject(projectId);
+    } else {
+      for (const pid of this.listProjectIds()) {
+        collectProject(pid);
+      }
+    }
+
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /**
+   * Permanently removes `<compareId>.json` without following symlinks.
+   * Refuses symlinked `compares/` directories and symlinked JSON targets.
+   */
+  deleteCompare(compareId: string, projectId?: string): boolean {
+    assertSafeCompareId(compareId);
+    const deleteInProject = (pid: string): boolean => {
+      const root = this.resolveSafeComparesRoot(pid, {
+        create: false,
+        throwOnInvalid: true,
+      });
+      if (!root) return false;
+      const target = this.compareJsonPath(compareId, pid);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(target);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw err;
+      }
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing to delete a symlinked compare record: ${target}`);
+      }
+      if (!stat.isFile()) {
+        throw new Error(`Refusing to delete non-regular compare record: ${target}`);
+      }
+      fs.unlinkSync(target);
+      return true;
+    };
+
+    if (projectId !== undefined) {
+      assertSafeProjectId(projectId);
+      return deleteInProject(projectId);
+    }
+    for (const pid of this.listProjectIds()) {
+      if (deleteInProject(pid)) return true;
+    }
+    return false;
   }
 
   /**

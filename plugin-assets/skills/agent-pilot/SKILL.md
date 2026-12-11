@@ -13,7 +13,7 @@ description: >
 - **1 Task = 1 Card**: Single card for `Plan -> Plan Review -> User Approval -> Implement -> PMQA -> Security -> Merge`. Attach
   sub-stages (`pmqa`, `security`, `plan`, `plan_review`, `research`) via `pilot_run_stage`; never `pilot_dispatch` without `taskId`.
 - **Project Isolation (`cwd`)**: Canonical **main worktree root** (`git worktree list --porcelain`). Non-empty `cwd` required on all
-  17 `pilot_*` task tools; only `pilot_console`, `app_*`, `pilot_list_engines`, `pilot_config_*` take optional `cwd`/`projectId`.
+  20 `pilot_*` task/compare tools; only `pilot_console`, `app_*`, `pilot_list_engines`, `pilot_config_*` take optional `cwd`/`projectId`.
 - **Worktree & Language**: Write tasks (`code`/`custom`) require `agent-pilot/<taskId>` across all engines incl. `agy` (`worktree: false`
   rejected). Reply in user's language; write briefs, prompts, contracts, and rework notes in **English**. Never let workers self-accept.
 
@@ -32,6 +32,7 @@ description: >
 | Direct scoped (`auto` + `small`, or `skip`) | `pilot_dispatch(cwd, title, tier, goal, ...)` | Mandatory worktree |
 | Standalone exploration / audit | `pilot_dispatch(toolProfile: "read_only", tier: "research")` | In-place read-only |
 | Attached stage (`pmqa`/`security`/`plan`/`plan_review`/`research`) | `pilot_run_stage(taskId, cwd, stage, prompt)` | Parent card run |
+| Cross-engine bake-off (2–4 candidates) | `pilot_compare` -> `pilot_compare_status` -> `pilot_select_winner` | Isolated worktrees + rubric |
 | Host `agy` settlement / Live UI | `pilot_update_task(taskId, cwd, ...)` / `pilot_console` | Status + `model` / UI |
 
 ## Step 1: Discover Engines & Stage Routing
@@ -117,3 +118,17 @@ description: >
    (opt-in `push`/`createPr`; never force-push). Report changed files, exact verification commands/exit codes/test counts, concrete behavioral
    evidence (for `evidenceRequirement` / `perf` / `bug`), reviewer engine/model per role/round, per-role verdicts, `N/A` reasons, and all
    `reviewGate.unresolvedItems` (incl. advisory & `waived`/`deferred`).
+
+## Cross-Engine Bake-Off (`pilot_compare`)
+
+1. **Launch (`pilot_compare`)**: Fan out 2–4 isolated `toolProfile: "code"` worktrees across configured engines/models (`pi`, `claude`, `codex`, `agy`)
+   with 3–6 evaluation rubric criteria (defaults to 4). Stage 0 Plan Gate still applies: `plan.policy === "required"` or `"auto"` with any `tier: "large"`
+   (the default) requires an approved same-project `planTaskId` (clones the frozen `PlanRecord` onto every candidate and settles `sourcePlanTask` once
+   all launches succeed; rejects `taskKind: "research"` and tier downgrades). Returns `{ compare, candidates, agyCandidates }` immediately (`wait: false`);
+   execute any `agyCandidates` in each candidate's `workdir` via `invoke_subagent` + `pilot_update_task`.
+2. **Inspect & Judge (`pilot_compare_status`)**: Inspect live diff stats, `forbiddenViolations`, `finalResponsePreview`, and optional unified patches
+   (`includePatches: true`), record `judgeNote` entries, or abort an unselected bake-off via `cancel: true`.
+3. **Select Winner & Graft (`pilot_select_winner`)**: Promote one non-running candidate into `Commit -> PMQA -> Security -> Merge`; stops running
+   losers, captures sanitized `loserSummaries`, and cleans/archives loser worktrees (`cleanupLosers`/`archiveLosers`, default `true`). Optional
+   `graftNotes` runs non-blocking rework (`wait: false`) on the winning session (returning `agyResume` if `agy`). Settle any `agy` graft run, then
+   complete Step 4 (`pilot_commit`) -> Step 5 (`PMQA` + `Security`) -> Step 6 (`pilot_merge`) on the winning task card.

@@ -126,6 +126,9 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       "pilot_config_set",
       "pilot_commit",
       "pilot_merge",
+      "pilot_compare",
+      "pilot_compare_status",
+      "pilot_select_winner",
       "pilot_console",
       "app_list_tasks",
       "app_get_task_detail",
@@ -140,12 +143,15 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       "app_archive_completed",
       "app_approve_plan",
       "app_delete_task",
+      "app_list_compares",
+      "app_get_compare_detail",
+      "app_select_compare_winner",
     ]) {
       assert.ok(names.includes(expected), `Missing tool: ${expected}`);
     }
-    assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 21);
+    assert.equal(names.filter((n) => n.startsWith("pilot_")).length, 24);
     assert.equal(names.includes("pilot_record_review"), false);
-    assert.equal(names.filter((n) => n.startsWith("app_")).length, 13);
+    assert.equal(names.filter((n) => n.startsWith("app_")).length, 16);
 
     // Every model-facing pilot_* task tool REQUIRES a non-empty cwd.
     for (const [tool, args] of [
@@ -176,6 +182,22 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
       ["pilot_commit", { taskId: seededTaskId, message: "m" }],
       ["pilot_merge", { taskId: seededTaskId }],
       ["pilot_cleanup", { taskId: seededTaskId }],
+      [
+        "pilot_compare",
+        {
+          title: "Missing cwd",
+          goal: "Goal",
+          candidates: [
+            { engine: "agy", tier: "small" },
+            { engine: "agy", tier: "small" },
+          ],
+        },
+      ],
+      ["pilot_compare_status", {}],
+      [
+        "pilot_select_winner",
+        { compareId: "20261211-cmp-missing-0001", winnerTaskId: seededTaskId },
+      ],
     ] as Array<[string, Record<string, unknown>]>) {
       const res = await client.callTool({ name: tool, arguments: args });
       assert.equal(res.isError, true, `${tool} must reject a missing cwd`);
@@ -1543,6 +1565,334 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
         arguments: { cwd: planRepoDir, taskId: planTaskId },
       });
       assert.equal(stopPromoted.isError, undefined);
+
+      // --- Cross-Engine Compare MCP Wire Smoke, Scoping & Traversal Checks ---
+      const missingCompareIdNote = await client.callTool({
+        name: "pilot_compare_status",
+        arguments: {
+          cwd: planRepoDir,
+          judgeNote: { note: "Missing compareId must reject" },
+        },
+      });
+      assert.equal(missingCompareIdNote.isError, true);
+      assert.match(textOf(missingCompareIdNote), /compareId is required/i);
+
+      const missingCompareIdCancel = await client.callTool({
+        name: "pilot_compare_status",
+        arguments: {
+          cwd: planRepoDir,
+          cancel: true,
+        },
+      });
+      assert.equal(missingCompareIdCancel.isError, true);
+      assert.match(textOf(missingCompareIdCancel), /compareId is required/i);
+
+      const compareCreate = await client.callTool({
+        name: "pilot_compare",
+        arguments: {
+          cwd: planRepoDir,
+          title: "MCP Bake-Off Wire Test",
+          goal: "Update README.md cleanly",
+          allowedFiles: ["README.md"],
+          candidates: [
+            { engine: "agy", tier: "small", agyModel: "pro" },
+            { engine: "agy", tier: "small", agyModel: "flash" },
+          ],
+        },
+      });
+      assert.equal(compareCreate.isError, undefined);
+      const comparePayload = compareCreate.structuredContent as {
+        compare?: { compareId: string; status: string };
+        candidates?: Array<{ taskId: string; workdir: string }>;
+        agyCandidates?: Array<{ taskId: string; agyExecution: { stage: string } }>;
+      };
+      const compareId = comparePayload.compare?.compareId ?? "";
+      assert.ok(compareId);
+      assert.equal(comparePayload.compare?.status, "running");
+      assert.equal(comparePayload.candidates?.length, 2);
+      assert.equal(comparePayload.agyCandidates?.length, 2);
+
+      const cand1 = comparePayload.candidates![0]!;
+      const cand2 = comparePayload.candidates![1]!;
+      fs.writeFileSync(path.join(cand1.workdir, "README.md"), "# Plan Smoke\n\nCandidate 1.\n", "utf8");
+      fs.writeFileSync(path.join(cand2.workdir, "README.md"), "# Plan Smoke\n\nCandidate 2.\n", "utf8");
+
+      for (const cand of [cand1, cand2]) {
+        const settled = await client.callTool({
+          name: "pilot_update_task",
+          arguments: {
+            cwd: planRepoDir,
+            taskId: cand.taskId,
+            status: "completed",
+            summary: `Settled ${cand.taskId}`,
+          },
+        });
+        assert.equal(settled.isError, undefined);
+      }
+
+      // Cross-project and path-traversal compareId rejections across pilot_* and app_* tools.
+      const crossCompareStatus = await client.callTool({
+        name: "pilot_compare_status",
+        arguments: { cwd: otherProjectDir, compareId },
+      });
+      assert.equal(crossCompareStatus.isError, true);
+      assert.match(textOf(crossCompareStatus), /does not belong to project/);
+      assert.equal(textOf(crossCompareStatus).includes(planRepoDir), false);
+
+      const crossSelectWinner = await client.callTool({
+        name: "pilot_select_winner",
+        arguments: { cwd: otherProjectDir, compareId, winnerTaskId: cand1.taskId },
+      });
+      assert.equal(crossSelectWinner.isError, true);
+      assert.match(textOf(crossSelectWinner), /does not belong to project/);
+
+      const traversalStatus = await client.callTool({
+        name: "pilot_compare_status",
+        arguments: { cwd: planRepoDir, compareId: "../escape" },
+      });
+      assert.equal(traversalStatus.isError, true);
+      assert.match(textOf(traversalStatus), /Invalid compareId/);
+
+      const appCrossDetailCmp = await client.callTool({
+        name: "app_get_compare_detail",
+        arguments: { compareId, projectId: otherIdentity.projectId },
+      });
+      assert.equal(appCrossDetailCmp.isError, true);
+      assert.match(textOf(appCrossDetailCmp), /does not belong to project/);
+
+      const appTraversalCmp = await client.callTool({
+        name: "app_get_compare_detail",
+        arguments: { compareId: "../escape", projectId: planIdentity.projectId },
+      });
+      assert.equal(appTraversalCmp.isError, true);
+      assert.match(textOf(appTraversalCmp), /Invalid compareId/);
+
+      // Live inspect with patches + judgeNote.
+      const inspectCmp = await client.callTool({
+        name: "pilot_compare_status",
+        arguments: {
+          cwd: planRepoDir,
+          compareId,
+          includePatches: true,
+          judgeNote: {
+            note: "Candidate 1 has cleaner phrasing",
+            criterion: "Scope & Code Quality",
+            candidateTaskId: cand1.taskId,
+          },
+        },
+      });
+      assert.equal(inspectCmp.isError, undefined);
+      const inspectPayload = inspectCmp.structuredContent as {
+        compare?: { status: string; judgeNotes: unknown[] };
+        candidates?: Array<{ taskId: string; changedFiles: number; patch?: string }>;
+      };
+      assert.equal(inspectPayload.compare?.status, "ready");
+      assert.equal(inspectPayload.compare?.judgeNotes.length, 1);
+      assert.equal(inspectPayload.candidates?.[0]?.changedFiles, 1);
+      assert.match(inspectPayload.candidates?.[0]?.patch ?? "", /\+Candidate 1\./);
+
+      const appListCmp = await client.callTool({
+        name: "app_list_compares",
+        arguments: { projectId: planIdentity.projectId },
+      });
+      assert.equal(appListCmp.isError, undefined);
+      assert.equal(
+        (appListCmp.structuredContent as { compares?: Array<{ compare: { compareId: string } }> })
+          .compares?.length,
+        1,
+      );
+
+      const appDetailCmp = await client.callTool({
+        name: "app_get_compare_detail",
+        arguments: { compareId, includePatches: true, projectId: planIdentity.projectId },
+      });
+      assert.equal(appDetailCmp.isError, undefined);
+      assert.match(
+        (appDetailCmp.structuredContent as { candidates?: Array<{ patch?: string }> })
+          .candidates?.[0]?.patch ?? "",
+        /\+Candidate 1\./,
+      );
+
+      // Select AGY winner with graftNotes via app_select_compare_winner -> returns agyResume.
+      const appSelectWin = await client.callTool({
+        name: "app_select_compare_winner",
+        arguments: {
+          compareId,
+          winnerTaskId: cand1.taskId,
+          graftNotes: "Include Candidate 2 polish",
+          projectId: planIdentity.projectId,
+        },
+      });
+      assert.equal(appSelectWin.isError, undefined);
+      const selectPayload = appSelectWin.structuredContent as {
+        compare?: { status: string; winnerTaskId?: string };
+        winner?: { taskId: string; compareGroupId?: string; compareRole?: string };
+        cleanedLoserIds?: string[];
+        archivedLoserIds?: string[];
+        agyResume?: { taskId: string; prompt: string };
+      };
+      assert.equal(selectPayload.compare?.status, "selected");
+      assert.equal(selectPayload.compare?.winnerTaskId, cand1.taskId);
+      assert.equal(selectPayload.winner?.compareGroupId, compareId);
+      assert.equal(selectPayload.winner?.compareRole, "winner");
+      assert.deepEqual(selectPayload.cleanedLoserIds, [cand2.taskId]);
+      assert.deepEqual(selectPayload.archivedLoserIds, [cand2.taskId]);
+      assert.equal(selectPayload.agyResume?.taskId, cand1.taskId);
+
+      // Cancel after winner selection must fail closed.
+      const cancelAfterWin = await client.callTool({
+        name: "pilot_compare_status",
+        arguments: { cwd: planRepoDir, compareId, cancel: true },
+      });
+      assert.equal(cancelAfterWin.isError, true);
+      assert.match(textOf(cancelAfterWin), /winner .* has already been selected/i);
+
+      // Second compare: top-level tier: "small" + tierReason succeeds under plan.policy: "auto" without planTaskId,
+      // persists tierReason on candidate TaskRecords + brief.md, and cancel: true stops running candidates cleanly.
+      const invalidTopTier = await client.callTool({
+        name: "pilot_compare",
+        arguments: {
+          cwd: planRepoDir,
+          title: "Invalid top-level tier",
+          goal: "Should fail schema validation",
+          tier: "research",
+          candidates: [{ engine: "agy" }, { engine: "agy" }],
+        },
+      });
+      assert.equal(invalidTopTier.isError, true);
+
+      const blankTierReason = await client.callTool({
+        name: "pilot_compare",
+        arguments: {
+          cwd: planRepoDir,
+          title: "Blank tierReason",
+          goal: "Should fail schema validation",
+          tier: "small",
+          tierReason: "   ",
+          candidates: [{ engine: "agy" }, { engine: "agy" }],
+        },
+      });
+      assert.equal(blankTierReason.isError, true);
+
+      const compareToCancel = await client.callTool({
+        name: "pilot_compare",
+        arguments: {
+          cwd: planRepoDir,
+          title: "Cancelable Bake-Off",
+          goal: "Will be cancelled",
+          tier: "small",
+          tierReason: "Small localized README update",
+          candidates: [{ engine: "agy" }, { engine: "agy", agyModel: "flash" }],
+        },
+      });
+      assert.equal(compareToCancel.isError, undefined);
+      const cancelPayload = compareToCancel.structuredContent as {
+        compare?: { compareId: string };
+        candidates?: Array<{ taskId: string }>;
+        agyCandidates?: Array<{ taskId: string; brief: string }>;
+      };
+      const cancelId = cancelPayload.compare?.compareId ?? "";
+      assert.ok(cancelId);
+      assert.equal(cancelPayload.agyCandidates?.length, 2);
+      for (const agyCand of cancelPayload.agyCandidates ?? []) {
+        assert.match(agyCand.brief, /\*\*Tier:\*\* `small`/);
+        assert.match(agyCand.brief, /\*\*Tier Reason:\*\* Small localized README update/);
+        const candDetail = await client.callTool({
+          name: "app_get_task_detail",
+          arguments: { taskId: agyCand.taskId, projectId: planIdentity.projectId },
+        });
+        assert.equal(candDetail.isError, undefined);
+        const candDetailPayload = candDetail.structuredContent as {
+          task?: { modelTier?: string; tierReason?: string };
+          brief?: string;
+        };
+        assert.equal(candDetailPayload.task?.modelTier, "small");
+        assert.equal(candDetailPayload.task?.tierReason, "Small localized README update");
+        assert.match(candDetailPayload.brief ?? "", /\*\*Tier:\*\* `small`/);
+        assert.match(candDetailPayload.brief ?? "", /\*\*Tier Reason:\*\* Small localized README update/);
+      }
+
+      const cancelRes = await client.callTool({
+        name: "pilot_compare_status",
+        arguments: {
+          cwd: planRepoDir,
+          compareId: cancelId,
+          cancel: true,
+          cancelReason: "Aborted in MCP smoke",
+        },
+      });
+      assert.equal(cancelRes.isError, undefined);
+      const cancelResPayload = cancelRes.structuredContent as {
+        compare?: { status: string; cancelReason?: string };
+        candidates?: Array<{ status: string }>;
+      };
+      assert.equal(cancelResPayload.compare?.status, "cancelled");
+      assert.equal(cancelResPayload.compare?.cancelReason, "Aborted in MCP smoke");
+      assert.ok(cancelResPayload.candidates?.every((c) => c.status === "stopped"));
+
+      // Approved "large" planTaskId rejects top-level tier: "small" downgrade over MCP wire.
+      const largeComparePlan = await client.callTool({
+        name: "pilot_plan",
+        arguments: {
+          cwd: planRepoDir,
+          title: "Large Compare Plan Gate",
+          goal: "Verify top-level tier cannot downgrade large plan",
+          taskKind: "feature",
+        },
+      });
+      assert.equal(largeComparePlan.isError, undefined);
+      const largeComparePlanId =
+        (largeComparePlan.structuredContent as { task?: { taskId: string } }).task?.taskId ?? "";
+      assert.ok(largeComparePlanId);
+
+      const recLargeCmpPlan = await client.callTool({
+        name: "pilot_record_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: largeComparePlanId,
+          summary: "Large README contract",
+          recommendedTier: "large",
+          tierReason: "Requires full review",
+          steps: [{ title: "Step 1", description: "Edit README.md", files: ["README.md"] }],
+          allowedFiles: ["README.md"],
+          contract: "Keep README valid",
+          acceptanceCriteria: ["README updated"],
+        },
+      });
+      assert.equal(recLargeCmpPlan.isError, undefined);
+
+      const revLargeCmpPlan = await client.callTool({
+        name: "pilot_record_plan_review",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: largeComparePlanId,
+          verdict: "PASS",
+          summary: "Large compare plan reviewed",
+        },
+      });
+      assert.equal(revLargeCmpPlan.isError, undefined);
+
+      const appLargeCmpPlan = await client.callTool({
+        name: "pilot_approve_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: largeComparePlanId,
+          decision: "approve",
+        },
+      });
+      assert.equal(appLargeCmpPlan.isError, undefined);
+
+      const downgradeTopTier = await client.callTool({
+        name: "pilot_compare",
+        arguments: {
+          cwd: planRepoDir,
+          planTaskId: largeComparePlanId,
+          tier: "small",
+          candidates: [{ engine: "agy" }, { engine: "agy" }],
+        },
+      });
+      assert.equal(downgradeTopTier.isError, true);
+      assert.match(textOf(downgradeTopTier), /Cannot downgrade approved Plan v1/);
 
       // --- perf taskKind & evidenceRequirement wire checks across pilot_plan, pilot_record_plan, and pilot_dispatch ---
       const perfPlanCall = await client.callTool({

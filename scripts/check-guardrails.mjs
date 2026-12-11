@@ -140,7 +140,8 @@ const ALLOWED_SRC_IMPORTS = new Map([
   ["src/project.ts", ["src/types.ts", "src/git.ts"]],
   ["src/review-gate.ts", ["src/types.ts", "src/config.ts"]],
   ["src/plan-gate.ts", ["src/types.ts", "src/config.ts", "src/blocked.ts"]],
-  ["src/store.ts", ["src/types.ts", "src/config.ts", "src/project.ts"]],
+  ["src/compare.ts", ["src/types.ts", "src/blocked.ts"]],
+  ["src/store.ts", ["src/types.ts", "src/config.ts", "src/project.ts", "src/compare.ts"]],
   [
     "src/runner.ts",
     [
@@ -155,9 +156,13 @@ const ALLOWED_SRC_IMPORTS = new Map([
       "src/adapters/types.ts",
       "src/blocked.ts",
       "src/review-gate.ts",
+      "src/compare.ts",
     ],
   ],
-  ["src/server.ts", ["src/types.ts", "src/config.ts", "src/project.ts", "src/runner.ts"]],
+  [
+    "src/server.ts",
+    ["src/types.ts", "src/config.ts", "src/project.ts", "src/runner.ts", "src/compare.ts"],
+  ],
   ["src/index.ts", ["src/runner.ts", "src/server.ts", "src/store.ts"]],
 ]);
 

@@ -13,7 +13,7 @@ All `pilot_*` **task** tools below require a non-empty `cwd` and are strictly pr
 | `pilot_list_engines` | Inspect `pi`, `claude`, `codex`, and `agy`: install state, version, capabilities, models/tiers |
 | `pilot_config_get` | Inspect effective per-stage routing (global + project overlay) and available engines/models |
 | `pilot_config_set` | Update and persist global stage routing, models, effort, and execution defaults |
-| `pilot_console` | Open the interactive Agent Pilot desktop console (Project Switcher, `All Projects` view, **Config** view) |
+| `pilot_console` | Open the interactive Agent Pilot desktop console (Project Switcher, `All Projects` view, **Compare** view, **Config** view) |
 
 ## Stage 0 Contract Gate
 
@@ -51,3 +51,13 @@ All `pilot_*` **task** tools below require a non-empty `cwd` and are strictly pr
 | --- | --- |
 | `pilot_record_pmqa(cwd, taskId, ...)` | Record a Stage 1 `PMQA` round (`PASS` / `FAIL` / `N/A`) with `securitySurface` / `securitySurfaceReason`, `reviewerEngine` / `reviewerModel`, optional `runNumber`, findings and dispositions (auto-settles any open matching `agy` `pmqa` stage run); returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.pmqa` |
 | `pilot_record_security(cwd, taskId, ...)` | Record a Stage 2 `Security` round (`PASS` / `FAIL` / `N/A`) with `reviewerEngine` / `reviewerModel`, optional `runNumber`, findings and dispositions (auto-settles any open matching `agy` `security` stage run); returns `{ task, circuitBreakerHit, reviewGate, roleGate }` where `roleGate` is `reviewGate.security` |
+
+## Cross-Engine Compare (Bake-Off)
+
+All compare tools below require a non-empty `cwd` and enforce project isolation.
+
+| Tool | Purpose |
+| --- | --- |
+| `pilot_compare(cwd, candidates, title?, planTaskId?, tier?, tierReason?, rubric?, ...)` | Fan out 2–4 isolated `toolProfile: "code"` worktree tasks across configured engines/models with a shared contract and 3–6 evaluation rubric criteria. Optional top-level `tier` (`"small"` \| `"large"`, fallback when a candidate omits `tier`) and `tierReason` (max 300 chars, persisted onto candidate `TaskRecord`s and `brief.md`). Respects Stage 0 Plan Gate (`planTaskId` required when `plan.policy === "required"` or `"auto"` with any resolved candidate `tier: "large"`), clones frozen `PlanRecord` on promotion, and returns `{ compare, candidates, agyCandidates }` (`wait: false` by default) |
+| `pilot_compare_status(cwd, compareId?, includePatches?, judgeNote?, cancel?, cancelReason?)` | List project comparisons or inspect one comparison's live diff stats, `forbiddenViolations`, `finalResponsePreview`, and optional unified patches; also records `judgeNote` entries or cancels running candidates (`cancel: true`, rejected after winner selection) |
+| `pilot_select_winner(cwd, compareId, winnerTaskId, graftNotes?, cleanupLosers?, archiveLosers?)` | Promote one settled winning candidate into `Commit -> PMQA -> Security -> Merge`, stopping running losers, capturing sanitized `loserSummaries`, and cleaning/archiving loser worktrees/cards. Optional `graftNotes` launches non-blocking rework (`wait: false`) and returns `agyResume` when the winner is `agy` |

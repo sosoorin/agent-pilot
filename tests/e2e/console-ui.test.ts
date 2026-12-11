@@ -263,10 +263,54 @@ test("E2E Console UI renders real MCP server data, approves plan, saves config, 
     }),
   );
 
+  // Seed Task C1/C2: Cross-engine bake-off with real worktree diffs for Compare view E2E
+  const cmpCreate = parseJsonTool(
+    await client.callTool({
+      name: "pilot_compare",
+      arguments: {
+        cwd: repoDir,
+        title: "Bake-Off Version Strategy",
+        goal: "Update version in src/app.ts across two candidates",
+        allowedFiles: ["src/app.ts"],
+        candidates: [
+          { engine: "agy", tier: "small", agyModel: "pro" },
+          { engine: "agy", tier: "small", agyModel: "flash" },
+        ],
+      },
+    }),
+  );
+  const compareId = (cmpCreate.compare as { compareId: string }).compareId;
+  const cmpCandidates = cmpCreate.candidates as Array<{ taskId: string; workdir: string }>;
+  const cmpCand1 = cmpCandidates[0]!;
+  const cmpCand2 = cmpCandidates[1]!;
+
+  fs.writeFileSync(path.join(cmpCand1.workdir, "src", "app.ts"), "export const version = 10;\n", "utf8");
+  fs.writeFileSync(
+    path.join(cmpCand2.workdir, "src", "app.ts"),
+    "export const version = 20;\n// fallback note\n",
+    "utf8",
+  );
+  for (const [idx, cand] of [cmpCand1, cmpCand2].entries()) {
+    parseJsonTool(
+      await client.callTool({
+        name: "pilot_update_task",
+        arguments: {
+          taskId: cand.taskId,
+          cwd: repoDir,
+          status: "completed",
+          model: idx === 0 ? "pro" : "flash",
+          summary: `Candidate ${idx + 1} updated version`,
+          finalResponse: `Candidate ${idx + 1} completed cleanly.`,
+        },
+      }),
+    );
+  }
+
   // Launch headless local Chrome and mount dist/console.html via virtual origin (no TCP port)
   const consoleHtml = fs.readFileSync(UI_HTML, "utf8");
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
+  const recordedMessages: Array<{ role?: string; content?: Array<{ type: string; text?: string }> }> = [];
 
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
@@ -279,7 +323,12 @@ test("E2E Console UI renders real MCP server data, approves plan, saves config, 
   await page.exposeFunction("__mcpCallTool", async (name: string, args: Record<string, unknown>) => {
     return await client.callTool({ name, arguments: args });
   });
-  await page.exposeFunction("__mcpRecordMessage", async () => {});
+  await page.exposeFunction(
+    "__mcpRecordMessage",
+    async (msg: { role?: string; content?: Array<{ type: string; text?: string }> }) => {
+      recordedMessages.push(msg);
+    },
+  );
 
   await page.route("http://agent-pilot.e2e/**", async (route) => {
     const reqUrl = new URL(route.request().url());
@@ -344,7 +393,7 @@ test("E2E Console UI renders real MCP server data, approves plan, saves config, 
 
   await frame.getByRole("button", { name: "Back to Tasks" }).click();
 
-  // Desktop horizontal overflow check
+  // Desktop horizontal overflow check (Tasks view)
   const desktopOverflow = await frame.locator("html").evaluate((el) => ({
     scrollWidth: el.scrollWidth,
     clientWidth: el.clientWidth,
@@ -354,9 +403,109 @@ test("E2E Console UI renders real MCP server data, approves plan, saves config, 
     `Desktop horizontal overflow: scrollWidth=${desktopOverflow.scrollWidth} > clientWidth=${desktopOverflow.clientWidth}`,
   );
 
-  // 5. Narrow Side-Pane viewport (420x800): verify zero horizontal overflow & mobile navigation
+  // 5. Open Compare view, inspect diffs, select winner with graftNotes, send AGY graft to chat, and verify desktop + mobile layout
+  const compareTab = frame.locator("button.primary-tab", { hasText: "Compare" });
+  await compareTab.locator(".primary-tab-badge").waitFor({ state: "visible", timeout: 5000 });
+  assert.equal(await compareTab.locator(".primary-tab-badge").textContent(), "1");
+  await compareTab.click();
+
+  await frame
+    .locator(".compare-queue-pane")
+    .getByText("Bake-Off Version Strategy")
+    .waitFor({ state: "visible", timeout: 5000 });
+  await frame
+    .locator(".compare-queue-pane")
+    .getByText("Bake-Off Version Strategy")
+    .click();
+
+  await frame.getByText(/Evaluation Rubric/).waitFor({ state: "visible", timeout: 5000 });
+  const firstCandidateCard = frame.locator(".compare-candidate-card").first();
+  await firstCandidateCard.getByText(/Diff Preview/).click();
+  await firstCandidateCard.getByText("export const version = 10;").waitFor({ state: "visible", timeout: 5000 });
+
+  const compareDesktopOverflow = await frame.locator("html").evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  assert.ok(
+    compareDesktopOverflow.scrollWidth <= compareDesktopOverflow.clientWidth + 2,
+    `Compare desktop horizontal overflow: scrollWidth=${compareDesktopOverflow.scrollWidth} > clientWidth=${compareDesktopOverflow.clientWidth}`,
+  );
+
+  await frame.locator("#compare-winner-select").selectOption(cmpCand1.taskId);
+  await frame.locator("#compare-graft-notes").fill("Adopt fallback comment convention from candidate 2");
+  await frame.getByRole("button", { name: "Select Winner" }).click();
+
+  await frame
+    .locator(".compare-winner-banner")
+    .getByText(cmpCand1.taskId)
+    .waitFor({ state: "visible", timeout: 5000 });
+  await frame
+    .locator(".compare-winner-banner")
+    .getByText("Adopt fallback comment convention from candidate 2")
+    .waitFor({ state: "visible", timeout: 5000 });
+
+  const compareSendBtn = frame.locator(".compare-detail-header").getByRole("button", { name: "Send to Chat" });
+  await compareSendBtn.waitFor({ state: "visible", timeout: 5000 });
+  await compareSendBtn.click();
+  const msgDeadline = Date.now() + 3000;
+  while (recordedMessages.length === 0 && Date.now() < msgDeadline) {
+    await page.waitForTimeout(25);
+  }
+  assert.equal(recordedMessages.length, 1);
+  const sentText = recordedMessages[0]?.content?.[0]?.text ?? "";
+  assert.match(sentText, new RegExp(cmpCand1.taskId));
+  assert.match(sentText, /pilot_update_task/);
+  assert.match(sentText, /pilot_commit/);
+
+  const cmpAfterRes = parseJsonTool(
+    await client.callTool({
+      name: "pilot_compare_status",
+      arguments: { cwd: repoDir, compareId },
+    }),
+  );
+  assert.equal((cmpAfterRes.compare as { status: string }).status, "selected");
+  assert.equal((cmpAfterRes.compare as { winnerTaskId: string }).winnerTaskId, cmpCand1.taskId);
+
+  // 6. Narrow Side-Pane viewport (420x800): verify Compare mobile + Tasks mobile zero horizontal overflow
   await page.setViewportSize({ width: 420, height: 800 });
   await page.waitForTimeout(150);
+
+  const compareMobileDetailOverflow = await frame.locator("html").evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  assert.ok(
+    compareMobileDetailOverflow.scrollWidth <= compareMobileDetailOverflow.clientWidth + 2,
+    `Compare detail mobile (420px) horizontal overflow: scrollWidth=${compareMobileDetailOverflow.scrollWidth} > clientWidth=${compareMobileDetailOverflow.clientWidth}`,
+  );
+
+  const compareBackBtn = frame.getByRole("button", { name: "Back to comparisons list" });
+  await compareBackBtn.waitFor({ state: "visible", timeout: 5000 });
+  await compareBackBtn.click();
+  await frame
+    .locator(".compare-queue-pane")
+    .getByText("Bake-Off Version Strategy")
+    .waitFor({ state: "visible", timeout: 5000 });
+
+  const compareMobileListOverflow = await frame.locator("html").evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  assert.ok(
+    compareMobileListOverflow.scrollWidth <= compareMobileListOverflow.clientWidth + 2,
+    `Compare list mobile (420px) horizontal overflow: scrollWidth=${compareMobileListOverflow.scrollWidth} > clientWidth=${compareMobileListOverflow.clientWidth}`,
+  );
+
+  await frame
+    .locator(".compare-queue-pane")
+    .getByText("Bake-Off Version Strategy")
+    .click();
+  await frame.getByRole("button", { name: "Open Winner in Tasks" }).click();
+  await frame
+    .locator(".detail-header")
+    .getByText(compareId)
+    .waitFor({ state: "visible", timeout: 5000 });
 
   const mobileOverflow = await frame.locator("html").evaluate((el) => ({
     scrollWidth: el.scrollWidth,

@@ -1,3 +1,4 @@
+import { compareRoleBadge } from "../compare-helpers";
 import {
   doneTaskTrailingLabel,
   formatLiveStageBadge,
@@ -49,6 +50,7 @@ function TaskCard({
 }) {
   const gateBadge = taskGateBadge(t);
   const planBadge = taskPlanBadge(t);
+  const compareBadge = compareRoleBadge(t.compareRole, t.compareGroupId);
   const extraEngines = getAdditionalEngines(t.engine, t.enginesUsed);
   const liveStageLabel =
     t.status === "running" && t.activeStage
@@ -151,6 +153,14 @@ function TaskCard({
           ) : t.worktree ? (
             <span className="badge badge-neutral">worktree</span>
           ) : null}
+          {compareBadge && (
+            <span
+              className={compareBadge.className}
+              title={t.compareGroupId ? `Comparison: ${t.compareGroupId}` : undefined}
+            >
+              {compareBadge.label}
+            </span>
+          )}
           {t.prUrl && <span className="badge badge-neutral">PR</span>}
         </span>
 
@@ -174,6 +184,7 @@ function CompactDoneCard({
   onSelect: (taskId: string) => void;
 }) {
   const relTime = formatRelativeTime(t.updatedAt ?? t.createdAt);
+  const compareBadge = compareRoleBadge(t.compareRole, t.compareGroupId);
   return (
     <button
       type="button"
@@ -192,6 +203,14 @@ function CompactDoneCard({
           {showProjectBadge && t.projectName && (
             <span className="task-done-project" title={t.projectRoot}>
               {t.projectName}
+            </span>
+          )}
+          {compareBadge && (
+            <span
+              className="task-done-tag"
+              title={t.compareGroupId ? `Comparison: ${t.compareGroupId}` : undefined}
+            >
+              {compareBadge.label}
             </span>
           )}
           <span className="task-done-tag">{doneTaskTrailingLabel(t)}</span>

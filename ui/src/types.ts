@@ -33,7 +33,113 @@ export interface BlockedInfo {
 }
 
 export type TabKind = "timeline" | "diff" | "brief" | "plan" | "review";
-export type ViewMode = "tasks" | "settings";
+export type ViewMode = "tasks" | "compare" | "settings";
+
+export type CompareStatus = "running" | "ready" | "selected" | "cancelled";
+export type CompareCandidateRole = "candidate" | "winner" | "loser";
+
+export interface CompareCandidateSpec {
+  engine: ExecutionEngine;
+  model?: string;
+  thinking?: ThinkingLevel;
+  agyModel?: AgyModelTier;
+  tier?: ModelTier;
+}
+
+export interface CompareJudgeNote {
+  recordedAt: string;
+  note: string;
+  criterion?: string;
+  candidateTaskId?: string;
+}
+
+export interface CompareCandidateSummary {
+  taskId: string;
+  role: CompareCandidateRole;
+  engine: ExecutionEngine;
+  model: string;
+  modelTier?: ModelTier;
+  agyModel?: AgyModelTier;
+  thinking?: ThinkingLevel;
+  status: TaskStatus;
+  branch?: string;
+  workdir: string;
+  worktree: boolean;
+  cleanedUpAt?: string;
+  archivedAt?: string;
+  mergedAt?: string;
+  runCount: number;
+  toolCallCount: number;
+  toolErrorCount: number;
+  usage: UsageSummary | null;
+  changedFiles: number;
+  addedLines: number;
+  deletedLines: number;
+  forbiddenViolations: string[];
+  files: ChangedFile[];
+  patch?: string;
+  patchTruncated?: boolean;
+  finalResponsePreview?: string;
+  verificationCommand?: string;
+  lastError?: string;
+  blocked?: BlockedInfo;
+  updatedAt: string;
+  loserSummary?: string;
+}
+
+export interface CompareRecord {
+  compareId: string;
+  title: string;
+  status: CompareStatus;
+  createdAt: string;
+  updatedAt: string;
+  cwd: string;
+  projectId: string;
+  projectName: string;
+  projectRoot: string;
+  baseCommit?: string;
+  baseBranch?: string;
+  sourcePlanTaskId?: string;
+  brief: {
+    goal: string;
+    allowedFiles?: string[];
+    forbiddenFiles?: string[];
+    contract?: string;
+    acceptanceCriteria?: string[];
+    verificationCommand?: string;
+    extraContext?: string;
+    taskKind?: string;
+  };
+  rubric: string[];
+  candidateTaskIds: string[];
+  candidateSpecs: CompareCandidateSpec[];
+  winnerTaskId?: string;
+  selectedAt?: string;
+  graftNotes?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
+  judgeNotes: CompareJudgeNote[];
+  loserSummaries?: Record<string, string>;
+}
+
+export interface CompareEntry {
+  compare: CompareRecord;
+  candidates: CompareCandidateSummary[];
+}
+
+export interface AgyCompareResumePayload {
+  taskId: string;
+  agyExecution: {
+    engine: "agy";
+    stage: RunStage;
+    agyModel: AgyModelTier;
+    model: string;
+    workdir: string;
+    branch?: string;
+    instructions: string;
+  };
+  prompt: string;
+}
 
 export interface ProjectSummary {
   projectId: string;
@@ -217,6 +323,8 @@ export interface TaskSummary {
   overlapWarnings?: string[];
   cleanedUpAt?: string;
   archivedAt?: string;
+  compareGroupId?: string;
+  compareRole?: CompareCandidateRole;
   reviewCount: number;
   pmqaReviewCount?: number;
   securityReviewCount?: number;

@@ -9,6 +9,7 @@ export interface TopBarProps {
   activeCount: number;
   doneCount: number;
   archivedCount: number;
+  compareActiveCount: number;
   projects: ProjectSummary[];
   selectedProjectId: string;
   selectedProjectExists: boolean;
@@ -16,6 +17,7 @@ export interface TopBarProps {
   totalProjectTasks: number;
   banner: BannerState | null;
   onSelectTasks: () => void;
+  onOpenCompare: () => void;
   onOpenSettings: () => void;
   onProjectChange: (projectId: string) => void;
   onRefresh: () => void;
@@ -29,6 +31,7 @@ export function TopBar({
   activeCount,
   doneCount,
   archivedCount,
+  compareActiveCount,
   projects,
   selectedProjectId,
   selectedProjectExists,
@@ -36,6 +39,7 @@ export function TopBar({
   totalProjectTasks,
   banner,
   onSelectTasks,
+  onOpenCompare,
   onOpenSettings,
   onProjectChange,
   onRefresh,
@@ -72,6 +76,17 @@ export function TopBar({
             </button>
             <button
               type="button"
+              className={`primary-tab ${viewMode === "compare" ? "active" : ""}`}
+              aria-current={viewMode === "compare" ? "page" : undefined}
+              onClick={onOpenCompare}
+            >
+              <span>Compare</span>
+              {compareActiveCount > 0 && (
+                <span className="primary-tab-badge">{compareActiveCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
               className={`primary-tab ${viewMode === "settings" ? "active" : ""}`}
               aria-current={viewMode === "settings" ? "page" : undefined}
               onClick={onOpenSettings}
@@ -82,7 +97,7 @@ export function TopBar({
         </div>
 
         <div className="topbar-right">
-          {viewMode === "tasks" && (
+          {viewMode !== "settings" && (
             <label className="project-switcher" htmlFor="project-switcher">
               <span className="filter-label topbar-project-label">Project</span>
               <select

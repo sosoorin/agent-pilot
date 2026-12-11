@@ -10,6 +10,7 @@ import { z } from "zod";
 import {
   AcceptableModelIdSchema,
   AgentPilotConfigPatchSchema,
+  AgyModelTierSchema,
   AttachableStageSchema,
   ExecutionEngineSchema,
   MaxReviewRoundsSchema,
@@ -17,6 +18,12 @@ import {
   RunStageSchema,
   ThinkingLevelSchema,
 } from "./config.js";
+import {
+  MAX_COMPARE_CANDIDATES,
+  MAX_RUBRIC_CRITERIA,
+  MIN_COMPARE_CANDIDATES,
+  MIN_RUBRIC_CRITERIA,
+} from "./compare.js";
 import { assertSafeProjectId } from "./project.js";
 import { buildAgyExecutionContext, type AgentRunner } from "./runner.js";
 import type {
@@ -159,6 +166,8 @@ function summarizeTask(
     overlapWarnings: task.overlapWarnings,
     cleanedUpAt: task.cleanedUpAt,
     archivedAt: task.archivedAt,
+    ...(task.compareGroupId ? { compareGroupId: task.compareGroupId } : {}),
+    ...(task.compareRole ? { compareRole: task.compareRole } : {}),
     reviewCount: task.reviews.length,
     pmqaReviewCount,
     securityReviewCount,
@@ -1426,6 +1435,262 @@ export function createAgentPilotServer(
     },
   );
 
+  // 13b. Cross-engine compare (bake-off) tools
+  server.registerTool(
+    "pilot_compare",
+    {
+      title: "Start Cross-Engine Compare (Bake-Off)",
+      description:
+        "Fan out 2-4 isolated candidate worktree tasks across configured engines/models with a shared contract and 3-6 evaluation rubric criteria. Respects Stage 0 Plan Gate (requires approved `planTaskId` when plan policy is `required`, or `auto` with any resolved candidate tier `large`). Returns `{ compare, candidates, agyCandidates }` immediately by default (`wait: false`).",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        title: z
+          .string()
+          .trim()
+          .min(1)
+          .max(500)
+          .optional()
+          .describe("Short imperative title (required when planTaskId is omitted)."),
+        planTaskId: z
+          .string()
+          .trim()
+          .min(1)
+          .max(512)
+          .optional()
+          .describe(
+            "Optional approved same-project planning task ID from pilot_plan -> Plan Review -> User Approval. Clones the frozen PlanRecord onto each candidate and settles the source plan card after all candidates launch.",
+          ),
+        tier: z
+          .enum(["small", "large"])
+          .optional()
+          .describe(
+            "Optional default candidate tier ('small' | 'large') used when a candidate omits `tier`. Defaults to the approved plan's `recommendedTier` when `planTaskId` is set, or `'large'` otherwise.",
+          ),
+        tierReason: z
+          .string()
+          .trim()
+          .min(1)
+          .max(300)
+          .optional()
+          .describe(
+            "Optional concise (1-sentence, max 300 chars) rationale explaining why this tier was selected.",
+          ),
+        candidates: z
+          .array(
+            z.object({
+              engine: ExecutionEngineSchema,
+              model: AcceptableModelIdSchema.optional(),
+              thinking: ThinkingLevelSchema.optional(),
+              agyModel: AgyModelTierSchema.optional(),
+              tier: z.enum(["small", "large"]).optional(),
+            }),
+          )
+          .min(MIN_COMPARE_CANDIDATES)
+          .max(MAX_COMPARE_CANDIDATES)
+          .describe("2 to 4 candidate engine/model specs to run in parallel worktrees."),
+        rubric: z
+          .array(z.string().trim().min(1).max(500))
+          .min(MIN_RUBRIC_CRITERIA)
+          .max(MAX_RUBRIC_CRITERIA)
+          .optional()
+          .describe("Optional 3-6 evaluation rubric criteria (defaults to standard 4 criteria)."),
+        goal: z
+          .string()
+          .trim()
+          .min(1)
+          .max(16000)
+          .optional()
+          .describe("Shared goal description (required when planTaskId is omitted)."),
+        taskKind: TaskKindSchema.optional().describe(
+          "Task category (default 'feature'; 'research' is rejected for write compares).",
+        ),
+        allowedFiles: z.array(z.string().trim().min(1).max(512)).max(200).optional(),
+        forbiddenFiles: z.array(z.string().trim().min(1).max(512)).max(200).optional(),
+        contract: z.string().trim().min(1).max(16000).optional(),
+        acceptanceCriteria: z.array(z.string().trim().min(1).max(2000)).max(100).optional(),
+        verificationCommand: z.string().trim().max(2000).optional(),
+        evidenceRequirement: EVIDENCE_REQUIREMENT_FIELD,
+        extraContext: z.string().max(32000).optional(),
+        isolateContext: z.boolean().optional(),
+        keepProjectContext: z.boolean().optional(),
+        wait: z
+          .boolean()
+          .optional()
+          .describe("Wait for CLI candidates to settle in parallel (default false)."),
+        waitTimeoutSeconds: z.number().int().min(1).max(1800).optional(),
+        maxRuntimeSeconds: z.number().int().min(10).max(7200).optional(),
+        maxPmqaRounds: MaxReviewRoundsSchema.optional(),
+        maxSecurityRounds: MaxReviewRoundsSchema.optional(),
+        planSkipReason: z.string().trim().max(500).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await runner.createCompare({
+          cwd: args.cwd,
+          title: args.title,
+          planTaskId: args.planTaskId,
+          tier: args.tier,
+          tierReason: args.tierReason,
+          candidates: args.candidates,
+          rubric: args.rubric,
+          isolateContext: args.isolateContext,
+          keepProjectContext: args.keepProjectContext,
+          wait: args.wait,
+          waitTimeoutSeconds: args.waitTimeoutSeconds,
+          maxRuntimeSeconds: args.maxRuntimeSeconds,
+          maxPmqaRounds: args.maxPmqaRounds,
+          maxSecurityRounds: args.maxSecurityRounds,
+          planSkipReason: args.planSkipReason,
+          brief: {
+            goal: args.goal,
+            taskKind: args.taskKind,
+            allowedFiles: args.allowedFiles,
+            forbiddenFiles: args.forbiddenFiles,
+            contract: args.contract,
+            acceptanceCriteria: args.acceptanceCriteria,
+            verificationCommand: args.verificationCommand,
+            evidenceRequirement: args.evidenceRequirement,
+            extraContext: args.extraContext,
+          },
+        });
+        return jsonTextResult({
+          compare: res.compare,
+          candidates: res.candidates,
+          agyCandidates: res.agyCandidates,
+          ...(res.timedOut !== undefined ? { timedOut: res.timedOut } : {}),
+          ...(res.sourcePlanTask ? { sourcePlanTask: summarize(res.sourcePlanTask) } : {}),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "pilot_compare_status",
+    {
+      title: "Inspect or Judge Cross-Engine Compare",
+      description:
+        "Inspect live side-by-side diff stats, finalResponse snippets, and optional unified patches for a comparison (`compareId`), or list comparisons in `cwd`'s project. Also supports recording `judgeNote` entries or `cancel: true` (stopping running candidates) when `compareId` is provided.",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        compareId: z
+          .string()
+          .trim()
+          .min(1)
+          .max(512)
+          .optional()
+          .describe("Comparison ID (omit to list comparisons in cwd's project)."),
+        includePatches: z
+          .boolean()
+          .optional()
+          .describe("Include unified git diff patches per candidate (default false)."),
+        judgeNote: z
+          .object({
+            note: z.string().trim().min(1).max(2000),
+            criterion: z.string().trim().min(1).max(500).optional(),
+            candidateTaskId: z.string().trim().min(1).max(512).optional(),
+          })
+          .optional()
+          .describe("Optional evaluation note to record on the comparison (requires compareId)."),
+        cancel: z
+          .boolean()
+          .optional()
+          .describe("Cancel the comparison and stop running candidates (requires compareId; rejected after winner selection)."),
+        cancelReason: z.string().trim().max(500).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const project = runner.resolveProjectScope(args.cwd);
+        if (!args.compareId) {
+          if (args.judgeNote !== undefined || args.cancel === true) {
+            throw new Error(
+              "compareId is required when recording a judgeNote or cancelling a comparison.",
+            );
+          }
+          const compares = runner.listCompares(
+            { projectId: project.projectId },
+            { includePatches: args.includePatches },
+          );
+          return jsonTextResult({
+            project,
+            compares,
+            total: compares.length,
+          });
+        }
+        const res = await runner.getCompareStatus({
+          cwd: args.cwd,
+          compareId: args.compareId,
+          includePatches: args.includePatches,
+          judgeNote: args.judgeNote,
+          cancel: args.cancel,
+          cancelReason: args.cancelReason,
+        });
+        return jsonTextResult({
+          project,
+          compare: res.compare,
+          candidates: res.candidates,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "pilot_select_winner",
+    {
+      title: "Select Bake-Off Winner",
+      description:
+        "Promote one winning candidate from a comparison into the standard Commit -> PMQA -> Security -> Merge pipeline, optionally applying non-blocking `graftNotes` rework from losing candidates while stopping/cleaning/archiving losing worktrees.",
+      inputSchema: {
+        cwd: REQUIRED_CWD_FIELD,
+        compareId: z.string().trim().min(1).max(512).describe("Comparison ID."),
+        winnerTaskId: z.string().trim().min(1).max(512).describe("Winning candidate task ID."),
+        graftNotes: z
+          .string()
+          .trim()
+          .min(1)
+          .max(8000)
+          .optional()
+          .describe("Optional rework instructions to graft strengths from losing candidates onto the winner."),
+        cleanupLosers: z
+          .boolean()
+          .optional()
+          .describe("Clean up losing candidate worktrees and branches (default true)."),
+        archiveLosers: z
+          .boolean()
+          .optional()
+          .describe("Soft-archive losing candidate task cards (default true)."),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await runner.selectCompareWinner({
+          cwd: args.cwd,
+          compareId: args.compareId,
+          winnerTaskId: args.winnerTaskId,
+          graftNotes: args.graftNotes,
+          cleanupLosers: args.cleanupLosers,
+          archiveLosers: args.archiveLosers,
+        });
+        return jsonTextResult({
+          compare: res.compare,
+          winner: summarize(res.winner),
+          candidates: res.candidates,
+          cleanedLoserIds: res.cleanedLoserIds,
+          archivedLoserIds: res.archivedLoserIds,
+          ...(res.graftPrompt ? { graftPrompt: res.graftPrompt } : {}),
+          ...(res.agyResume ? { agyResume: res.agyResume } : {}),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
   // 14. pilot_console (Interactive Desktop Console MCP App)
   registerAppTool(
     server,
@@ -1948,6 +2213,120 @@ export function createAgentPilotServer(
           args.projectId ? { projectId: args.projectId } : {},
         );
         return jsonTextResult(res);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_list_compares",
+    {
+      title: "App List Compares",
+      description: "Internal UI tool: list cross-engine comparisons and candidate summaries.",
+      inputSchema: {
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
+        cwd: z
+          .string()
+          .trim()
+          .max(4096)
+          .optional()
+          .describe("Optional project directory overriding projectId filtering."),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        let activeProjectId = "all";
+        if (typeof args.cwd === "string" && args.cwd.trim().length > 0) {
+          activeProjectId = runner.resolveProjectScope(args.cwd).projectId;
+        } else if (args.projectId !== undefined && args.projectId !== "" && args.projectId !== "all") {
+          assertSafeProjectId(args.projectId);
+          activeProjectId = args.projectId;
+        }
+        const compares = runner.listCompares(
+          activeProjectId === "all" ? {} : { projectId: activeProjectId },
+          { includePatches: false },
+        );
+        return jsonTextResult({
+          compares,
+          activeProjectId,
+          generatedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_get_compare_detail",
+    {
+      title: "App Get Compare Detail",
+      description: "Internal UI tool: load full comparison metadata, live diffs, and optional patches.",
+      inputSchema: {
+        compareId: z.string().trim().min(1).max(512),
+        includePatches: z.boolean().optional(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const scope =
+          args.projectId && args.projectId !== "all" ? { projectId: args.projectId } : {};
+        const res = await runner.getCompareStatus({
+          compareId: args.compareId,
+          includePatches: Boolean(args.includePatches),
+          ...scope,
+        });
+        return jsonTextResult({
+          compare: res.compare,
+          candidates: res.candidates,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_select_compare_winner",
+    {
+      title: "App Select Compare Winner",
+      description:
+        "Internal UI tool: select a comparison winner (with optional non-blocking graftNotes) and clean up/archive losing candidates.",
+      inputSchema: {
+        compareId: z.string().trim().min(1).max(512),
+        winnerTaskId: z.string().trim().min(1).max(512),
+        graftNotes: z.string().trim().min(1).max(8000).optional(),
+        cleanupLosers: z.boolean().optional(),
+        archiveLosers: z.boolean().optional(),
+        projectId: OPTIONAL_PROJECT_ID_FIELD,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const scope =
+          args.projectId && args.projectId !== "all" ? { projectId: args.projectId } : {};
+        const res = await runner.selectCompareWinner({
+          compareId: args.compareId,
+          winnerTaskId: args.winnerTaskId,
+          graftNotes: args.graftNotes,
+          cleanupLosers: args.cleanupLosers,
+          archiveLosers: args.archiveLosers,
+          ...scope,
+        });
+        return jsonTextResult({
+          compare: res.compare,
+          winner: summarize(res.winner),
+          candidates: res.candidates,
+          cleanedLoserIds: res.cleanedLoserIds,
+          archivedLoserIds: res.archivedLoserIds,
+          ...(res.graftPrompt ? { graftPrompt: res.graftPrompt } : {}),
+          ...(res.agyResume ? { agyResume: res.agyResume } : {}),
+        });
       } catch (err) {
         return errorResult(err);
       }

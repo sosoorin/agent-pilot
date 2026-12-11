@@ -1,0 +1,330 @@
+.compare-pane {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(250px, 310px) 1fr;
+  gap: 10px;
+  padding: 10px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.compare-queue-pane,
+.compare-detail-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--ap-radius-xl);
+  border: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-panel);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  backdrop-filter: blur(14px) saturate(130%);
+  box-shadow: var(--ap-shadow-glass), inset 0 1px 0 var(--ap-glass-highlight);
+}
+
+.compare-queue-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-chrome);
+  flex-shrink: 0;
+}
+
+.compare-queue-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.compare-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.compare-card {
+  position: relative;
+  border: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-card);
+  border-radius: var(--ap-radius-md);
+  padding: 9px 11px 9px 13px;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  color: inherit;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow: hidden;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.compare-card::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--ap-border-secondary);
+}
+
+.compare-card[data-status="running"]::before {
+  background: var(--ap-info-text);
+}
+
+.compare-card[data-status="ready"]::before {
+  background: var(--ap-planning-text);
+}
+
+.compare-card[data-status="selected"]::before {
+  background: var(--ap-success-text);
+}
+
+.compare-card:hover {
+  border-color: var(--ap-border-secondary);
+  background: var(--ap-glass-card-hover);
+}
+
+.compare-card.selected {
+  border-color: var(--ap-ring-primary);
+  background: var(--ap-glass-card-selected);
+  box-shadow: var(--ap-shadow-card-selected);
+}
+
+.compare-detail-header {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--ap-glass-border);
+  background: var(--ap-glass-chrome);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.compare-detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.compare-rubric-list {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.compare-rubric-list li {
+  word-break: break-word;
+}
+
+.compare-candidates-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.compare-candidate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid var(--ap-glass-border);
+  border-radius: var(--ap-radius-md);
+  padding: 11px 13px;
+  background: var(--ap-glass-reading);
+}
+
+.compare-candidate-card[data-role="winner"] {
+  border-color: var(--ap-success-border);
+  box-shadow: 0 0 0 1px var(--ap-success-border-subtle);
+}
+
+.compare-candidate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.compare-candidate-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.compare-candidate-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 11.5px;
+  color: var(--ap-text-secondary);
+  min-width: 0;
+}
+
+.compare-detail-header code,
+.compare-candidate-metrics code,
+.compare-candidate-metrics span,
+.compare-winner-banner code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.compare-files-list .file-row {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.compare-files-list .file-row > .mono {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.compare-snippet {
+  border: 1px solid var(--ap-glass-border);
+  border-radius: var(--ap-radius-sm);
+  background: var(--ap-glass-card);
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.compare-select-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.compare-form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.compare-form-row .select-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.compare-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.compare-winner-banner {
+  border: 1px solid var(--ap-success-border-subtle);
+  border-left: 4px solid var(--ap-success-border);
+  border-radius: var(--ap-radius-md);
+  padding: 11px 13px;
+  background: var(--ap-success-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.compare-winner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.primary-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  margin-left: 5px;
+  border-radius: var(--ap-radius-full);
+  background: var(--ap-info-bg);
+  color: var(--ap-info-text);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.compare-mobile-back {
+  display: none;
+  flex: 0 0 auto;
+}
+
+@media (max-width: 719px) {
+  .compare-pane {
+    grid-template-columns: 1fr;
+    padding: 6px;
+    gap: 0;
+  }
+
+  .compare-pane.mobile-show-list .compare-detail-pane {
+    display: none;
+  }
+
+  .compare-pane.mobile-show-detail .compare-queue-pane {
+    display: none;
+  }
+
+  .compare-mobile-back {
+    display: inline-flex;
+  }
+
+  .compare-detail-header {
+    padding: 10px 12px;
+  }
+
+  .compare-detail-body {
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .compare-queue-pane,
+  .compare-detail-pane {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .compare-card {
+    transition: none;
+  }
+}

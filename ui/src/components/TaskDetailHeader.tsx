@@ -1,3 +1,4 @@
+import { compareRoleBadge } from "../compare-helpers";
 import { canDeleteTask, formatModelDisplay, formatStageLabel } from "../task-list";
 import type {
   ExecutionEngine,
@@ -31,6 +32,7 @@ export interface TaskDetailHeaderProps {
   onSendToChat: () => void;
   onSelectBlockedOption: (option: string) => void;
   onJumpToStage?: (nextTab: TabKind, reviewRole?: ReviewRole) => void;
+  onOpenCompareGroup?: (compareId: string) => void;
   onBackToList?: () => void;
 }
 
@@ -71,10 +73,12 @@ export function TaskDetailHeader({
   onSendToChat,
   onSelectBlockedOption,
   onJumpToStage,
+  onOpenCompareGroup,
   onBackToList,
 }: TaskDetailHeaderProps) {
   const { task, gitState } = detail;
   const planRecord = task.plan;
+  const compareBadge = compareRoleBadge(task.compareRole, task.compareGroupId);
   const lifecycleSteps = deriveLifecycleSteps(detail);
   const modelDisplay = formatModelDisplay({
     engine: task.engine,
@@ -334,6 +338,24 @@ export function TaskDetailHeader({
                 : `Plan · ${planRecord.status}`}
             </span>
             {planRecord.frozenAt && <span className="badge badge-neutral">frozen</span>}
+          </span>
+        )}
+
+        {compareBadge && task.compareGroupId && (
+          <span className="telemetry-chip">
+            <span className={compareBadge.className}>{compareBadge.label}</span>
+            {onOpenCompareGroup ? (
+              <button
+                type="button"
+                className="run-jump-chip mono"
+                title="Open in Compare view"
+                onClick={() => onOpenCompareGroup(task.compareGroupId!)}
+              >
+                {task.compareGroupId}
+              </button>
+            ) : (
+              <code className="mono">{task.compareGroupId}</code>
+            )}
           </span>
         )}
       </div>

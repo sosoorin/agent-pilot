@@ -4,6 +4,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import {
+  AcceptableModelIdSchema,
+  AgyModelTierSchema,
   DEFAULT_MAX_REVIEW_ROUNDS,
   loadEffectiveConfig,
   resolveExecutionTarget,
@@ -12,6 +14,15 @@ import {
   type AgentPilotConfigPatch,
   type EffectiveConfigResult,
 } from "./config.js";
+import {
+  assertSafeCompareId,
+  assertValidCandidateSpecs,
+  buildGraftPrompt,
+  deriveCompareStatus,
+  makeCompareId,
+  normalizeRubric,
+  summarizeLoserCandidateForGraft,
+} from "./compare.js";
 import {
   evaluatePlanGate,
   planPolicyFor,
@@ -53,6 +64,9 @@ import type {
   BlockedReasonKind,
   BriefInput,
   CliEngine,
+  CompareCandidateSpec,
+  CompareCandidateSummary,
+  CompareRecord,
   DiffSummary,
   ExecutionEngine,
   MergeStrategy,
@@ -249,6 +263,82 @@ export interface MergeTaskParams {
   prBase?: string;
 }
 
+export interface CreateCompareParams {
+  cwd: string;
+  title?: string;
+  planTaskId?: string;
+  tier?: "small" | "large";
+  tierReason?: string;
+  candidates: CompareCandidateSpec[];
+  rubric?: string[];
+  brief?: Partial<BriefInput>;
+  isolateContext?: boolean;
+  keepProjectContext?: boolean;
+  wait?: boolean;
+  waitTimeoutSeconds?: number;
+  maxRuntimeSeconds?: number;
+  maxPmqaRounds?: number;
+  maxSecurityRounds?: number;
+  planSkipReason?: string;
+}
+
+export interface AgyCompareCandidateInfo {
+  taskId: string;
+  agyExecution: AgyExecutionContext;
+  brief: string;
+}
+
+export interface CreateCompareResult {
+  compare: CompareRecord;
+  candidates: CompareCandidateSummary[];
+  agyCandidates: AgyCompareCandidateInfo[];
+  timedOut?: boolean;
+  sourcePlanTask?: TaskRecord;
+}
+
+export interface CompareJudgeNoteInput {
+  note: string;
+  criterion?: string;
+  candidateTaskId?: string;
+}
+
+export interface GetCompareStatusParams extends TaskScope {
+  compareId: string;
+  includePatches?: boolean;
+  judgeNote?: CompareJudgeNoteInput;
+  cancel?: boolean;
+  cancelReason?: string;
+}
+
+export interface CompareStatusResult {
+  compare: CompareRecord;
+  candidates: CompareCandidateSummary[];
+}
+
+export interface SelectCompareWinnerParams extends TaskScope {
+  compareId: string;
+  winnerTaskId: string;
+  graftNotes?: string;
+  cleanupLosers?: boolean;
+  archiveLosers?: boolean;
+}
+
+export interface AgyCompareResumePayload {
+  taskId: string;
+  agyExecution: AgyExecutionContext;
+  prompt: string;
+}
+
+export interface SelectCompareWinnerResult {
+  compare: CompareRecord;
+  winner: TaskRecord;
+  candidates: CompareCandidateSummary[];
+  cleanedLoserIds: string[];
+  archivedLoserIds: string[];
+  graftPrompt?: string;
+  agyResume?: AgyCompareResumePayload;
+}
+
 interface ActiveProcess {
   child: ChildProcess;
   manuallyStopped: boolean;
@@ -268,6 +358,64 @@ function sanitizeTierReason(raw?: string): string | undefined {
       .trim()
       .slice(0, 300) || undefined
   );
+}
+
+function sameStringList(a?: string[], b?: string[]): boolean {
+  const na = (a ?? []).map((item) => item.trim());
+  const nb = (b ?? []).map((item) => item.trim());
+  return na.length === nb.length && na.every((item, idx) => item === nb[idx]);
+}
+
+function findPlanContractConflicts(
+  brief: Partial<BriefInput> | undefined,
+  spec: PlanSpec,
+  existingTaskKind: TaskRecord["taskKind"],
+): string[] {
+  const conflicts: string[] = [];
+  if (!brief) return conflicts;
+  const approvedTaskKind = spec.taskKind ?? existingTaskKind;
+  if (brief.goal !== undefined && brief.goal.trim() !== spec.goal.trim()) {
+    conflicts.push("goal");
+  }
+  if (
+    brief.taskKind !== undefined &&
+    approvedTaskKind !== undefined &&
+    brief.taskKind !== approvedTaskKind
+  ) {
+    conflicts.push("taskKind");
+  }
+  if (brief.allowedFiles !== undefined && !sameStringList(brief.allowedFiles, spec.allowedFiles)) {
+    conflicts.push("allowedFiles");
+  }
+  if (
+    brief.forbiddenFiles !== undefined &&
+    !sameStringList(brief.forbiddenFiles, spec.forbiddenFiles)
+  ) {
+    conflicts.push("forbiddenFiles");
+  }
+  if (brief.contract !== undefined && brief.contract.trim() !== spec.contract.trim()) {
+    conflicts.push("contract");
+  }
+  if (
+    brief.acceptanceCriteria !== undefined &&
+    !sameStringList(brief.acceptanceCriteria, spec.acceptanceCriteria)
+  ) {
+    conflicts.push("acceptanceCriteria");
+  }
+  if (
+    brief.verificationCommand !== undefined &&
+    (brief.verificationCommand.trim() || undefined) !== (spec.verificationCommand?.trim() || undefined)
+  ) {
+    conflicts.push("verificationCommand");
+  }
+  if (
+    brief.evidenceRequirement !== undefined &&
+    (brief.evidenceRequirement.trim() || undefined) !==
+      (spec.evidenceRequirement?.trim() || undefined)
+  ) {
+    conflicts.push("evidenceRequirement");
+  }
+  return conflicts;
 }
 
 function extractGoalFromBrief(briefMarkdown: string): string | undefined {
@@ -1465,61 +1613,12 @@ export class AgentRunner {
         fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
       });
 
-      const sameStringList = (a?: string[], b?: string[]): boolean => {
-        const na = (a ?? []).map((item) => item.trim());
-        const nb = (b ?? []).map((item) => item.trim());
-        return na.length === nb.length && na.every((item, idx) => item === nb[idx]);
-      };
-      const contractConflicts: string[] = [];
       const approvedTaskKind = spec.taskKind ?? existing.taskKind;
-      if (params.brief?.goal !== undefined && params.brief.goal.trim() !== spec.goal.trim()) {
-        contractConflicts.push("goal");
-      }
-      if (
-        params.brief?.taskKind !== undefined &&
-        approvedTaskKind !== undefined &&
-        params.brief.taskKind !== approvedTaskKind
-      ) {
-        contractConflicts.push("taskKind");
-      }
-      if (
-        params.brief?.allowedFiles !== undefined &&
-        !sameStringList(params.brief.allowedFiles, spec.allowedFiles)
-      ) {
-        contractConflicts.push("allowedFiles");
-      }
-      if (
-        params.brief?.forbiddenFiles !== undefined &&
-        !sameStringList(params.brief.forbiddenFiles, spec.forbiddenFiles)
-      ) {
-        contractConflicts.push("forbiddenFiles");
-      }
-      if (
-        params.brief?.contract !== undefined &&
-        params.brief.contract.trim() !== spec.contract.trim()
-      ) {
-        contractConflicts.push("contract");
-      }
-      if (
-        params.brief?.acceptanceCriteria !== undefined &&
-        !sameStringList(params.brief.acceptanceCriteria, spec.acceptanceCriteria)
-      ) {
-        contractConflicts.push("acceptanceCriteria");
-      }
-      if (
-        params.brief?.verificationCommand !== undefined &&
-        (params.brief.verificationCommand.trim() || undefined) !==
-          (spec.verificationCommand?.trim() || undefined)
-      ) {
-        contractConflicts.push("verificationCommand");
-      }
-      if (
-        params.brief?.evidenceRequirement !== undefined &&
-        (params.brief.evidenceRequirement.trim() || undefined) !==
-          (spec.evidenceRequirement?.trim() || undefined)
-      ) {
-        contractConflicts.push("evidenceRequirement");
-      }
+      const contractConflicts = findPlanContractConflicts(
+        params.brief,
+        spec,
+        existing.taskKind,
+      );
       if (contractConflicts.length > 0) {
         throw new Error(
           `Cannot override approved Plan v${spec.version} contract field(s) (${contractConflicts.join(", ")}) during pilot_dispatch(taskId). Revise the plan via pilot_record_plan and re-approve instead.`,
@@ -3937,6 +4036,1131 @@ export class AgentRunner {
 
     this.active.set(this.activeKey(task.projectId, task.taskId), activeState);
     return activeState;
+  }
+
+  /**
+   * Strict project-ownership guard for compare records: resolves `scope.cwd`
+   * or `scope.projectId` and rejects cross-project compares without leaking
+   * the owning project's name or path.
+   */
+  assertCompareInProject(compareId: string, scope: TaskScope = {}): CompareRecord {
+    assertSafeCompareId(compareId);
+    if (typeof scope.cwd === "string" && scope.cwd.trim().length > 0) {
+      const project = resolveProject(scope.cwd);
+      const compare = this.store.getCompare(compareId, project.projectId);
+      if (compare) return compare;
+      if (this.store.getCompare(compareId)) {
+        throw new Error(
+          `Compare "${compareId}" does not belong to project "${project.projectName}" (${project.projectRoot}).`,
+        );
+      }
+      throw new Error(`Compare not found: ${compareId}`);
+    }
+    if (typeof scope.projectId === "string" && scope.projectId.length > 0) {
+      assertSafeProjectId(scope.projectId);
+      const compare = this.store.getCompare(compareId, scope.projectId);
+      if (compare) return compare;
+      if (this.store.getCompare(compareId)) {
+        const meta = this.store.getProject(scope.projectId);
+        throw new Error(
+          `Compare "${compareId}" does not belong to project "${
+            meta?.projectName ?? scope.projectId
+          }" (${meta?.projectRoot ?? "unknown project root"}).`,
+        );
+      }
+      throw new Error(`Compare not found: ${compareId}`);
+    }
+    const compare = this.store.getCompare(compareId);
+    if (!compare) throw new Error(`Compare not found: ${compareId}`);
+    return compare;
+  }
+
+  private buildCandidateSummary(
+    compare: CompareRecord,
+    taskId: string,
+    includePatches: boolean,
+  ): CompareCandidateSummary {
+    const task = this.store.getTaskInProject(compare.projectId, taskId);
+    if (!task) {
+      return {
+        taskId,
+        role: compare.winnerTaskId === taskId ? "winner" : compare.winnerTaskId ? "loser" : "candidate",
+        engine: "pi",
+        model: "",
+        status: "failed",
+        workdir: compare.cwd,
+        worktree: true,
+        runCount: 0,
+        toolCallCount: 0,
+        toolErrorCount: 0,
+        usage: null,
+        changedFiles: 0,
+        addedLines: 0,
+        deletedLines: 0,
+        forbiddenViolations: [],
+        files: [],
+        lastError: `Candidate task "${taskId}" not found in project store.`,
+        updatedAt: compare.updatedAt,
+        ...(compare.loserSummaries?.[taskId]
+          ? { loserSummary: compare.loserSummaries[taskId] }
+          : {}),
+      };
+    }
+
+    let diff: DiffSummary | null;
+    try {
+      diff = computeDiff(task, { includePatch: includePatches });
+    } catch {
+      diff = null;
+    }
+
+    const files = diff?.files ?? [];
+    const addedLines = files.reduce((sum, f) => sum + (f.binary ? 0 : f.added), 0);
+    const deletedLines = files.reduce((sum, f) => sum + (f.binary ? 0 : f.deleted), 0);
+    const lastRun = task.runs[task.runs.length - 1];
+    const toolCallCount = task.runs.reduce((sum, r) => sum + (r.toolCallCount ?? 0), 0);
+    const toolErrorCount = task.runs.reduce((sum, r) => sum + (r.toolErrorCount ?? 0), 0);
+    const usage: UsageSummary | null =
+      task.runs.length === 0
+        ? null
+        : task.runs.reduce<UsageSummary>(
+            (acc, r) => ({
+              input: acc.input + (r.usage?.input ?? 0),
+              output: acc.output + (r.usage?.output ?? 0),
+              cacheRead: acc.cacheRead + (r.usage?.cacheRead ?? 0),
+              cacheWrite: acc.cacheWrite + (r.usage?.cacheWrite ?? 0),
+              totalTokens: acc.totalTokens + (r.usage?.totalTokens ?? 0),
+              costTotal: acc.costTotal + (r.usage?.costTotal ?? 0),
+            }),
+            zeroUsage(),
+          );
+    const role =
+      task.compareRole ??
+      (compare.winnerTaskId === task.taskId
+        ? "winner"
+        : compare.winnerTaskId
+          ? "loser"
+          : "candidate");
+
+    return {
+      taskId: task.taskId,
+      role,
+      engine: task.engine,
+      model: task.model,
+      ...(task.modelTier ? { modelTier: task.modelTier } : {}),
+      ...(task.agyModel ? { agyModel: task.agyModel } : {}),
+      ...(task.thinking ? { thinking: task.thinking } : {}),
+      status: task.status,
+      ...(task.branch ? { branch: task.branch } : {}),
+      workdir: task.worktreePath ?? task.cwd,
+      worktree: task.worktree,
+      ...(task.cleanedUpAt ? { cleanedUpAt: task.cleanedUpAt } : {}),
+      ...(task.archivedAt ? { archivedAt: task.archivedAt } : {}),
+      ...(task.mergedAt ? { mergedAt: task.mergedAt } : {}),
+      runCount: task.runs.length,
+      toolCallCount,
+      toolErrorCount,
+      usage,
+      changedFiles: files.length,
+      addedLines,
+      deletedLines,
+      forbiddenViolations: diff?.forbiddenViolations ?? [],
+      files,
+      ...(includePatches && diff?.patch !== undefined ? { patch: diff.patch } : {}),
+      ...(includePatches && diff?.patchTruncated !== undefined
+        ? { patchTruncated: diff.patchTruncated }
+        : {}),
+      ...(lastRun?.finalResponse
+        ? {
+            finalResponsePreview: sanitizeWorkerText(lastRun.finalResponse, true).slice(0, 800),
+          }
+        : {}),
+      ...(task.verificationCommand ? { verificationCommand: task.verificationCommand } : {}),
+      ...(task.lastError ? { lastError: task.lastError } : {}),
+      ...(task.blocked ? { blocked: task.blocked } : {}),
+      updatedAt: task.updatedAt,
+      ...(compare.loserSummaries?.[task.taskId]
+        ? { loserSummary: compare.loserSummaries[task.taskId] }
+        : {}),
+    };
+  }
+
+  private resolveCompareCandidateTargets(
+    params: CreateCompareParams,
+    effective: EffectiveConfigResult,
+    sourcePlanSpec?: PlanSpec,
+  ): Array<{
+    engine: ExecutionEngine;
+    tier: "small" | "large";
+    model?: string;
+    agyModel?: AgyModelTier;
+    thinking?: ThinkingLevel;
+    modelSource: string;
+  }> {
+    const planPolicy = planPolicyFor(effective.config);
+    if (params.tier !== undefined && params.tier !== "small" && params.tier !== "large") {
+      throw new Error(
+        `Invalid tier "${String(params.tier)}": comparison tasks only support "small" or "large" with toolProfile="code".`,
+      );
+    }
+    if (
+      sourcePlanSpec &&
+      sourcePlanSpec.recommendedTier === "large" &&
+      params.tier !== undefined &&
+      params.tier !== "large"
+    ) {
+      throw new Error(
+        `Cannot downgrade approved Plan v${sourcePlanSpec.version} recommendedTier from "large" to "${params.tier}".`,
+      );
+    }
+    return params.candidates.map((cand, idx) => {
+      if (
+        cand.engine !== "pi" &&
+        cand.engine !== "claude" &&
+        cand.engine !== "codex" &&
+        cand.engine !== "agy"
+      ) {
+        throw new Error(`Unsupported engine for candidate #${idx + 1}: ${String(cand.engine)}`);
+      }
+      if (cand.model !== undefined) {
+        const trimmed = cand.model.trim();
+        if (!trimmed || !AcceptableModelIdSchema.safeParse(trimmed).success) {
+          throw new Error(`Invalid model ID for candidate #${idx + 1}: ${String(cand.model)}`);
+        }
+      }
+      if (cand.agyModel !== undefined && !AgyModelTierSchema.safeParse(cand.agyModel).success) {
+        throw new Error(`Invalid agyModel for candidate #${idx + 1}: ${String(cand.agyModel)}`);
+      }
+      if (cand.tier !== undefined && cand.tier !== "small" && cand.tier !== "large") {
+        throw new Error(
+          `Candidate #${idx + 1} tier "${String(cand.tier)}" is invalid: comparison tasks only support "small" or "large" with toolProfile="code".`,
+        );
+      }
+
+      let resolvedTier: "small" | "large";
+      if (sourcePlanSpec) {
+        if (
+          sourcePlanSpec.recommendedTier === "large" &&
+          cand.tier !== undefined &&
+          cand.tier !== "large"
+        ) {
+          throw new Error(
+            `Cannot downgrade approved Plan v${sourcePlanSpec.version} recommendedTier from "large" to "${cand.tier}" for candidate #${idx + 1}.`,
+          );
+        }
+        resolvedTier =
+          cand.tier ??
+          params.tier ??
+          (sourcePlanSpec.recommendedTier === "small" ? "small" : "large");
+      } else {
+        resolvedTier = cand.tier ?? params.tier ?? "large";
+        if (planPolicy === "required") {
+          throw new Error(
+            'Plan policy is "required": start with pilot_plan, complete Plan Review + User Approval, and pass planTaskId to pilot_compare.',
+          );
+        }
+        if (planPolicy === "auto" && resolvedTier === "large") {
+          throw new Error(
+            `Plan policy is "auto" and candidate #${idx + 1} uses tier "large": complex/large write compares require planning first via pilot_plan -> Plan Review -> User Approval and passing planTaskId (or set tier: "small").`,
+          );
+        }
+      }
+
+      const target = resolveExecutionTarget({
+        explicitEngine: cand.engine,
+        explicitModel: cand.model?.trim(),
+        explicitThinking: cand.thinking,
+        tier: resolvedTier,
+        effective,
+        fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
+      });
+
+      if (target.engine === "agy") {
+        const agyModel: AgyModelTier = cand.agyModel ?? target.agyModel ?? "inherit";
+        const explicitModel = cand.model?.trim();
+        const model = explicitModel || agyModel;
+        const modelSource = explicitModel
+          ? "explicit"
+          : cand.agyModel
+            ? "explicit"
+            : target.modelSource;
+        return {
+          engine: "agy",
+          tier: resolvedTier,
+          model,
+          agyModel,
+          modelSource,
+        };
+      }
+
+      return {
+        engine: target.engine,
+        tier: resolvedTier,
+        model: target.model ?? this.fallbackAutoModel(target.engine),
+        thinking: target.thinking,
+        modelSource: target.modelSource,
+      };
+    });
+  }
+
+  /**
+   * Fans out 2-4 isolated candidate worktree tasks across configured engines /
+   * models with a shared contract and 3-6 rubric criteria. Rolls back all
+   * created tasks, worktrees, and records if any candidate fails to launch.
+   */
+  async createCompare(params: CreateCompareParams): Promise<CreateCompareResult> {
+    if (
+      typeof params.cwd !== "string" ||
+      params.cwd.trim().length === 0 ||
+      !path.isAbsolute(params.cwd.trim())
+    ) {
+      throw new Error("cwd must be an absolute path inside the project.");
+    }
+    const cwd = canonicalizeExistingPath(path.resolve(params.cwd.trim()));
+    const project = resolveProject(cwd);
+    const repo = inspectRepo(cwd);
+    if (!repo.isGitRepo || !repo.repoRoot || !repo.headCommit) {
+      throw new Error(
+        "Comparison tasks require a Git repository with at least one commit for mandatory worktree isolation.",
+      );
+    }
+
+    assertValidCandidateSpecs(params.candidates);
+    const rubric = normalizeRubric(params.rubric);
+    const effective = loadEffectiveConfig(this.store.dataDir, repo.repoRoot);
+    const planPolicy = planPolicyFor(effective.config);
+    const requireApproval = requirePlanApprovalFor(effective.config);
+    const requirePlanReview = requirePlanReviewFor(effective.config);
+    const maxPlanReviewRounds =
+      effective.config.plan.maxPlanReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
+
+    let sourcePlanTask: TaskRecord | undefined;
+    let sourcePlanSpec: PlanSpec | undefined;
+    let title: string;
+    let finalBrief: BriefInput;
+
+    if (params.planTaskId !== undefined) {
+      const existing = this.assertTaskInProject(params.planTaskId, { cwd });
+      if (
+        this.active.has(this.activeKey(existing.projectId, existing.taskId)) ||
+        existing.status === "running"
+      ) {
+        throw new Error(
+          `Planning task "${params.planTaskId}" is currently running (${existing.activeStage ?? "plan"}). Settle or stop it before launching a comparison.`,
+        );
+      }
+      if (existing.status !== "planning" || !existing.plan) {
+        throw new Error(
+          `Task "${params.planTaskId}" cannot be promoted to a comparison (status: ${existing.status}).`,
+        );
+      }
+      if (existing.plan.frozenAt) {
+        throw new Error(
+          `Plan for task "${params.planTaskId}" is already frozen at ${existing.plan.frozenAt}.`,
+        );
+      }
+      const planGate = evaluatePlanGate(existing, effective.config);
+      if (!planGate.readyForExecution) {
+        throw new Error(planGate.nextAction);
+      }
+      const spec =
+        existing.plan.revisions.find((r) => r.version === existing.plan!.currentVersion) ??
+        existing.plan.revisions[existing.plan.revisions.length - 1];
+      if (!spec) {
+        throw new Error(`Task "${params.planTaskId}" has no recorded plan revision.`);
+      }
+
+      const conflicts = findPlanContractConflicts(params.brief, spec, existing.taskKind);
+      if (conflicts.length > 0) {
+        throw new Error(
+          `Cannot override approved Plan v${spec.version} contract field(s) (${conflicts.join(", ")}) in pilot_compare(planTaskId). Revise the plan via pilot_record_plan and re-approve instead.`,
+        );
+      }
+
+      const approvedTaskKind = spec.taskKind ?? existing.taskKind;
+      const resolvedTaskKind = params.brief?.taskKind ?? approvedTaskKind;
+      if (resolvedTaskKind === "research") {
+        throw new Error(
+          'Cannot launch write-capable worktree comparison with taskKind "research".',
+        );
+      }
+
+      sourcePlanTask = existing;
+      sourcePlanSpec = spec;
+      title = params.title?.trim() || existing.title;
+      finalBrief = {
+        goal: spec.goal,
+        taskKind: resolvedTaskKind,
+        allowedFiles: spec.allowedFiles ?? [],
+        forbiddenFiles: spec.forbiddenFiles ?? [],
+        contract: spec.contract,
+        acceptanceCriteria: spec.acceptanceCriteria,
+        verificationCommand: spec.verificationCommand,
+        evidenceRequirement: spec.evidenceRequirement,
+        extraContext: params.brief?.extraContext?.trim() || spec.extraContext,
+      };
+    } else {
+      const rawTitle = params.title?.trim();
+      const rawGoal = params.brief?.goal?.trim();
+      if (!rawTitle) throw new Error("title is required when planTaskId is omitted.");
+      if (!rawGoal) throw new Error("goal is required when planTaskId is omitted.");
+      const resolvedTaskKind = params.brief?.taskKind ?? "feature";
+      if (resolvedTaskKind === "research") {
+        throw new Error(
+          'Cannot launch write-capable worktree comparison with taskKind "research".',
+        );
+      }
+      title = rawTitle;
+      finalBrief = {
+        ...params.brief,
+        goal: rawGoal,
+        taskKind: resolvedTaskKind,
+        evidenceRequirement: params.brief?.evidenceRequirement?.trim() || undefined,
+      };
+    }
+
+    const preparedCandidates = this.resolveCompareCandidateTargets(
+      params,
+      effective,
+      sourcePlanSpec,
+    );
+    const tierReason =
+      sanitizeTierReason(params.tierReason) ?? sanitizeTierReason(sourcePlanSpec?.tierReason);
+
+    const compareId = makeCompareId(title);
+    const now = new Date().toISOString();
+    const isolateContext = params.isolateContext ?? effective.config.defaults.isolateContext;
+    const keepProjectContext = Boolean(params.keepProjectContext);
+    const baseBranch = repo.branch && repo.branch !== "HEAD" ? repo.branch : undefined;
+    const baseCommit = repo.headCommit;
+    const allowedFiles = finalBrief.allowedFiles ?? [];
+    const forbiddenFiles = finalBrief.forbiddenFiles ?? [];
+    const maxPmqaRounds =
+      params.maxPmqaRounds ?? effective.config.review.pmqa.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
+    const maxSecurityRounds =
+      params.maxSecurityRounds ??
+      effective.config.review.security.maxRounds ??
+      DEFAULT_MAX_REVIEW_ROUNDS;
+
+    const overlapWarnings = findOverlappingActiveTasks(
+      this.store.listTasks(project.projectId).filter((t) => t.compareGroupId !== compareId),
+      repo.repoRoot,
+      cwd,
+      allowedFiles,
+      true,
+    );
+
+    const sourcePlanSnapshot = sourcePlanTask ? structuredClone(sourcePlanTask) : undefined;
+    const createdTaskIds: string[] = [];
+    const createdWorktrees: Array<{ repoRoot: string; worktreePath: string; branch: string }> = [];
+    const spawnedCliTasks: string[] = [];
+    const agyCandidates: AgyCompareCandidateInfo[] = [];
+    let sourcePlanFrozen = false;
+    let compareSaved = false;
+    let settledSourcePlan: TaskRecord | undefined;
+
+    try {
+      for (let idx = 0; idx < preparedCandidates.length; idx += 1) {
+        const cand = preparedCandidates[idx]!;
+        let candidateTaskId = makeTaskId(`${title}-${cand.engine}-${idx + 1}`);
+        while (createdTaskIds.includes(candidateTaskId) || this.store.getTask(candidateTaskId, project.projectId)) {
+          candidateTaskId = makeTaskId(`${title}-${cand.engine}-${idx + 1}`);
+        }
+
+        const modelTag = cand.engine === "agy" ? (cand.agyModel ?? cand.model) : cand.model;
+        const candidateTitle = `${title} [${cand.engine}${modelTag ? ` · ${modelTag}` : ""} #${idx + 1}]`;
+        const wt = createWorktree(
+          repo.repoRoot,
+          baseCommit,
+          candidateTaskId,
+          this.store.projectWorktreesRoot(project.projectId),
+        );
+        createdWorktrees.push({
+          repoRoot: repo.repoRoot,
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+        });
+
+        const candidatePlan: PlanRecord = sourcePlanTask
+          ? {
+              ...structuredClone(sourcePlanTask.plan!),
+              frozenAt: now,
+            }
+          : {
+              status: "skipped",
+              policy: planPolicy,
+              requireApproval,
+              requirePlanReview,
+              maxPlanReviewRounds,
+              skipReason:
+                params.planSkipReason?.trim() ||
+                (planPolicy === "skip"
+                  ? "Plan policy is skip"
+                  : `Small localized compare candidate (${cand.tier}) under auto plan policy`),
+              skippedAt: now,
+              currentVersion: 0,
+              revisions: [],
+              reviews: [],
+            };
+
+        const briefMarkdown = renderBriefMarkdown(candidateTitle, finalBrief, {
+          worktree: true,
+          branch: wt.branch,
+          baseBranch,
+          tier: cand.tier,
+          tierReason,
+          planVersion: sourcePlanSpec?.version,
+        });
+
+        if (cand.engine === "agy") {
+          const agyModel = cand.agyModel ?? "inherit";
+          const model = cand.model || agyModel;
+          const initialRun: RunRecord = {
+            runNumber: 1,
+            kind: "dispatch",
+            stage: "implement",
+            engine: "agy",
+            startedAt: now,
+            status: "running",
+            model,
+            modelTier: cand.tier,
+            modelSource: cand.modelSource,
+            agyModel,
+            usage: zeroUsage(),
+            toolCallCount: 0,
+            toolErrorCount: 0,
+          };
+          const task: TaskRecord = {
+            taskId: candidateTaskId,
+            title: candidateTitle,
+            status: "running",
+            createdAt: now,
+            updatedAt: now,
+            cwd,
+            projectId: project.projectId,
+            projectName: project.projectName,
+            projectRoot: project.projectRoot,
+            worktree: true,
+            worktreePath: wt.worktreePath,
+            branch: wt.branch,
+            baseBranch,
+            repoRoot: repo.repoRoot,
+            isGitRepo: repo.isGitRepo,
+            baseCommit,
+            engine: "agy",
+            model,
+            modelTier: cand.tier,
+            ...(tierReason ? { tierReason } : {}),
+            modelSource: cand.modelSource,
+            agyModel,
+            activeStage: "implement",
+            toolProfile: "code",
+            tools: PROFILE_TOOLS.code,
+            isolateContext,
+            keepProjectContext,
+            sessionDir: this.store.sessionsDir(candidateTaskId, project.projectId),
+            taskKind: finalBrief.taskKind ?? "feature",
+            allowedFiles,
+            forbiddenFiles,
+            verificationCommand: finalBrief.verificationCommand,
+            ...(finalBrief.evidenceRequirement
+              ? { evidenceRequirement: finalBrief.evidenceRequirement }
+              : {}),
+            overlapWarnings,
+            maxPmqaRounds,
+            maxSecurityRounds,
+            runs: [initialRun],
+            reviews: [],
+            plan: candidatePlan,
+            compareGroupId: compareId,
+            compareRole: "candidate",
+          };
+          this.store.createTask(task, briefMarkdown);
+          createdTaskIds.push(candidateTaskId);
+          if (sourcePlanTask) {
+            this.store.writePlanMarkdown(
+              candidateTaskId,
+              renderPlanMarkdown(candidateTitle, candidatePlan),
+              project.projectId,
+            );
+          }
+          this.store.appendEvent(
+            candidateTaskId,
+            {
+              seq: Date.now(),
+              timestamp: now,
+              kind: "system",
+              runNumber: 1,
+              stage: "implement",
+              engine: "agy",
+              message: `Opened compare candidate (compareId: ${compareId}, model: ${model}) in ${wt.worktreePath}`,
+            },
+            project.projectId,
+          );
+          const created = this.store.getTaskInProject(project.projectId, candidateTaskId)!;
+          agyCandidates.push({
+            taskId: created.taskId,
+            agyExecution: buildAgyExecutionContext(created, created.runs[0]!),
+            brief: briefMarkdown,
+          });
+        } else {
+          const cliEngine: CliEngine = cand.engine;
+          const model = cand.model ?? this.fallbackAutoModel(cliEngine);
+          const task: TaskRecord = {
+            taskId: candidateTaskId,
+            title: candidateTitle,
+            status: "running",
+            createdAt: now,
+            updatedAt: now,
+            cwd,
+            projectId: project.projectId,
+            projectName: project.projectName,
+            projectRoot: project.projectRoot,
+            worktree: true,
+            worktreePath: wt.worktreePath,
+            branch: wt.branch,
+            baseBranch,
+            repoRoot: repo.repoRoot,
+            isGitRepo: repo.isGitRepo,
+            baseCommit,
+            engine: cliEngine,
+            model,
+            modelTier: cand.tier,
+            ...(tierReason ? { tierReason } : {}),
+            modelSource: cand.modelSource,
+            activeStage: "implement",
+            toolProfile: "code",
+            tools: PROFILE_TOOLS.code,
+            thinking: cand.thinking,
+            isolateContext,
+            keepProjectContext,
+            sessionDir: this.store.sessionsDir(candidateTaskId, project.projectId),
+            taskKind: finalBrief.taskKind ?? "feature",
+            allowedFiles,
+            forbiddenFiles,
+            verificationCommand: finalBrief.verificationCommand,
+            ...(finalBrief.evidenceRequirement
+              ? { evidenceRequirement: finalBrief.evidenceRequirement }
+              : {}),
+            overlapWarnings,
+            maxPmqaRounds,
+            maxSecurityRounds,
+            runs: [],
+            reviews: [],
+            plan: candidatePlan,
+            compareGroupId: compareId,
+            compareRole: "candidate",
+          };
+          this.store.createTask(task, briefMarkdown);
+          createdTaskIds.push(candidateTaskId);
+          if (sourcePlanTask) {
+            this.store.writePlanMarkdown(
+              candidateTaskId,
+              renderPlanMarkdown(candidateTitle, candidatePlan),
+              project.projectId,
+            );
+          }
+          const prompt = [
+            briefMarkdown,
+            "",
+            "Execute the task described above in the current working directory and report the requested summary.",
+          ].join("\n");
+          this.guardSpawn(task, () =>
+            this.spawnRun(task, {
+              kind: "dispatch",
+              stage: "implement",
+              engine: cliEngine,
+              prompt,
+              model,
+              modelTier: cand.tier,
+              modelSource: cand.modelSource,
+              thinking: cand.thinking,
+              maxRuntimeSeconds: params.maxRuntimeSeconds ?? 1800,
+            }),
+          );
+          spawnedCliTasks.push(candidateTaskId);
+        }
+      }
+
+      // Freeze/settle sourcePlanTask ONLY after all candidate spawns succeed.
+      if (sourcePlanTask) {
+        settledSourcePlan = this.store.updateTask(
+          sourcePlanTask.taskId,
+          (t) => {
+            t.status = "completed";
+            t.activeStage = undefined;
+            t.stageBaseStatus = undefined;
+            t.cleanedUpAt = now;
+            t.compareGroupId = compareId;
+            if (t.plan) {
+              t.plan.frozenAt = now;
+            }
+          },
+          sourcePlanTask.projectId,
+        );
+        sourcePlanFrozen = true;
+        this.store.writePlanMarkdown(
+          settledSourcePlan.taskId,
+          renderPlanMarkdown(settledSourcePlan.title, settledSourcePlan.plan!),
+          settledSourcePlan.projectId,
+        );
+        this.store.appendEvent(
+          settledSourcePlan.taskId,
+          {
+            seq: Date.now(),
+            timestamp: now,
+            kind: "system",
+            stage: "plan",
+            message: `Frozen Plan v${sourcePlanSpec!.version} and launched comparison "${compareId}" (${createdTaskIds.length} candidates)`,
+          },
+          settledSourcePlan.projectId,
+        );
+      }
+
+      const initialCandidateTasks = createdTaskIds
+        .map((id) => this.store.getTaskInProject(project.projectId, id))
+        .filter((t): t is TaskRecord => Boolean(t));
+
+      const compareRecord: CompareRecord = {
+        compareId,
+        title,
+        status: deriveCompareStatus(
+          { winnerTaskId: undefined, cancelledAt: undefined },
+          initialCandidateTasks,
+        ),
+        createdAt: now,
+        updatedAt: now,
+        cwd,
+        projectId: project.projectId,
+        projectName: project.projectName,
+        projectRoot: project.projectRoot,
+        baseCommit,
+        baseBranch,
+        ...(sourcePlanTask ? { sourcePlanTaskId: sourcePlanTask.taskId } : {}),
+        brief: finalBrief,
+        rubric,
+        candidateTaskIds: [...createdTaskIds],
+        candidateSpecs: preparedCandidates.map((c) => ({
+          engine: c.engine,
+          ...(c.model ? { model: c.model } : {}),
+          ...(c.thinking ? { thinking: c.thinking } : {}),
+          ...(c.agyModel ? { agyModel: c.agyModel } : {}),
+          tier: c.tier,
+        })),
+        judgeNotes: [],
+      };
+      this.store.saveCompare(compareRecord);
+      compareSaved = true;
+    } catch (err) {
+      for (const tid of spawnedCliTasks) {
+        await this.stopTask(tid, { projectId: project.projectId }).catch(() => {});
+      }
+      for (const wt of createdWorktrees) {
+        try {
+          cleanupWorktree(wt.repoRoot, wt.worktreePath, wt.branch, {
+            deleteBranch: true,
+            force: true,
+          });
+        } catch {
+          // Best-effort worktree rollback.
+        }
+      }
+      for (const tid of createdTaskIds) {
+        try {
+          this.store.deleteTask(tid, project.projectId);
+        } catch {
+          // Best-effort task store rollback.
+        }
+      }
+      if (compareSaved) {
+        try {
+          this.store.deleteCompare(compareId, project.projectId);
+        } catch {
+          // Best-effort compare record rollback.
+        }
+      }
+      if (sourcePlanFrozen && sourcePlanSnapshot) {
+        try {
+          this.store.writeTaskAtomic(sourcePlanSnapshot);
+          if (sourcePlanSnapshot.plan) {
+            this.store.writePlanMarkdown(
+              sourcePlanSnapshot.taskId,
+              renderPlanMarkdown(sourcePlanSnapshot.title, sourcePlanSnapshot.plan),
+              sourcePlanSnapshot.projectId,
+            );
+          }
+        } catch {
+          // Best-effort plan restoration.
+        }
+      }
+      throw err;
+    }
+
+    let timedOut: boolean | undefined;
+    if (params.wait === true && spawnedCliTasks.length > 0) {
+      const waitRes = await this.waitForTasks(
+        spawnedCliTasks,
+        params.waitTimeoutSeconds ?? 300,
+        { projectId: project.projectId },
+      );
+      timedOut = waitRes.timedOut;
+    }
+
+    const latestRecord = this.store.getCompare(compareId, project.projectId)!;
+    const latestCandidateTasks = latestRecord.candidateTaskIds
+      .map((id) => this.store.getTaskInProject(project.projectId, id))
+      .filter((t): t is TaskRecord => Boolean(t));
+    const derivedStatus = deriveCompareStatus(latestRecord, latestCandidateTasks);
+    if (derivedStatus !== latestRecord.status) {
+      latestRecord.status = derivedStatus;
+      latestRecord.updatedAt = new Date().toISOString();
+      this.store.saveCompare(latestRecord);
+    }
+
+    const candidates = latestRecord.candidateTaskIds.map((id) =>
+      this.buildCandidateSummary(latestRecord, id, false),
+    );
+    return {
+      compare: latestRecord,
+      candidates,
+      agyCandidates,
+      ...(timedOut !== undefined ? { timedOut } : {}),
+      ...(settledSourcePlan ? { sourcePlanTask: settledSourcePlan } : {}),
+    };
+  }
+
+  /**
+   * Inspects a single comparison with live diff stats, verification/final
+   * response snippets, optional patches, optional `judgeNote` recording, and
+   * optional `cancel` (stopping running candidates).
+   */
+  async getCompareStatus(params: GetCompareStatusParams): Promise<CompareStatusResult> {
+    const compare = this.assertCompareInProject(params.compareId, params);
+    let mutated = false;
+    const now = new Date().toISOString();
+
+    if (params.cancel === true && compare.winnerTaskId) {
+      throw new Error(
+        `Cannot cancel comparison "${compare.compareId}": winner "${compare.winnerTaskId}" has already been selected.`,
+      );
+    }
+
+    let pendingJudgeNote: CompareRecord["judgeNotes"][number] | undefined;
+    if (params.judgeNote) {
+      const cleanNote = sanitizeWorkerText(params.judgeNote.note, true).trim().slice(0, 2000);
+      if (!cleanNote) {
+        throw new Error("judgeNote.note must be a non-empty string.");
+      }
+      let cleanCandidateId: string | undefined;
+      if (params.judgeNote.candidateTaskId !== undefined) {
+        const trimmedId = params.judgeNote.candidateTaskId.trim();
+        if (!compare.candidateTaskIds.includes(trimmedId)) {
+          throw new Error(
+            `Candidate "${trimmedId}" does not belong to comparison "${compare.compareId}".`,
+          );
+        }
+        cleanCandidateId = trimmedId;
+      }
+      const cleanCriterion = params.judgeNote.criterion
+        ? sanitizeWorkerText(params.judgeNote.criterion.replace(/[\r\n]+/g, " "), false)
+            .trim()
+            .slice(0, 500)
+        : undefined;
+      pendingJudgeNote = {
+        recordedAt: now,
+        note: cleanNote,
+        ...(cleanCriterion ? { criterion: cleanCriterion } : {}),
+        ...(cleanCandidateId ? { candidateTaskId: cleanCandidateId } : {}),
+      };
+    }
+
+    if (params.cancel === true) {
+      for (const tid of compare.candidateTaskIds) {
+        const candidate = this.store.getTaskInProject(compare.projectId, tid);
+        if (
+          candidate &&
+          (candidate.status === "running" ||
+            this.active.has(this.activeKey(compare.projectId, tid)))
+        ) {
+          await this.stopTask(tid, { projectId: compare.projectId });
+        }
+      }
+      if (!compare.cancelledAt) {
+        compare.cancelledAt = now;
+      }
+      if (params.cancelReason?.trim()) {
+        compare.cancelReason = sanitizeWorkerText(params.cancelReason.trim(), false)
+          .trim()
+          .slice(0, 500);
+      }
+      mutated = true;
+    }
+
+    if (pendingJudgeNote) {
+      compare.judgeNotes.push(pendingJudgeNote);
+      mutated = true;
+    }
+
+    const candidateTasks = compare.candidateTaskIds
+      .map((id) => this.store.getTaskInProject(compare.projectId, id))
+      .filter((t): t is TaskRecord => Boolean(t));
+    const derivedStatus = deriveCompareStatus(compare, candidateTasks);
+    if (derivedStatus !== compare.status) {
+      compare.status = derivedStatus;
+      mutated = true;
+    }
+    if (mutated) {
+      compare.updatedAt = now;
+      this.store.saveCompare(compare);
+    }
+
+    const includePatches = Boolean(params.includePatches);
+    const candidates = compare.candidateTaskIds.map((id) =>
+      this.buildCandidateSummary(compare, id, includePatches),
+    );
+    return { compare, candidates };
+  }
+
+  /** Lists comparisons in scope (project or all projects) with live summaries. */
+  listCompares(
+    scope: TaskScope = {},
+    options: { includePatches?: boolean } = {},
+  ): CompareStatusResult[] {
+    let projectId: string | undefined;
+    if (typeof scope.cwd === "string" && scope.cwd.trim().length > 0) {
+      projectId = resolveProject(scope.cwd).projectId;
+    } else if (typeof scope.projectId === "string" && scope.projectId.length > 0 && scope.projectId !== "all") {
+      assertSafeProjectId(scope.projectId);
+      projectId = scope.projectId;
+    }
+
+    const includePatches = Boolean(options.includePatches);
+    const records = this.store.listCompares(projectId);
+    return records.map((record) => {
+      const candidateTasks = record.candidateTaskIds
+        .map((id) => this.store.getTaskInProject(record.projectId, id))
+        .filter((t): t is TaskRecord => Boolean(t));
+      const status = deriveCompareStatus(record, candidateTasks);
+      const compare: CompareRecord = status === record.status ? record : { ...record, status };
+      const candidates = compare.candidateTaskIds.map((id) =>
+        this.buildCandidateSummary(compare, id, includePatches),
+      );
+      return { compare, candidates };
+    });
+  }
+
+  /**
+   * Promotes one winning candidate (with optional non-blocking `graftNotes`
+   * rework) into the standard Commit -> PMQA -> Security -> Merge pipeline and
+   * stops/cleans/archives losing candidates.
+   */
+  async selectCompareWinner(
+    params: SelectCompareWinnerParams,
+  ): Promise<SelectCompareWinnerResult> {
+    const compare = this.assertCompareInProject(params.compareId, params);
+    const projectScope: TaskScope = { projectId: compare.projectId };
+
+    if (compare.winnerTaskId) {
+      throw new Error(
+        `Comparison "${compare.compareId}" already selected winner "${compare.winnerTaskId}".`,
+      );
+    }
+    const candidateTasks = compare.candidateTaskIds
+      .map((id) => this.store.getTaskInProject(compare.projectId, id))
+      .filter((t): t is TaskRecord => Boolean(t));
+    const currentStatus = deriveCompareStatus(compare, candidateTasks);
+    if (compare.cancelledAt || currentStatus === "cancelled") {
+      throw new Error(
+        `Cannot select winner for cancelled comparison "${compare.compareId}".`,
+      );
+    }
+
+    if (!compare.candidateTaskIds.includes(params.winnerTaskId)) {
+      throw new Error(
+        `Task "${params.winnerTaskId}" is not a candidate of comparison "${compare.compareId}".`,
+      );
+    }
+
+    const winnerTask = this.assertTaskInProject(params.winnerTaskId, projectScope);
+    if (
+      winnerTask.status === "running" ||
+      this.active.has(this.activeKey(winnerTask.projectId, winnerTask.taskId))
+    ) {
+      throw new Error(
+        `Cannot select winner "${winnerTask.taskId}" while it is still running. Wait for it to finish or stop it first.`,
+      );
+    }
+
+    const rawGraft = params.graftNotes?.trim();
+    const cleanGraftNotes = rawGraft
+      ? sanitizeWorkerText(rawGraft, true).trim()
+      : undefined;
+    if (rawGraft && !cleanGraftNotes) {
+      throw new Error("graftNotes must contain visible text.");
+    }
+
+    if (cleanGraftNotes) {
+      const workdir = winnerTask.worktreePath ?? winnerTask.cwd;
+      if (!fs.existsSync(workdir)) {
+        throw new Error(`Winner working directory no longer exists: ${workdir}`);
+      }
+      if (winnerTask.engine !== "agy") {
+        const sessionFile =
+          (winnerTask.sessionFile && fs.existsSync(winnerTask.sessionFile)
+            ? winnerTask.sessionFile
+            : undefined) ??
+          this.store.findSessionFile(winnerTask.sessionDir, winnerTask.sessionId);
+        if (!winnerTask.sessionId && !sessionFile) {
+          throw new Error(
+            `No saved ${winnerTask.engine} session found for winning candidate "${winnerTask.taskId}" to apply graftNotes.`,
+          );
+        }
+      }
+    }
+
+    const cleanupLosers = params.cleanupLosers !== false;
+    const archiveLosers = params.archiveLosers !== false;
+    const loserIds = compare.candidateTaskIds.filter((id) => id !== winnerTask.taskId);
+    const cleanedLoserIds: string[] = [];
+    const archivedLoserIds: string[] = [];
+    const loserSummariesList: Array<{
+      taskId: string;
+      engine: string;
+      model?: string;
+      summary: string;
+    }> = [];
+    const loserSummariesMap: Record<string, string> = { ...(compare.loserSummaries ?? {}) };
+
+    for (const loserId of loserIds) {
+      let loser = this.store.getTaskInProject(compare.projectId, loserId);
+      if (!loser) continue;
+
+      if (
+        loser.status === "running" ||
+        this.active.has(this.activeKey(compare.projectId, loserId))
+      ) {
+        loser = await this.stopTask(loserId, projectScope);
+      }
+
+      let loserDiff: DiffSummary | undefined;
+      try {
+        loserDiff = computeDiff(loser, { includePatch: false });
+      } catch {
+        loserDiff = undefined;
+      }
+      const summaryText = summarizeLoserCandidateForGraft(loser, loserDiff);
+      loserSummariesMap[loserId] = summaryText;
+      loserSummariesList.push({
+        taskId: loser.taskId,
+        engine: loser.engine,
+        model: loser.model,
+        summary: summaryText,
+      });
+
+      this.store.updateTask(
+        loserId,
+        (t) => {
+          t.compareRole = "loser";
+        },
+        compare.projectId,
+      );
+
+      if (cleanupLosers) {
+        const refreshedLoser = this.store.getTaskInProject(compare.projectId, loserId);
+        if (refreshedLoser && !refreshedLoser.cleanedUpAt) {
+          this.cleanupTask(
+            loserId,
+            { deleteBranch: true, force: true },
+            projectScope,
+          );
+          cleanedLoserIds.push(loserId);
+        }
+      }
+
+      if (archiveLosers) {
+        const afterCleanup = this.store.getTaskInProject(compare.projectId, loserId);
+        if (afterCleanup && !afterCleanup.archivedAt) {
+          this.archiveTask(loserId, true, projectScope);
+          archivedLoserIds.push(loserId);
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    let updatedWinner = this.store.updateTask(
+      winnerTask.taskId,
+      (t) => {
+        t.compareRole = "winner";
+      },
+      compare.projectId,
+    );
+
+    let graftPrompt: string | undefined;
+    let agyResume: AgyCompareResumePayload | undefined;
+
+    if (cleanGraftNotes) {
+      graftPrompt = buildGraftPrompt({
+        compare,
+        winner: updatedWinner,
+        graftNotes: cleanGraftNotes,
+        loserSummaries: loserSummariesList,
+      });
+      updatedWinner = await this.resume({
+        taskId: updatedWinner.taskId,
+        cwd: updatedWinner.cwd,
+        projectId: compare.projectId,
+        message: graftPrompt,
+        wait: false,
+      });
+      if (updatedWinner.engine === "agy") {
+        const latestRun = updatedWinner.runs[updatedWinner.runs.length - 1];
+        if (latestRun) {
+          agyResume = {
+            taskId: updatedWinner.taskId,
+            agyExecution: buildAgyExecutionContext(updatedWinner, latestRun),
+            prompt: graftPrompt,
+          };
+        }
+      }
+    }
+
+    this.store.appendEvent(
+      updatedWinner.taskId,
+      {
+        seq: Date.now(),
+        timestamp: now,
+        kind: "system",
+        engine: updatedWinner.engine,
+        message: `Selected as winner of comparison "${compare.compareId}"${
+          cleanGraftNotes ? " with graft rework notes" : ""
+        }`,
+      },
+      compare.projectId,
+    );
+
+    const savedCompare: CompareRecord = {
+      ...compare,
+      status: "selected",
+      winnerTaskId: updatedWinner.taskId,
+      selectedAt: now,
+      updatedAt: now,
+      ...(cleanGraftNotes ? { graftNotes: cleanGraftNotes } : {}),
+      loserSummaries: loserSummariesMap,
+    };
+    this.store.saveCompare(savedCompare);
+
+    const candidates = savedCompare.candidateTaskIds.map((id) =>
+      this.buildCandidateSummary(savedCompare, id, false),
+    );
+    return {
+      compare: savedCompare,
+      winner: updatedWinner,
+      candidates,
+      cleanedLoserIds,
+      archivedLoserIds,
+      ...(graftPrompt ? { graftPrompt } : {}),
+      ...(agyResume ? { agyResume } : {}),
+    };
   }
 }
 
