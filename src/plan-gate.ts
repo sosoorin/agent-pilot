@@ -419,6 +419,12 @@ function renderPlanSpecSection(spec: PlanSpec, isCurrent: boolean): string {
   if (spec.verificationCommand?.trim()) {
     lines.push("", "### Verification Command", renderMarkdownCodeFence(spec.verificationCommand, "sh"));
   }
+  const cleanEvidenceRequirement = spec.evidenceRequirement
+    ? cleanPlanProse(spec.evidenceRequirement).trim()
+    : "";
+  if (cleanEvidenceRequirement) {
+    lines.push("", "### Evidence Requirement", cleanEvidenceRequirement);
+  }
   if (spec.designDecisions && spec.designDecisions.length > 0) {
     lines.push("", "### Design Decisions", listOrNone(spec.designDecisions));
   }

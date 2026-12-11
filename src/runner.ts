@@ -40,6 +40,7 @@ import { assertSafeProjectId, resolveProject } from "./project.js";
 import { isTaskSettled } from "./store.js";
 import { getCliAdapter, listAllEngines, type CliAdapter } from "./adapters/registry.js";
 import { BLOCKED_SENTINEL, parseBlockedResponse, sanitizeWorkerText } from "./blocked.js";
+import { renderExecutionDisciplineSection } from "./brief-discipline.js";
 import type { EngineInfo } from "./adapters/types.js";
 import { evaluateReviewGate, latestIndexFor, validateReviewRecord } from "./review-gate.js";
 import type { TaskStore } from "./store.js";
@@ -112,6 +113,7 @@ export interface StartPlanParams {
   thinking?: ThinkingLevel;
   extraContext?: string;
   taskKind?: BriefInput["taskKind"];
+  evidenceRequirement?: string;
   wait?: boolean;
   waitTimeoutSeconds?: number;
   maxRuntimeSeconds?: number;
@@ -138,6 +140,7 @@ export interface RecordPlanParams extends TaskScope {
   contract: string;
   acceptanceCriteria: string[];
   verificationCommand?: string;
+  evidenceRequirement?: string;
   risks?: string[];
   openQuestions?: string[];
   designDecisions?: string[];
@@ -294,6 +297,9 @@ export function renderBriefMarkdown(
     items && items.length > 0 ? items.map((i) => `- ${i}`).join("\n") : `- ${fallback}`;
 
   const cleanTierReason = sanitizeTierReason(gitContext?.tierReason);
+  const cleanEvidenceRequirement = brief.evidenceRequirement
+    ? sanitizeWorkerText(brief.evidenceRequirement, true).trim()
+    : "";
 
   const tierLineParts: string[] = [];
   if (gitContext?.planVersion !== undefined && gitContext.planVersion > 0) {
@@ -332,10 +338,13 @@ export function renderBriefMarkdown(
     brief.verificationCommand?.trim()
       ? `Run before finishing:\n${renderMarkdownCodeFence(brief.verificationCommand, "sh")}`
       : "Run the relevant project build/test checks before finishing.",
+    ...(cleanEvidenceRequirement
+      ? ["", "### Required Behavioral Evidence", cleanEvidenceRequirement]
+      : []),
     "",
     "When done, report:",
     "1. Files created or modified;",
-    "2. Exact verification commands run, exit codes, and test counts;",
+    "2. Exact verification commands run, exit codes, and test counts, plus concrete behavioral evidence (observed before/after behavior, reproduction proof, or benchmark comparison; never infer completion from unexecuted checks or static reading alone);",
     "3. Any remaining assumptions or risks (or 'None').",
     "",
     "## 6. Escalation & Uncertainty Protocol",
@@ -359,6 +368,8 @@ export function renderBriefMarkdown(
     "```",
     "",
     "The controller will answer your question and resume this same session. Do not fabricate an answer or continue past the escalation point.",
+    "",
+    renderExecutionDisciplineSection(brief.taskKind),
   ];
 
   if (gitContext?.worktree) {
@@ -656,11 +667,13 @@ export class AgentRunner {
       reviews: [],
     };
 
+    const evidenceRequirement = params.evidenceRequirement?.trim() || undefined;
     const briefMarkdown = renderBriefMarkdown(
       title,
       {
         goal,
         taskKind: params.taskKind,
+        evidenceRequirement,
         extraContext: params.extraContext,
       },
       { worktree: false },
@@ -715,6 +728,7 @@ export class AgentRunner {
         taskKind: params.taskKind ?? "feature",
         allowedFiles: [],
         forbiddenFiles: [],
+        ...(evidenceRequirement ? { evidenceRequirement } : {}),
         overlapWarnings: [],
         maxPmqaRounds: effective.config.review.pmqa.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
         maxSecurityRounds:
@@ -783,6 +797,7 @@ export class AgentRunner {
       taskKind: params.taskKind ?? "feature",
       allowedFiles: [],
       forbiddenFiles: [],
+      ...(evidenceRequirement ? { evidenceRequirement } : {}),
       overlapWarnings: [],
       maxPmqaRounds: effective.config.review.pmqa.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
       maxSecurityRounds:
@@ -805,7 +820,7 @@ export class AgentRunner {
       "- Summary and recommended worker tier ('small' or 'large' with concise tierReason)",
       "- Ordered implementation steps with target files",
       "- Allowed files and forbidden files",
-      "- Interface/behavior contract, acceptance criteria, and verificationCommand",
+      "- Interface/behavior contract, acceptance criteria, verificationCommand, and evidenceRequirement (concrete behavioral proof)",
       "- Key design decisions, risks, and open questions (plus a self-check summary).",
     ].join("\n");
 
@@ -932,6 +947,12 @@ export class AgentRunner {
 
     const plannerEngine = params.plannerEngine ?? linkedRun?.engine;
     const plannerModel = params.plannerModel?.trim() || linkedRun?.model;
+    const resolvedEvidenceRequirement =
+      params.evidenceRequirement !== undefined
+        ? params.evidenceRequirement.trim() || undefined
+        : previousSpec
+          ? previousSpec.evidenceRequirement
+          : existing.evidenceRequirement;
     const now = new Date().toISOString();
     const nextVersion = (existing.plan?.currentVersion ?? 0) + 1;
 
@@ -954,6 +975,7 @@ export class AgentRunner {
       ...(params.verificationCommand?.trim()
         ? { verificationCommand: params.verificationCommand.trim() }
         : {}),
+      ...(resolvedEvidenceRequirement ? { evidenceRequirement: resolvedEvidenceRequirement } : {}),
       ...(params.risks && params.risks.length > 0 ? { risks: params.risks } : {}),
       ...(params.openQuestions && params.openQuestions.length > 0
         ? { openQuestions: params.openQuestions }
@@ -1012,6 +1034,7 @@ export class AgentRunner {
         task.allowedFiles = [...spec.allowedFiles];
         task.forbiddenFiles = [...spec.forbiddenFiles];
         task.verificationCommand = spec.verificationCommand;
+        task.evidenceRequirement = spec.evidenceRequirement;
         if (spec.taskKind) task.taskKind = spec.taskKind;
         task.modelTier = spec.recommendedTier;
         task.tierReason = spec.tierReason;
@@ -1490,6 +1513,13 @@ export class AgentRunner {
       ) {
         contractConflicts.push("verificationCommand");
       }
+      if (
+        params.brief?.evidenceRequirement !== undefined &&
+        (params.brief.evidenceRequirement.trim() || undefined) !==
+          (spec.evidenceRequirement?.trim() || undefined)
+      ) {
+        contractConflicts.push("evidenceRequirement");
+      }
       if (contractConflicts.length > 0) {
         throw new Error(
           `Cannot override approved Plan v${spec.version} contract field(s) (${contractConflicts.join(", ")}) during pilot_dispatch(taskId). Revise the plan via pilot_record_plan and re-approve instead.`,
@@ -1514,6 +1544,7 @@ export class AgentRunner {
         contract: spec.contract,
         acceptanceCriteria: spec.acceptanceCriteria,
         verificationCommand: spec.verificationCommand,
+        evidenceRequirement: spec.evidenceRequirement,
         extraContext: params.brief?.extraContext?.trim() || spec.extraContext,
       };
 
@@ -1597,6 +1628,7 @@ export class AgentRunner {
             t.allowedFiles = allowedFiles;
             t.forbiddenFiles = forbiddenFiles;
             t.verificationCommand = finalBrief.verificationCommand;
+            t.evidenceRequirement = finalBrief.evidenceRequirement;
             t.overlapWarnings = overlapWarnings;
             t.maxPmqaRounds =
               params.maxPmqaRounds ??
@@ -1685,6 +1717,7 @@ export class AgentRunner {
           t.allowedFiles = allowedFiles;
           t.forbiddenFiles = forbiddenFiles;
           t.verificationCommand = finalBrief.verificationCommand;
+          t.evidenceRequirement = finalBrief.evidenceRequirement;
           t.overlapWarnings = overlapWarnings;
           t.maxPmqaRounds =
             params.maxPmqaRounds ??
@@ -1815,9 +1848,11 @@ export class AgentRunner {
       fallbackAutoModel: (engine) => this.fallbackAutoModel(engine),
     });
 
+    const evidenceRequirement = params.brief?.evidenceRequirement?.trim() || undefined;
     const brief: BriefInput = {
       ...params.brief,
       goal,
+      evidenceRequirement,
     };
     const allowedFiles = brief.allowedFiles ?? [];
     const forbiddenFiles = brief.forbiddenFiles ?? [];
@@ -1909,6 +1944,7 @@ export class AgentRunner {
         allowedFiles,
         forbiddenFiles,
         verificationCommand: brief.verificationCommand,
+        ...(brief.evidenceRequirement ? { evidenceRequirement: brief.evidenceRequirement } : {}),
         overlapWarnings,
         maxPmqaRounds:
           params.maxPmqaRounds ??
@@ -1978,6 +2014,7 @@ export class AgentRunner {
       allowedFiles,
       forbiddenFiles,
       verificationCommand: brief.verificationCommand,
+      ...(brief.evidenceRequirement ? { evidenceRequirement: brief.evidenceRequirement } : {}),
       overlapWarnings,
       maxPmqaRounds:
         params.maxPmqaRounds ??

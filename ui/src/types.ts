@@ -8,6 +8,14 @@ export type TaskStatus =
   | "failed"
   | "stopped";
 
+export type TaskKind =
+  | "feature"
+  | "bug"
+  | "refactor"
+  | "perf"
+  | "chore"
+  | "research";
+
 export type FilterKind = TaskFilterKind;
 
 export type BlockedReasonKind =
@@ -399,6 +407,7 @@ export interface PlanSpec {
   contract: string;
   acceptanceCriteria: string[];
   verificationCommand?: string;
+  evidenceRequirement?: string;
   risks?: string[];
   openQuestions?: string[];
   designDecisions?: string[];

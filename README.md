@@ -1,6 +1,6 @@
 # Agent Pilot
 
-**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs (**`pi`**, **`claude`**, **`codex`**) and the native Antigravity **`agy`** subagent into observable, structured workers — letting you route every workflow stage to a different engine with Git worktree isolation, a desktop console, and a Kander-inspired two-stage review gate.
+**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs (**`pi`**, **`claude`**, **`codex`**) and the native Antigravity **`agy`** subagent into observable, structured workers — letting you route every workflow stage to a different engine with Git worktree isolation, a desktop console, a Stage 0 Contract Gate, and a Two-Key Evidence Gate.
 
 ## Supported Engines
 
@@ -16,19 +16,19 @@ Missing or uninstalled CLIs are reported by `pilot_list_engines` and fail gracef
 ## Key Features
 
 - **Per-stage engine routing**: Route `plan`, `plan_review`, `tiers.small`, `tiers.large`, `tiers.research`, `review.pmqa`, and `review.security` independently ([Configuration](./docs/configuration.md)).
-- **1 Task = 1 Card + Stage 0 Plan Gate**: Track planning, independent `CARD_REVIEW`, user Intake Gate approval, implementation, and reviews on a single task card ([Workflow & Gates](./docs/workflow.md#stage-0-plan-gate)).
+- **1 Task = 1 Card + Stage 0 Contract Gate**: Track planning, independent Plan Review, user approval, `taskKind`-driven execution discipline (incl. `perf`), `evidenceRequirement` checks, and reviews on a single task card ([Workflow & Gates](./docs/workflow.md#stage-0-contract-gate)).
 - **Project & Git worktree isolation**: Physically isolate tasks per Git repository and run write-capable tasks on dedicated `agent-pilot/<taskId>` worktrees ([Architecture & Storage](./docs/architecture.md#project-isolation--storage)).
-- **Two-stage `PMQA` + `Security` gate**: Enforce independent per-role review gates (`PASS | FAIL | N/A`), `securitySurface` triggers, and circuit breakers before merge ([Two-Stage Review Gate](./docs/workflow.md#two-stage-review-gate-kander-inspired)).
+- **Two-Key Evidence Gate (`PMQA` + `Security`)**: Enforce independent per-role review gates (`PASS | FAIL | N/A`), behavioral-evidence & minimalism checks, `securitySurface` triggers, and circuit breakers before merge ([Two-Key Evidence Gate](./docs/workflow.md#two-key-evidence-gate)).
 - **Interactive Desktop Console**: Monitor timelines, diffs, plans, split `PMQA | Security` reviews, and stage routing from Antigravity's side pane or sidebar ([Desktop Console](./docs/architecture.md#desktop-console)).
 - **Bundled Workflow Skills**: Ships `agent-pilot`, `agent-pilot-plan`, `agent-pilot-pmqa`, and `agent-pilot-security` skills with full rubrics and prompts ([Plugin Bundle](./docs/configuration.md#plugin-bundle--mcp-registration)).
 
 ## Workflow at a Glance
 
 ```text
-Plan Gate (Stage 0) ──▶ Worktree Dispatch ──▶ Commit ──▶ Two-Stage Review (PMQA + Security) ──▶ Merge
+Contract Gate (Stage 0) ──▶ Worktree Dispatch ──▶ Commit ──▶ Two-Key Evidence Gate (PMQA + Security) ──▶ Merge
 ```
 
-Complex (`large`) or policy-`required` tasks go through `pilot_plan` → `CARD_REVIEW` → `pilot_approve_plan` before `pilot_dispatch` freezes `plan.md` onto an isolated worktree; `pilot_commit` snapshots changes for independent `PMQA` and `Security` reviews before `pilot_merge` integrates and cleans up. See [Workflow & Engineering Gates](./docs/workflow.md).
+Complex (`large`) or policy-`required` tasks go through `pilot_plan` → `pilot_record_plan_review` → `pilot_approve_plan` before `pilot_dispatch` freezes `plan.md` onto an isolated worktree; generated `brief.md` embeds `taskKind`-specific execution discipline (`feature` | `bug` | `refactor` | `perf` | `chore` | `research`) and optional `evidenceRequirement`, and `pilot_commit` snapshots changes for independent `PMQA` and `Security` reviews before `pilot_merge` integrates and cleans up. See [Workflow & Engineering Gates](./docs/workflow.md).
 
 ## Prerequisites
 
@@ -53,7 +53,7 @@ Stage routing lives in `${PLUGIN_DATA}/config.json` with optional per-repo overr
 
 | Guide | Covers |
 | --- | --- |
-| [Workflow & Engineering Gates](./docs/workflow.md) | `1 Task = 1 Card`, Stage 0 Plan Gate, Git worktree lifecycle, Two-Stage `PMQA` + `Security` gate |
+| [Workflow & Engineering Gates](./docs/workflow.md) | `1 Task = 1 Card`, Stage 0 Contract Gate, `taskKind` discipline, Git worktree lifecycle, Two-Key Evidence Gate (`PMQA` + `Security`) |
 | [Configuration & Deployment](./docs/configuration.md) | `config.json` schema, tier selection, AGY rules, env vars, plugin bundle layout & skills |
 | [MCP Tools Reference](./docs/mcp-tools.md) | Project-scoping rules and all 21 `pilot_*` MCP tools |
 | [Architecture, Storage & Console](./docs/architecture.md) | Process orchestration, `<dataDir>` isolation & migration, task lifecycle, Desktop Console UI |
@@ -76,4 +76,4 @@ pnpm run deploy      # Build and install to ~/.gemini/config/plugins/agent-pilot
 
 Released under the [MIT License](./LICENSE).
 
-Agent Pilot is an independent third-party community plugin and is not affiliated with Google, Antigravity, Anthropic, OpenAI, or the `pi` project. Users are responsible for complying with the terms of service of their configured model providers. Its engineering gates (baseline freezing, worktree isolation, review whitelists, and circuit breakers) are inspired by Kander's workflow patterns.
+Agent Pilot is an independent third-party community plugin and is not affiliated with Google, Antigravity, Anthropic, OpenAI, or the `pi` project. Users are responsible for complying with the terms of service of their configured model providers. Its engineering gates (baseline freezing, worktree isolation, review whitelists, and circuit breakers) are inspired by Kander's workflow patterns, and its `taskKind`-driven execution discipline, minimalism checks, and behavioral-evidence standards draw inspiration from `pstack`.

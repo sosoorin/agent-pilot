@@ -1543,6 +1543,193 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
         arguments: { cwd: planRepoDir, taskId: planTaskId },
       });
       assert.equal(stopPromoted.isError, undefined);
+
+      // --- perf taskKind & evidenceRequirement wire checks across pilot_plan, pilot_record_plan, and pilot_dispatch ---
+      const perfPlanCall = await client.callTool({
+        name: "pilot_plan",
+        arguments: {
+          cwd: planRepoDir,
+          title: "Perf wire smoke",
+          goal: "Verify perf taskKind and evidenceRequirement over MCP",
+          taskKind: "perf",
+          evidenceRequirement: "Capture identical-condition benchmark before and after",
+        },
+      });
+      assert.equal(perfPlanCall.isError, undefined);
+      const perfPlanPayload = perfPlanCall.structuredContent as {
+        task?: { taskId: string; taskKind?: string };
+        brief?: string;
+      };
+      const perfTaskId = perfPlanPayload.task?.taskId ?? "";
+      assert.ok(perfTaskId);
+      assert.equal(perfPlanPayload.task?.taskKind, "perf");
+      assert.match(perfPlanPayload.brief ?? "", /\*\*Task Kind:\*\* `perf`/);
+      assert.match(
+        perfPlanPayload.brief ?? "",
+        /### Required Behavioral Evidence\nCapture identical-condition benchmark before and after/,
+      );
+
+      const perfRec1 = await client.callTool({
+        name: "pilot_record_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: perfTaskId,
+          summary: "Perf v1",
+          recommendedTier: "small",
+          tierReason: "Single benchmark target",
+          steps: [{ title: "Benchmark", description: "Measure baseline and optimized", files: ["README.md"] }],
+          allowedFiles: ["README.md"],
+          contract: "Keep README valid",
+          acceptanceCriteria: ["Benchmark improved"],
+        },
+      });
+      assert.equal(perfRec1.isError, undefined);
+      const perfRec1Payload = perfRec1.structuredContent as {
+        spec?: { taskKind?: string; evidenceRequirement?: string };
+        planMarkdown?: string;
+      };
+      assert.equal(perfRec1Payload.spec?.taskKind, "perf");
+      assert.equal(
+        perfRec1Payload.spec?.evidenceRequirement,
+        "Capture identical-condition benchmark before and after",
+      );
+      assert.match(
+        perfRec1Payload.planMarkdown ?? "",
+        /### Evidence Requirement\nCapture identical-condition benchmark before and after/,
+      );
+
+      // Passing whitespace-only clears the carried-forward evidenceRequirement over MCP.
+      const perfRec2Clear = await client.callTool({
+        name: "pilot_record_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: perfTaskId,
+          summary: "Perf v2 cleared",
+          recommendedTier: "small",
+          tierReason: "Single benchmark target",
+          steps: [{ title: "Benchmark", description: "Measure baseline", files: ["README.md"] }],
+          allowedFiles: ["README.md"],
+          contract: "Keep README valid",
+          acceptanceCriteria: ["Benchmark improved"],
+          evidenceRequirement: "   ",
+        },
+      });
+      assert.equal(perfRec2Clear.isError, undefined);
+      assert.equal(
+        (perfRec2Clear.structuredContent as { spec?: { evidenceRequirement?: string } }).spec
+          ?.evidenceRequirement,
+        undefined,
+      );
+
+      // Re-record v3 with evidenceRequirement, review + approve, and promote via pilot_dispatch(taskId).
+      const perfRec3 = await client.callTool({
+        name: "pilot_record_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: perfTaskId,
+          summary: "Perf v3",
+          recommendedTier: "small",
+          tierReason: "Single benchmark target",
+          steps: [{ title: "Benchmark", description: "Measure baseline and optimized", files: ["README.md"] }],
+          allowedFiles: ["README.md"],
+          contract: "Keep README valid",
+          acceptanceCriteria: ["Benchmark improved"],
+          evidenceRequirement: "Verify before/after timing delta",
+        },
+      });
+      assert.equal(perfRec3.isError, undefined);
+      const perfPlanReview = await client.callTool({
+        name: "pilot_record_plan_review",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: perfTaskId,
+          verdict: "PASS",
+          summary: "Perf plan v3 passes contract gate",
+        },
+      });
+      assert.equal(perfPlanReview.isError, undefined);
+      const perfApprove = await client.callTool({
+        name: "pilot_approve_plan",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: perfTaskId,
+          decision: "approve",
+          planVersion: 3,
+        },
+      });
+      assert.equal(perfApprove.isError, undefined);
+      const perfConflictDispatch = await client.callTool({
+        name: "pilot_dispatch",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: perfTaskId,
+          engine: "agy",
+          evidenceRequirement: "Conflicting requirement",
+        },
+      });
+      assert.equal(perfConflictDispatch.isError, true);
+      assert.match(textOf(perfConflictDispatch), /evidenceRequirement/);
+      const perfPromoted = await client.callTool({
+        name: "pilot_dispatch",
+        arguments: {
+          cwd: planRepoDir,
+          taskId: perfTaskId,
+          engine: "agy",
+          evidenceRequirement: "Verify before/after timing delta",
+        },
+      });
+      assert.equal(perfPromoted.isError, undefined);
+      const perfPromotedPayload = perfPromoted.structuredContent as {
+        task?: { taskKind?: string; worktree: boolean };
+        brief?: string;
+      };
+      assert.equal(perfPromotedPayload.task?.taskKind, "perf");
+      assert.equal(perfPromotedPayload.task?.worktree, true);
+      assert.match(
+        perfPromotedPayload.brief ?? "",
+        /### Required Behavioral Evidence\nVerify before\/after timing delta/,
+      );
+      await client.callTool({
+        name: "pilot_stop",
+        arguments: { cwd: planRepoDir, taskId: perfTaskId },
+      });
+
+      // Direct pilot_dispatch forwards taskKind="perf" & evidenceRequirement, and enforces 4000-char limit.
+      const oversizedEvidence = await client.callTool({
+        name: "pilot_dispatch",
+        arguments: {
+          cwd: planRepoDir,
+          title: "Oversized evidence",
+          engine: "agy",
+          tier: "research",
+          toolProfile: "read_only",
+          goal: "Test max length",
+          evidenceRequirement: "x".repeat(4001),
+        },
+      });
+      assert.equal(oversizedEvidence.isError, true);
+
+      const directPerfRo = await client.callTool({
+        name: "pilot_dispatch",
+        arguments: {
+          cwd: planRepoDir,
+          title: "Direct perf read-only smoke",
+          engine: "agy",
+          tier: "research",
+          toolProfile: "read_only",
+          taskKind: "perf",
+          goal: "Profile read path",
+          evidenceRequirement: "Report p50/p95 timings",
+        },
+      });
+      assert.equal(directPerfRo.isError, undefined);
+      const directPerfPayload = directPerfRo.structuredContent as {
+        task?: { taskKind?: string };
+        brief?: string;
+      };
+      assert.equal(directPerfPayload.task?.taskKind, "perf");
+      assert.match(directPerfPayload.brief ?? "", /\*\*Task Kind:\*\* `perf`/);
+      assert.match(directPerfPayload.brief ?? "", /### Required Behavioral Evidence\nReport p50\/p95 timings/);
     } finally {
       fs.rmSync(planRepoDir, { recursive: true, force: true });
     }

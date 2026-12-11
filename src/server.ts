@@ -56,6 +56,17 @@ const OPTIONAL_PROJECT_ID_FIELD = z
     "Optional owning projectId. When provided, the task must belong to this project.",
   );
 
+const TaskKindSchema = z.enum(["feature", "bug", "refactor", "perf", "chore", "research"]);
+
+const EVIDENCE_REQUIREMENT_FIELD = z
+  .string()
+  .trim()
+  .max(4000)
+  .optional()
+  .describe(
+    "Optional concrete behavioral proof required before completion (e.g. failing-then-passing regression proof, before/after benchmark comparison, or contract parity checks).",
+  );
+
 function summarizeTask(
   task: TaskRecord,
   reviewGate?: ReviewGateSummary,
@@ -478,10 +489,8 @@ export function createAgentPilotServer(
           .max(32000)
           .optional()
           .describe("Additional background context or constraints."),
-        taskKind: z
-          .enum(["feature", "bug", "refactor", "chore", "research"])
-          .optional()
-          .describe("Task category (default 'feature')."),
+        taskKind: TaskKindSchema.optional().describe("Task category (default 'feature')."),
+        evidenceRequirement: EVIDENCE_REQUIREMENT_FIELD,
         wait: z.boolean().optional().describe("Wait for CLI planning completion (default true)."),
         waitTimeoutSeconds: z.number().int().min(1).max(1800).optional(),
         maxRuntimeSeconds: z.number().int().min(10).max(7200).optional(),
@@ -539,10 +548,7 @@ export function createAgentPilotServer(
           .max(16000)
           .optional()
           .describe("Refined task goal (defaults to prior goal)."),
-        taskKind: z
-          .enum(["feature", "bug", "refactor", "chore", "research"])
-          .optional()
-          .describe("Task category."),
+        taskKind: TaskKindSchema.optional().describe("Task category."),
         steps: z
           .array(
             z.object({
@@ -568,6 +574,7 @@ export function createAgentPilotServer(
           .max(100)
           .describe("Testable acceptance criteria."),
         verificationCommand: z.string().trim().max(2000).optional(),
+        evidenceRequirement: EVIDENCE_REQUIREMENT_FIELD,
         risks: z.array(z.string().trim().min(1).max(2000)).max(50).optional(),
         openQuestions: z.array(z.string().trim().min(1).max(2000)).max(50).optional(),
         designDecisions: z.array(z.string().trim().min(1).max(2000)).max(50).optional(),
@@ -790,10 +797,9 @@ export function createAgentPilotServer(
           .min(1)
           .optional()
           .describe("Clear description of the desired change or analysis goal (required when taskId is omitted)."),
-        taskKind: z
-          .enum(["feature", "bug", "refactor", "chore", "research"])
-          .optional()
-          .describe("Task category used by review whitelist evaluation (default 'feature')."),
+        taskKind: TaskKindSchema.optional().describe(
+          "Task category used by review whitelist evaluation and brief execution discipline (default 'feature').",
+        ),
         allowedFiles: z
           .array(z.string())
           .optional()
@@ -814,6 +820,7 @@ export function createAgentPilotServer(
           .string()
           .optional()
           .describe("Exact build/lint/test command the worker must run before finishing."),
+        evidenceRequirement: EVIDENCE_REQUIREMENT_FIELD,
         extraContext: z
           .string()
           .optional()
@@ -859,6 +866,7 @@ export function createAgentPilotServer(
             contract: args.contract,
             acceptanceCriteria: args.acceptanceCriteria,
             verificationCommand: args.verificationCommand,
+            evidenceRequirement: args.evidenceRequirement,
             extraContext: args.extraContext,
           },
         });

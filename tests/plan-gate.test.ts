@@ -1318,3 +1318,205 @@ test("Security-1, Security-3, Security-4, Security-5, Security-6: rejection lock
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("evidenceRequirement persists, inherits, clears on whitespace, sanitizes, and locks on dispatch freeze", async () => {
+  const dataDir = tempDir("ev-data");
+  const repoDir = tempDir("ev-repo");
+  const binDir = tempDir("ev-bin");
+  const prevPiBin = process.env.PI_BIN;
+  try {
+    initGitRepo(repoDir);
+
+    // ANSI/bidi-only or whitespace-only evidenceRequirement must NOT emit an empty heading in plan.md.
+    const emptyMd = renderPlanMarkdown("Blank evidence", {
+      status: "drafted",
+      policy: "auto",
+      requireApproval: true,
+      requirePlanReview: true,
+      maxPlanReviewRounds: 3,
+      currentVersion: 1,
+      reviews: [],
+      revisions: [
+        {
+          version: 1,
+          summary: "Summary",
+          recommendedTier: "small",
+          tierReason: "Scoped",
+          goal: "Goal",
+          steps: [{ title: "Step 1", description: "Do it" }],
+          allowedFiles: ["src/app.ts"],
+          forbiddenFiles: [],
+          contract: "Contract",
+          acceptanceCriteria: ["AC"],
+          evidenceRequirement: "\u001b[31m\u202e   \u001b[0m",
+          createdAt: "2026-12-11T00:00:00.000Z",
+        },
+      ],
+    });
+    assert.equal(emptyMd.includes("### Evidence Requirement"), false);
+
+    // CLI planning prompt receives initial evidenceRequirement via brief.md + prompt checklist.
+    const recordFile = path.join(binDir, "ev-cli.jsonl");
+    process.env.PI_BIN = writeFakePiBin(binDir, recordFile, { mode: "success" });
+    saveGlobalConfig(dataDir, { plan: { engine: "pi", model: "fake/planner" } });
+
+    const store = new TaskStore(dataDir);
+    const runner = new AgentRunner(store);
+
+    const cliStarted = await runner.startPlan({
+      title: "CLI perf plan",
+      cwd: repoDir,
+      goal: "Benchmark hot path",
+      taskKind: "perf",
+      evidenceRequirement: "Baseline vs after p95 under 10k items",
+    });
+    assert.equal(cliStarted.task.taskKind, "perf");
+    assert.equal(cliStarted.task.evidenceRequirement, "Baseline vs after p95 under 10k items");
+    const cliBrief = store.readBrief(cliStarted.task.taskId, cliStarted.task.projectId);
+    assert.match(cliBrief, /### Required Behavioral Evidence\nBaseline vs after p95 under 10k items/);
+    assert.match(cliBrief, /\*\*Task Kind:\*\* `perf`/);
+
+    const invocations = fs
+      .readFileSync(recordFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[] });
+    const promptArg = invocations[0]?.args.join("\n") ?? "";
+    assert.match(promptArg, /Baseline vs after p95 under 10k items/);
+    assert.match(promptArg, /evidenceRequirement/);
+
+    // Switch back to agy for full inherit / clear / freeze-guard lifecycle.
+    saveGlobalConfig(dataDir, { plan: { engine: "agy", agyModel: "pro", requirePlanReview: false } });
+
+    const started = await runner.startPlan({
+      title: "Perf lifecycle",
+      cwd: repoDir,
+      goal: "Optimize src/app.ts",
+      taskKind: "perf",
+      evidenceRequirement: "Initial p95 < 10ms",
+    });
+    const taskId = started.task.taskId;
+    assert.equal(started.task.evidenceRequirement, "Initial p95 < 10ms");
+
+    // v1 omits evidenceRequirement -> inherits from TaskRecord.evidenceRequirement.
+    const v1 = runner.recordPlan({
+      taskId,
+      cwd: repoDir,
+      summary: "Plan v1",
+      recommendedTier: "small",
+      tierReason: "Single file",
+      steps: [{ title: "Step 1", description: "Optimize", files: ["src/app.ts"] }],
+      allowedFiles: ["src/app.ts"],
+      contract: "Preserve exports",
+      acceptanceCriteria: ["Passes"],
+    });
+    assert.equal(v1.spec.taskKind, "perf");
+    assert.equal(v1.spec.evidenceRequirement, "Initial p95 < 10ms");
+    assert.equal(v1.task.evidenceRequirement, "Initial p95 < 10ms");
+    assert.match(store.readPlanMarkdown(taskId, v1.task.projectId), /### Evidence Requirement\nInitial p95 < 10ms/);
+
+    // v2 omits evidenceRequirement -> inherits from v1 PlanSpec.
+    const v2 = runner.recordPlan({
+      taskId,
+      cwd: repoDir,
+      summary: "Plan v2",
+      recommendedTier: "small",
+      tierReason: "Single file",
+      steps: [{ title: "Step 1", description: "Optimize more", files: ["src/app.ts"] }],
+      allowedFiles: ["src/app.ts"],
+      contract: "Preserve exports",
+      acceptanceCriteria: ["Passes"],
+    });
+    assert.equal(v2.spec.evidenceRequirement, "Initial p95 < 10ms");
+
+    // v3 passes whitespace-only -> explicitly clears carried-forward requirement.
+    const v3 = runner.recordPlan({
+      taskId,
+      cwd: repoDir,
+      summary: "Plan v3 cleared",
+      recommendedTier: "small",
+      tierReason: "Single file",
+      steps: [{ title: "Step 1", description: "Optimize", files: ["src/app.ts"] }],
+      allowedFiles: ["src/app.ts"],
+      contract: "Preserve exports",
+      acceptanceCriteria: ["Passes"],
+      evidenceRequirement: "   ",
+    });
+    assert.equal(v3.spec.evidenceRequirement, undefined);
+    assert.equal(v3.task.evidenceRequirement, undefined);
+    const planMdAfterClear = store.readPlanMarkdown(taskId, v3.task.projectId);
+    const v3SectionEnd = planMdAfterClear.indexOf("## Plan v2");
+    const v3Section = planMdAfterClear.slice(0, v3SectionEnd);
+    assert.equal(v3Section.includes("### Evidence Requirement"), false);
+
+    // v4 sets a new requirement (with ANSI/bidi to verify sanitization).
+    const v4 = runner.recordPlan({
+      taskId,
+      cwd: repoDir,
+      summary: "Plan v4 with proof",
+      recommendedTier: "large",
+      tierReason: "Needs full verification",
+      steps: [{ title: "Step 1", description: "Optimize", files: ["src/app.ts"] }],
+      allowedFiles: ["src/app.ts"],
+      contract: "Preserve exports",
+      acceptanceCriteria: ["Passes"],
+      evidenceRequirement: "Run\u001b[31m benchmark\u202e\nBefore <= After",
+    });
+    assert.equal(v4.task.evidenceRequirement, "Run\u001b[31m benchmark\u202e\nBefore <= After");
+    const planMdV4 = store.readPlanMarkdown(taskId, v4.task.projectId);
+    assert.match(planMdV4, /### Evidence Requirement\nRun benchmark\nBefore <= After/);
+
+    runner.approvePlan({ taskId, cwd: repoDir, decision: "approve", planVersion: 4 });
+
+    // Branch A freeze guard rejects conflicting brief.evidenceRequirement (including empty string clearing).
+    for (const conflicting of ["Different proof", ""]) {
+      await assert.rejects(
+        () =>
+          runner.dispatch({
+            taskId,
+            cwd: repoDir,
+            engine: "agy",
+            brief: { evidenceRequirement: conflicting },
+          }),
+        /Cannot override approved Plan v4 contract field\(s\) \(evidenceRequirement\)/,
+      );
+    }
+
+    // Matching evidenceRequirement promotes cleanly and flows into final brief & TaskRecord.
+    const promoted = await runner.dispatch({
+      taskId,
+      cwd: repoDir,
+      engine: "agy",
+      brief: { evidenceRequirement: "Run\u001b[31m benchmark\u202e\nBefore <= After" },
+    });
+    assert.equal(promoted.taskKind, "perf");
+    assert.equal(promoted.evidenceRequirement, "Run\u001b[31m benchmark\u202e\nBefore <= After");
+    const promotedBrief = store.readBrief(promoted.taskId, promoted.projectId);
+    assert.match(promotedBrief, /\*\*Task Kind:\*\* `perf`/);
+    assert.match(promotedBrief, /### Required Behavioral Evidence\nRun benchmark\nBefore <= After/);
+
+    // Branch B direct dispatch persists evidenceRequirement on TaskRecord & brief.md.
+    const directRo = await runner.dispatch({
+      title: "Direct research with evidence",
+      cwd: repoDir,
+      engine: "agy",
+      tier: "research",
+      toolProfile: "read_only",
+      brief: {
+        goal: "Audit module",
+        taskKind: "research",
+        evidenceRequirement: "Cite exact file:line for every call site",
+      },
+    });
+    assert.equal(directRo.evidenceRequirement, "Cite exact file:line for every call site");
+    const directBrief = store.readBrief(directRo.taskId, directRo.projectId);
+    assert.match(directBrief, /\*\*Task Kind:\*\* `research`/);
+    assert.match(directBrief, /### Required Behavioral Evidence\nCite exact file:line for every call site/);
+  } finally {
+    if (prevPiBin === undefined) delete process.env.PI_BIN;
+    else process.env.PI_BIN = prevPiBin;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});

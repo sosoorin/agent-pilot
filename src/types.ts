@@ -12,6 +12,14 @@ export type TaskStatus =
   | "failed"
   | "stopped";
 
+export type TaskKind =
+  | "feature"
+  | "bug"
+  | "refactor"
+  | "perf"
+  | "chore"
+  | "research";
+
 export type RunStage =
   | "implement"
   | "rework"
@@ -153,6 +161,7 @@ export interface PlanSpec {
   contract: string;
   acceptanceCriteria: string[];
   verificationCommand?: string;
+  evidenceRequirement?: string;
   risks?: string[];
   openQuestions?: string[];
   designDecisions?: string[];
@@ -330,8 +339,9 @@ export interface BriefInput {
   contract?: string;
   acceptanceCriteria?: string[];
   verificationCommand?: string;
+  evidenceRequirement?: string;
   extraContext?: string;
-  taskKind?: "feature" | "bug" | "refactor" | "chore" | "research";
+  taskKind?: TaskKind;
 }
 
 /**
@@ -399,10 +409,11 @@ export interface TaskRecord {
   sessionDir: string;
   sessionId?: string;
   sessionFile?: string;
-  taskKind: "feature" | "bug" | "refactor" | "chore" | "research";
+  taskKind: TaskKind;
   allowedFiles: string[];
   forbiddenFiles: string[];
   verificationCommand?: string;
+  evidenceRequirement?: string;
   overlapWarnings: string[];
   maxPmqaRounds: number;
   maxSecurityRounds: number;

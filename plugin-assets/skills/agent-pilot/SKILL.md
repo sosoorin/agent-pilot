@@ -48,9 +48,13 @@ description: >
 1. **5-Dim Tier**: Score **Scope** (>3 files/multi-module/shared), **Contract** (APIs/schemas/state), **State** (concurrency/caching/
    migrations/retries/side effects), **Security** (auth/untrusted input/exec/paths/secrets), **Uncertainty** (unclear cause/fuzzy spec/
    risky refactor). Hard fallback `large` if any applies or uncertain; `small` only if all 5 bounded; standalone `read_only` -> `research`.
-2. **Plan Gate**: If `plan.policy === "required"` or `"auto"` + `large`, open via `pilot_plan`, load **`agent-pilot-plan`**, promote via `pilot_dispatch(taskId, cwd)`.
-3. **Direct Dispatch** (`read_only`, `"skip"`, `"auto"` + `small`): pass `cwd`, `title`, `tier`, `goal` (+ `tierReason`, `allowedFiles`, `forbiddenFiles`,
-   `contract`, `acceptanceCriteria`, `verificationCommand`); `wait: true` blocks CLI (`false` async; `agy` returns `{ task, lastRun, workdir, brief, agyExecution }`).
+2. **Plan Gate (Contract Gate)**: If `plan.policy === "required"` or `"auto"` + `large`, open via `pilot_plan` (pass `taskKind` from
+   `feature|bug|refactor|perf|chore|research` and `evidenceRequirement?` when concrete behavioral proof is needed), load **`agent-pilot-plan`**,
+   promote via `pilot_dispatch(taskId, cwd)`.
+3. **Direct Dispatch** (`read_only`, `"skip"`, `"auto"` + `small`): pass `cwd`, `title`, `tier`, `goal` (+ `tierReason`, `taskKind`, `allowedFiles`,
+   `forbiddenFiles`, `contract`, `acceptanceCriteria`, `verificationCommand`, `evidenceRequirement`); `wait: true` blocks CLI (`false` async; `agy`
+   returns `{ task, lastRun, workdir, brief, agyExecution }`). `brief.md` embeds `taskKind`-specific `## Execution Discipline` (defaulting to
+   `feature`), and `perf` triggers required review.
 4. **Native `agy`**: Run `invoke_subagent` strictly in `workdir` on `task.branch`; settle via `pilot_update_task(taskId, cwd, status:
    "completed"|"blocked"|"failed", model: <resolved>, summary, finalResponse?)` (`blocked`/`error` as needed). Optional: `pilot_console`.
 
@@ -65,9 +69,9 @@ description: >
 ## Step 4: Controller Self-Check
 
 1. `pilot_diff(taskId, cwd, includePatch: true)`: `forbiddenViolations` empty; edits match scope.
-2. Re-run `verificationCommand` in `workdir` **after** final edit; `pilot_commit` clean snapshot on `agent-pilot/<taskId>`.
+2. Re-run `verificationCommand` and verify `evidenceRequirement` (concrete behavioral proof: repro before/after, identical-condition benchmark for `perf`, or passing contract tests) in `workdir` **after** final edit; `pilot_commit` clean snapshot on `agent-pilot/<taskId>`.
 
-## Step 5: Two-Stage Review Evidence Gate
+## Step 5: Two-Key Evidence Gate
 
 - **Pre-Review Commit Gate**: `pilot_record_pmqa`/`pilot_record_security` (`PASS`/`FAIL`) reject dirty worktrees; `pilot_commit(taskId, cwd, message)` first.
 - **Review Whitelist (`pilot_diff.reviewWhitelist`)**: Untriggered (`required === false`, no security/contract/test-relaxation edits) still
@@ -75,7 +79,7 @@ description: >
   Tell user `"Review whitelist not triggered; PMQA and Security accounted for (N/A where policy allows, otherwise reviewed)"` + `codeFiles`/`codeLines`.
 - **Fresh Isolated Reviewers**: Attach via `pilot_run_stage(taskId, cwd, stage: "pmqa"|"security", prompt)` (CLI isolated session dir; `agy`
   optional `pilot_run_stage` + clean `invoke_subagent("research", Model=<resolved>)` auto-settled by `pilot_record_*`). Never resume worker or
-  `pilot_dispatch`. Pass `workdir`, brief (`goal`, `contract`, `acceptanceCriteria`, `forbiddenFiles`), `baseCommit..HEAD` diff/patch, Step 4 verification.
+  `pilot_dispatch`. Pass `workdir`, brief (`goal`, `contract`, `acceptanceCriteria`, `evidenceRequirement`, `forbiddenFiles`), `baseCommit..HEAD` diff/patch, Step 4 verification & behavioral evidence.
 - **Shared Severity & Dispositions**:
   | Severity | Bucket | Verdict |
   | --- | --- | --- |
@@ -110,5 +114,6 @@ description: >
    `"controller"`) and **carry forward `securitySurface: true` + `securitySurfaceReason`** if any prior PMQA round flagged it.
 3. **Circuit Breaker**: At `review.<role>.maxRounds` (`maxPmqaRounds`/`maxSecurityRounds`, `1-5`), stop and ask user to escalate, accept risk, or take over.
 4. **Merge & Report**: Once `reviewGate.closed === true`, run `pilot_merge(taskId, cwd, strategy: "merge"|"squash"|"ff-only", cleanup: true)`
-   (opt-in `push`/`createPr`; never force-push). Report changed files, exact verification commands/exit codes/test counts, reviewer
-   engine/model per role/round, per-role verdicts, `N/A` reasons, and all `reviewGate.unresolvedItems` (incl. advisory & `waived`/`deferred`).
+   (opt-in `push`/`createPr`; never force-push). Report changed files, exact verification commands/exit codes/test counts, concrete behavioral
+   evidence (for `evidenceRequirement` / `perf` / `bug`), reviewer engine/model per role/round, per-role verdicts, `N/A` reasons, and all
+   `reviewGate.unresolvedItems` (incl. advisory & `waived`/`deferred`).

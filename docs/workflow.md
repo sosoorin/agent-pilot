@@ -11,6 +11,7 @@ Every top-level task — whether started in Planning via `pilot_plan` and promot
 `Plan → Plan Review → User Approval → Implement → PMQA → Security → Merge`
 
 - Write-capable execution receives a mandatory isolated Git worktree, frozen `baseCommit`, and persisted `brief.md` and `plan.md`.
+- Every `brief.md` embeds deterministic `taskKind`-driven execution discipline (`feature` | `bug` | `refactor` | `perf` | `chore` | `research`, defaulting to `feature`) plus shared minimalism and behavioral-evidence reporting rules, and carries any frozen `evidenceRequirement`.
 - Native `agy` tasks execute in-process inside the returned `workdir`, report lifecycle updates via `pilot_update_task`, handle rework via `pilot_resume`, and share the exact same `pilot_diff` / `pilot_commit` / review / `pilot_merge` pipeline as CLI tasks.
 - Sub-stages (`pmqa`, `security`, `plan`, `plan_review`, `research`) on an existing task always attach to the parent card via `pilot_run_stage` instead of creating detached `research` cards.
 
@@ -24,20 +25,20 @@ Each reviewer runs on the stage's configured engine — attached to the parent t
 
 ---
 
-## Stage 0: Plan Gate
+## Stage 0: Contract Gate
 
-Before implementation begins on complex (`large`) or policy-`required` tasks, Agent Pilot runs a 3-step Plan Gate on the same card (`1 Task = 1 Card`).
+Before implementation begins on complex (`large`) or policy-`required` tasks, Agent Pilot runs a 3-step Contract Gate on the same card (`1 Task = 1 Card`).
 
 Under `plan.policy`:
 - `"auto"` (default): complex/large write tasks require planning, independent read-only Plan Review (`PLAN-` findings + failed-round circuit breaker), and explicit user approval before `pilot_dispatch(taskId, cwd)` launches implementation; `small` or `read_only` tasks dispatched directly record an explicit skipped-plan audit record.
-- `"required"`: all write tasks go through the Plan Gate.
+- `"required"`: all write tasks go through the Contract Gate.
 - `"skip"`: direct dispatch records an explicit skipped-plan audit record.
 
 ### Plan Gate Steps
 
-1. **Stage 0a · Draft Plan (`pilot_plan` → `pilot_record_plan`)**: Runs in-place with `read_only` tools on the configured `plan` stage (`agyModel: "pro"` by default). Persists versioned `PlanSpec` revisions (`v1`, `v2`, ...) and renders `plan.md`.
-2. **Stage 0b · Independent Plan Review (`pilot_run_stage(stage: "plan_review")` → `pilot_record_plan_review`)**: Fresh read-only `CARD_REVIEW` reviewer checks codebase grounding, contract completeness, scope boundaries, architecture/risks, tier/verification, and security boundaries (`PLAN-` IDs, `maxPlanReviewRounds` circuit breaker). Older-version reviews are automatically treated as stale when a new plan revision is recorded.
-3. **Stage 0c · User Approval & Freeze (`pilot_approve_plan` / Console Plan tab → `pilot_dispatch(taskId, cwd)`)**: Explicit user confirmation (with optional documented circuit-breaker override) freezes `plan.frozenAt`, creates the isolated `agent-pilot/<taskId>` worktree, writes `brief.md` referencing `Plan v<N>`, and launches implementation.
+1. **Stage 0a · Draft Plan (`pilot_plan` → `pilot_record_plan`)**: Runs in-place with `read_only` tools on the configured `plan` stage (`agyModel: "pro"` by default). Persists versioned `PlanSpec` revisions (`v1`, `v2`, ...) including `taskKind` (`feature` | `bug` | `refactor` | `perf` | `chore` | `research`) and optional `evidenceRequirement`, and renders `plan.md`. Omitting `evidenceRequirement` on `v2+` inherits the prior requirement, while passing an empty/whitespace string clears it.
+2. **Stage 0b · Independent Plan Review (`pilot_run_stage(stage: "plan_review")` → `pilot_record_plan_review`)**: Fresh read-only reviewer checks codebase grounding, contract & behavioral-evidence completeness (`evidenceRequirement` + `verificationCommand`), scope boundaries, architecture & subtract-before-adding minimalism, tier/verification accuracy, and security boundaries (`PLAN-` IDs, `maxPlanReviewRounds` circuit breaker). Older-version reviews are automatically treated as stale when a new plan revision is recorded.
+3. **Stage 0c · User Approval & Freeze (`pilot_approve_plan` / Console Plan tab → `pilot_dispatch(taskId, cwd)`)**: Explicit user confirmation (with optional documented circuit-breaker override) freezes `plan.frozenAt` and the `PlanSpec` contract (including `taskKind` and `evidenceRequirement`), creates the isolated `agent-pilot/<taskId>` worktree, writes `brief.md` referencing `Plan v<N>`, and launches implementation.
 
 ---
 
@@ -53,13 +54,13 @@ Every write-capable task (`code` / `custom` tool profile) runs on an isolated `a
 
 ---
 
-## Two-Stage Review Gate (Kander-inspired)
+## Two-Key Evidence Gate
 
-Independent review is a **two-key evidence gate**. `PMQA` and `Security` are tracked as **independent per-role gates** in `reviewGate`, and neither may be silently skipped.
+Independent review is a **two-key evidence gate**. `PMQA` and `Security` are tracked as **independent per-role gates** in `reviewGate`, and neither may be silently skipped. Tasks with `taskKind` set to `feature`, `bug`, or `perf` always trigger required review in `pilot_diff.reviewWhitelist`.
 
 | Stage | Role | Skill | Finding IDs | Scope |
 | --- | --- | --- | --- | --- |
-| 1 | `PMQA` | `agent-pilot-pmqa` | `PMQA-` | Contract compliance, forbidden files, architecture, correctness, regressions, real test coverage. **Forbidden from auditing Security** or declaring "security verified safe"; it only emits `securitySurface: true \| false` plus `securitySurfaceReason`. |
+| 1 | `PMQA` | `agent-pilot-pmqa` | `PMQA-` | 8-point rubric: contract compliance, forbidden files, architecture, correctness, regressions, real test coverage & `evidenceRequirement` behavioral proof, realism guardrail, and minimalism/signal-to-noise (minor bloat defaults to `nonBlocking`). **Forbidden from auditing Security** or declaring "security verified safe"; it only emits `securitySurface: true \| false` plus `securitySurfaceReason`. |
 | 2 | `Security` | `agent-pilot-security` | `Security-` | Untrusted inputs across trust boundaries and end-to-end exploit chains (authn/authz, injection, path traversal, secrets, deserialization, SSRF, dependency risk). |
 
 ### Per-Role Rounds & Policies

@@ -15,20 +15,20 @@ All `pilot_*` **task** tools below require a non-empty `cwd` and are strictly pr
 | `pilot_config_set` | Update and persist global stage routing, models, effort, and execution defaults |
 | `pilot_console` | Open the interactive Agent Pilot desktop console (Project Switcher, `All Projects` view, **Config** view) |
 
-## Stage 0 Planning
+## Stage 0 Contract Gate
 
 | Tool | Purpose |
 | --- | --- |
-| `pilot_plan(cwd, title, goal, ...)` | Open a read-only planning task card (`status: "planning"` / `"running"`, default `agyModel: "pro"`) and persist initial `plan.md` |
-| `pilot_record_plan(cwd, taskId, ...)` | Record a drafted or revised `PlanSpec` (`v1`, `v2`, ...) on the planning card, sync scope/tier, render `plan.md`, and auto-settle any open `agy` `plan` run |
-| `pilot_record_plan_review(cwd, taskId, ...)` | Record an independent read-only `CARD_REVIEW` round (`PASS` / `FAIL`, `PLAN-` findings, dispositions) and auto-settle any open `agy` `plan_review` run |
-| `pilot_approve_plan(cwd, taskId, decision, ...)` | Record the user Intake Gate decision (`approve` / `reject`, with documented circuit-breaker override support) before promotion |
+| `pilot_plan(cwd, title, goal, ...)` | Open a read-only planning task card (`status: "planning"` / `"running"`, default `agyModel: "pro"`, optional `taskKind` incl. `perf` and `evidenceRequirement`) and persist initial `plan.md` |
+| `pilot_record_plan(cwd, taskId, ...)` | Record a drafted or revised `PlanSpec` (`v1`, `v2`, ...) with `taskKind` / `evidenceRequirement` on the planning card, sync scope/tier, render `plan.md`, and auto-settle any open `agy` `plan` run |
+| `pilot_record_plan_review(cwd, taskId, ...)` | Record an independent read-only Plan Review (Contract Gate) round (`PASS` / `FAIL`, `PLAN-` findings, dispositions) and auto-settle any open `agy` `plan_review` run |
+| `pilot_approve_plan(cwd, taskId, decision, ...)` | Record the user approval decision (`approve` / `reject`, with documented circuit-breaker override support) before promotion |
 
 ## Execution & Sub-Stages
 
 | Tool | Purpose |
 | --- | --- |
-| `pilot_dispatch` | Open a new task card (when `plan.policy` allows) or promote an approved `planning` card (`taskId`) onto a mandatory isolated worktree (`1 Task = 1 Card`): freeze `plan.frozenAt` + `baseCommit`, write `brief.md`, and launch CLI or `agy` execution |
+| `pilot_dispatch` | Open a new task card (when `plan.policy` allows) or promote an approved `planning` card (`taskId`) onto a mandatory isolated worktree (`1 Task = 1 Card`): freeze `plan.frozenAt` + `baseCommit`, write `brief.md` with `taskKind`-driven execution discipline (`feature` \| `bug` \| `refactor` \| `perf` \| `chore` \| `research`) and optional `evidenceRequirement`, and launch CLI or `agy` execution |
 | `pilot_resume(cwd, ...)` | Resume an existing task in-place on the same engine (persisted CLI session or a new host-managed `agy` rework run; also answers `blocked` tasks) |
 | `pilot_run_stage(cwd, taskId, stage, prompt, ...)` | Attach a read-only sub-stage (`pmqa` / `security` / `plan` / `plan_review` / `research`) to an existing parent task card in its `workdir` (**1 Task = 1 Card**; never creates a detached `research` card) |
 | `pilot_update_task(cwd, taskId, ...)` | Report lifecycle transitions (`running` / `blocked` / `completed` / `failed` / `stopped`), `model`, summaries, or timeline `eventMessage` notes for host-managed `agy` tasks and attached stage runs |
@@ -45,7 +45,7 @@ All `pilot_*` **task** tools below require a non-empty `cwd` and are strictly pr
 | `pilot_merge(cwd, taskId, ...)` | Review-gated integration: local merge/squash/ff-only with cleanup, or opt-in push + GitHub PR |
 | `pilot_cleanup(cwd, taskId, ...)` | Remove an isolated Git worktree (and optionally its branch) |
 
-## Two-Stage Review Gate
+## Two-Key Evidence Gate
 
 | Tool | Purpose |
 | --- | --- |

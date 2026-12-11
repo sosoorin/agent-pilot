@@ -14,20 +14,24 @@ description: >
   completion or `pilot_cleanup` while `reviewGate.closed === false`.
 - **Shared & Inputs**: Follow `agent-pilot` for fresh-reviewer isolation, CLI/`agy` stage runs &
   `"auto"` provenance, 6-tier severity/dispositions, and `reviewGate` closure. Provide `workdir`,
-  brief (`goal`, `contract`, `acceptanceCriteria`, `allowedFiles`, `forbiddenFiles`),
-  `baseCommit..HEAD` diff/patch (`pilot_diff`), and Step 4 verification evidence.
+  brief (`goal`, `contract`, `acceptanceCriteria`, `evidenceRequirement`, `allowedFiles`, `forbiddenFiles`),
+  `baseCommit..HEAD` diff/patch (`pilot_diff`), and Step 4 verification & behavioral evidence.
 
-## 7-Point PMQA Rubric & Realism Guardrail
+## 8-Point PMQA Rubric & Realism Guardrail
 
 1. **Contract compliance**: Quote checked `contract` clauses and verify every `acceptanceCriteria`.
 2. **Forbidden/allowed files**: Zero `forbiddenFiles` edits; no unapproved edits outside `allowedFiles`.
 3. **Architecture**: Preserves module boundaries, layering, and single source of truth.
 4. **Correctness**: Implements stated behavior and brief edge cases.
 5. **Regressions**: No unintended out-of-scope, public API, config default, or serialized-shape changes.
-6. **Real test coverage**: Tests fail without change; reject relaxed assertions, deleted/skipped
-   tests, snapshot churn, or stubbed/mock-core/tautological assertions.
+6. **Real test coverage & behavioral evidence**: Tests fail without change and satisfy any `evidenceRequirement`
+   with concrete observed proof (e.g. repro before/after, benchmark comparison for `perf`); reject relaxed
+   assertions, deleted/skipped tests, snapshot churn, or stubbed/mock-core/tautological assertions.
 7. **Scope boundary & Realism Guardrail**: Only realistically reachable issues introduced, aggravated,
    or masked by this change; forbid stacked extreme assumptions, fabricated failures, pre-existing debt.
+8. **Minimalism & Signal-to-Noise**: Flag gratuitous pass-through wrappers, speculative over-abstraction,
+   duplicated/dead code, and obvious "what" comments (comment non-obvious "why" only); default minor
+   bloat to `nonBlocking` (`low` | `recommend` | `suggest`) per the Realism Guardrail.
 
 ## Hard Security Boundary & Recording
 
@@ -55,9 +59,11 @@ Workdir: <workdir> | Range: <baseCommit>..HEAD | Self-check: `<verificationComma
 Goal: <goal>
 Contract: <contract>
 Acceptance: <acceptanceCriteria>
+Evidence Requirement: <evidenceRequirement>
 Allowed: <allowedFiles> | Forbidden: <forbiddenFiles>
 Rules:
-- Audit contract compliance, file scope, architecture, correctness, regressions, and real test coverage.
+- Audit contract compliance, file scope, architecture, correctness, regressions, real test coverage & behavioral evidence (incl. evidenceRequirement), and minimalism/signal-to-noise.
+- Minimalism & Signal-to-Noise (#8): flag gratuitous wrappers, over-abstraction, and what-not-why comments; default minor bloat to nonBlocking (low|recommend|suggest) per the Realism Guardrail.
 - Realism guardrail: report only realistically reachable issues introduced/aggravated/masked by THIS change
   (no stacked extreme assumptions, fabricated failures, or pre-existing debt).
 - Do NOT audit security or declare "security verified safe"; only emit securitySurface (true|false) and securitySurfaceReason.

@@ -198,6 +198,21 @@ test("evaluateReviewWhitelist suggests Security only for security-sensitive surf
   assert.equal(docs.securitySuggested, false);
 });
 
+test("evaluateReviewWhitelist requires review for feature, bug, and perf taskKinds", () => {
+  for (const kind of ["feature", "bug", "perf"] as const) {
+    const result = evaluateReviewWhitelist([fileStat("src/util.ts", 1, 0)], kind);
+    assert.equal(result.required, true, `${kind} must require review`);
+    assert.ok(result.reasons.includes(`taskKind is ${kind}`));
+    assert.equal(result.securitySuggested, false);
+  }
+
+  for (const kind of ["refactor", "chore", "research"] as const) {
+    const result = evaluateReviewWhitelist([fileStat("src/util.ts", 1, 0)], kind);
+    assert.equal(result.required, false, `1-line ${kind} on clean file must not trigger by taskKind`);
+    assert.deepEqual(result.reasons, []);
+  }
+});
+
 test("evaluateReviewWhitelist covers credential surfaces, .env files, and Pilot overlays", () => {
   const cases: Array<[string, RegExp]> = [
     ["src/auth/session.ts", /security\/auth\/credentials \(src\/auth\/session\.ts\)/],

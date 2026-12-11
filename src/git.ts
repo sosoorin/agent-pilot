@@ -352,7 +352,7 @@ export function evaluateReviewWhitelist(
   taskKind: TaskRecord["taskKind"],
 ): ReviewWhitelistResult {
   const reasons: string[] = [];
-  if (taskKind === "feature" || taskKind === "bug") {
+  if (taskKind === "feature" || taskKind === "bug" || taskKind === "perf") {
     reasons.push(`taskKind is ${taskKind}`);
   }
 

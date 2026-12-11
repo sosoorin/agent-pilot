@@ -110,6 +110,7 @@ function fail(check, filePath, line, message) {
 const ALLOWED_SRC_IMPORTS = new Map([
   ["src/types.ts", []],
   ["src/blocked.ts", ["src/types.ts"]],
+  ["src/brief-discipline.ts", ["src/types.ts"]],
   ["src/git.ts", ["src/types.ts"]],
   ["src/adapters/types.ts", ["src/types.ts"]],
   ["src/adapters/stream-utils.ts", ["src/types.ts"]],
@@ -144,6 +145,7 @@ const ALLOWED_SRC_IMPORTS = new Map([
     "src/runner.ts",
     [
       "src/types.ts",
+      "src/brief-discipline.ts",
       "src/config.ts",
       "src/git.ts",
       "src/plan-gate.ts",
