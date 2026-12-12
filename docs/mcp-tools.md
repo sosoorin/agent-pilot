@@ -10,7 +10,7 @@ All `pilot_*` **task** tools below require a non-empty `cwd` and are strictly pr
 
 | Tool | Purpose |
 | --- | --- |
-| `pilot_list_engines` | Inspect `pi`, `claude`, `codex`, and `agy`: install state, version, capabilities, models/tiers |
+| `pilot_list_engines` | Inspect `pi`, `claude`, `codex`, `agy-cli`, and `agy`: install state, version, capabilities, models/tiers |
 | `pilot_config_get` | Inspect effective per-stage routing (global + project overlay) and available engines/models |
 | `pilot_config_set` | Update and persist global stage routing, models, effort, and execution defaults |
 | `pilot_console` | Open the interactive Agent Pilot desktop console (Project Switcher, `All Projects` view, **Compare** view, **Config** view) |

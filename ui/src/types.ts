@@ -154,7 +154,7 @@ export interface ProjectSummary {
   lastUpdatedAt?: string;
 }
 
-export type ExecutionEngine = "pi" | "claude" | "codex" | "agy";
+export type ExecutionEngine = "pi" | "claude" | "codex" | "agy-cli" | "agy";
 export type AgyModelTier = "auto" | "inherit" | "pro" | "flash" | "flash_lite";
 export type RunStage =
   | "implement"

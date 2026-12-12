@@ -286,7 +286,7 @@ const sharedReviewInputFields = {
     .optional()
     .describe("How findings from earlier rounds were resolved."),
   reviewerEngine: ExecutionEngineSchema.optional().describe(
-    "Engine that performed the review (pi, claude, codex, or agy native).",
+    "Engine that performed the review (pi, claude, codex, agy-cli, or agy native).",
   ),
   reviewerModel: z.string().trim().max(512).optional().describe("Model used by the reviewer."),
   runNumber: z
@@ -428,7 +428,7 @@ export function createAgentPilotServer(
     CONSOLE_RESOURCE_URI,
     {
       description:
-        "Interactive desktop console for orchestrating pi, claude, and codex CLI workers",
+        "Interactive desktop console for orchestrating pi, claude, codex, and agy-cli CLI workers",
       mimeType: RESOURCE_MIME_TYPE,
     },
     async () => ({
@@ -453,7 +453,7 @@ export function createAgentPilotServer(
     {
       title: "List Execution Engines",
       description:
-        "Inspect every supported execution engine (pi, claude, codex CLI binaries plus the native Antigravity 'agy' host engine): install state, version, thinking support, and available models/tiers.",
+        "Inspect every supported execution engine (pi, claude, codex, agy-cli CLI binaries plus the native Antigravity 'agy' host engine): install state, version, thinking support, and available models/tiers.",
       inputSchema: {
         cwd: z
           .string()
@@ -489,7 +489,7 @@ export function createAgentPilotServer(
           .max(16000)
           .describe("Clear description of the desired change or goal to plan."),
         engine: ExecutionEngineSchema.optional().describe(
-          "Optional planner engine override ('pi' | 'claude' | 'codex' | 'agy'); defaults to config.plan.engine.",
+          "Optional planner engine override ('pi' | 'claude' | 'codex' | 'agy-cli' | 'agy'); defaults to config.plan.engine.",
         ),
         model: AcceptableModelIdSchema.optional().describe("Optional explicit model ID override."),
         thinking: ThinkingLevelSchema.optional().describe("Optional thinking/reasoning effort level."),
@@ -719,7 +719,7 @@ export function createAgentPilotServer(
           .describe("Short imperative task title (required when taskId is omitted)."),
         cwd: z.string().trim().min(1).describe("Absolute path to the target project directory."),
         engine: ExecutionEngineSchema.optional().describe(
-          "Execution engine override ('pi' | 'claude' | 'codex' | 'agy'). CLI engines spawn a worker subprocess; 'agy' opens a host-managed task card (with worktree isolation for write tasks) and returns agyExecution context.",
+          "Execution engine override ('pi' | 'claude' | 'codex' | 'agy-cli' | 'agy'). CLI engines spawn a worker subprocess; 'agy' opens a host-managed task card (with worktree isolation for write tasks) and returns agyExecution context.",
         ),
         tier: ModelTierSchema.optional().describe(
           "Worker tier ('small' | 'large' | 'research'). Required when dispatching a new write task directly without taskId; defaults to the approved plan's recommendedTier when promoting taskId.",
@@ -962,7 +962,7 @@ export function createAgentPilotServer(
         ),
         prompt: z.string().min(1).describe("Instructions/prompt for the attached stage run."),
         engine: ExecutionEngineSchema.optional().describe(
-          "Optional engine override ('pi' | 'claude' | 'codex' | 'agy'); defaults to configured stage engine.",
+          "Optional engine override ('pi' | 'claude' | 'codex' | 'agy-cli' | 'agy'); defaults to configured stage engine.",
         ),
         model: AcceptableModelIdSchema.optional().describe(
           "Optional explicit model override for this stage run.",
@@ -1342,7 +1342,7 @@ export function createAgentPilotServer(
     {
       title: "Update Agent Pilot Global Configuration",
       description:
-        "Update and persist global Agent Pilot configuration (plan, tiers.small/large/research, review.pmqa/security, defaults), including per-stage engine ('pi', 'claude', 'codex', 'agy'), model, thinking, and agyModel ('auto' | 'inherit' | 'pro' | 'flash' | 'flash_lite'). `plan` also supports policy ('auto' | 'required' | 'skip'), requireApproval (boolean, default true), requirePlanReview (boolean, default true), maxPlanReviewRounds (1-5, default 3), and dedicated Plan Reviewer routing (reviewEngine, reviewModel, reviewThinking, reviewAgyModel — pass '' to clear back to inheriting review.pmqa). review.pmqa/security also support policy ('auto' | 'required' | 'skip'), requiredForCompletion (default true; at least one role must stay required), and maxRounds (1-5 failed rounds circuit breaker). Pass empty string '' for model, thinking, or agyModel to clear back to auto/inherit. Git worktree isolation is mandatory for all write-capable tasks and cannot be disabled: defaults.worktree=false is rejected.",
+        "Update and persist global Agent Pilot configuration (plan, tiers.small/large/research, review.pmqa/security, defaults), including per-stage engine ('pi', 'claude', 'codex', 'agy-cli', 'agy'), model, thinking, and agyModel ('auto' | 'inherit' | 'pro' | 'flash' | 'flash_lite'). `plan` also supports policy ('auto' | 'required' | 'skip'), requireApproval (boolean, default true), requirePlanReview (boolean, default true), maxPlanReviewRounds (1-5, default 3), and dedicated Plan Reviewer routing (reviewEngine, reviewModel, reviewThinking, reviewAgyModel — pass '' to clear back to inheriting review.pmqa). review.pmqa/security also support policy ('auto' | 'required' | 'skip'), requiredForCompletion (default true; at least one role must stay required), and maxRounds (1-5 failed rounds circuit breaker). Pass empty string '' for model, thinking, or agyModel to clear back to auto/inherit. Git worktree isolation is mandatory for all write-capable tasks and cannot be disabled: defaults.worktree=false is rejected.",
       inputSchema: AgentPilotConfigPatchSchema.shape,
     },
     async (args) => {

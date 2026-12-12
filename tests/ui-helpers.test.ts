@@ -10,12 +10,15 @@ import {
   taskPlanBadge,
 } from "../ui/src/utils/badges.js";
 import {
+  AGY_CLI_EFFORT_LEVELS,
+  ENGINE_OPTIONS,
   effectiveMaxRounds,
   effectiveReviewPolicy,
   getStage,
   resolveRoleMaxRounds,
   withStage,
 } from "../ui/src/utils/config.js";
+import { buildSendToChatMessage } from "../ui/src/polling.js";
 import {
   classifyPatchLines,
   computeDiffBarSegments,
@@ -58,6 +61,7 @@ test("statusBadgeClass, stageBadgeClass, and engineBadgeClass map every variant"
   assert.equal(stageBadgeClass("implement"), "badge badge-stage");
 
   assert.equal(engineBadgeClass("claude"), "badge badge-engine");
+  assert.equal(engineBadgeClass("agy-cli"), "badge badge-engine");
   assert.equal(
     engineBadgeClass("agy"),
     "badge badge-engine badge-engine-agy",
@@ -348,6 +352,39 @@ test("config helpers clamp rounds, resolve policies, and round-trip stage update
   });
   assert.equal(clearedReviewer.plan.reviewEngine, undefined);
   assert.equal(clearedReviewer.plan.reviewAgyModel, undefined);
+
+  assert.deepEqual(
+    ENGINE_OPTIONS.map((o) => o.value),
+    ["pi", "claude", "codex", "agy-cli", "agy"],
+  );
+  assert.deepEqual(AGY_CLI_EFFORT_LEVELS, [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+  ]);
+  const withAgyCliSmall = withStage(baseConfig, "small", {
+    engine: "agy-cli",
+    model: "gemini-4-neon-high",
+    thinking: "high",
+  });
+  assert.equal(getStage(withAgyCliSmall, "small").engine, "agy-cli");
+  assert.equal(getStage(withAgyCliSmall, "small").model, "gemini-4-neon-high");
+  assert.equal(getStage(withAgyCliSmall, "small").thinking, "high");
+
+  const agyCliChatMsg = buildSendToChatMessage({
+    taskId: "20261212-agycli-1",
+    title: "Test agy-cli",
+    status: "completed",
+    engine: "agy-cli",
+    model: "gemini-4-neon-high",
+    cwd: "/tmp/repo",
+    filesCount: 1,
+  });
+  assert.match(agyCliChatMsg, /Engine: `agy-cli`/);
 });
 
 test("matchesTaskSearch matches across task title, ID, engine, model, branch, and projectName", () => {

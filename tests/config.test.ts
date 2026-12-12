@@ -16,6 +16,7 @@ import {
   saveGlobalConfig,
 } from "../src/config.js";
 import { agyInstruction } from "../src/runner.js";
+import type { CliEngine } from "../src/types.js";
 
 function tempDir(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `agent-pilot-${label}-`));
@@ -257,7 +258,7 @@ test("resolveExecutionTarget honors precedence: explicit > project overlay > glo
     );
 
     const effective = loadEffectiveConfig(dataDir, repoDir);
-    const fallback = (engine: "pi" | "claude" | "codex") => `auto/${engine}`;
+    const fallback = (engine: CliEngine) => `auto/${engine}`;
 
     // 1. Explicit engine/model/thinking wins over everything.
     const explicit = resolveExecutionTarget({
@@ -1110,6 +1111,27 @@ test("resolveStageExecutionTarget routes plan_review to dedicated reviewer or fa
     });
     assert.equal(planTarget.engine, "agy");
     assert.equal(planTarget.agyModel, "pro");
+
+    // 4. agy-cli routing persists model/thinking and uses adapter fallback when omitted.
+    saveGlobalConfig(dataDir, {
+      tiers: {
+        small: { engine: "agy-cli", model: "gemini-4-neon-high", thinking: "xhigh" },
+        large: { engine: "agy-cli" },
+      },
+    });
+    const agyCliEff = loadEffectiveConfig(dataDir, repoDir);
+    assert.equal(agyCliEff.config.tiers.small.engine, "agy-cli");
+    assert.equal(agyCliEff.config.tiers.small.model, "gemini-4-neon-high");
+    assert.equal(agyCliEff.config.tiers.small.thinking, "xhigh");
+    assert.equal(agyCliEff.config.tiers.small.agyModel, undefined);
+
+    const agyCliAuto = resolveExecutionTarget({
+      tier: "large",
+      effective: agyCliEff,
+      fallbackAutoModel: (engine) => `auto/${engine}`,
+    });
+    assert.equal(agyCliAuto.engine, "agy-cli");
+    assert.equal(agyCliAuto.model, "auto/agy-cli");
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });

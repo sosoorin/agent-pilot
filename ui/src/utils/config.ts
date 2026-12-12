@@ -19,6 +19,7 @@ export const ENGINE_OPTIONS: Array<{ value: ExecutionEngine; label: string }> = 
   { value: "pi", label: "pi" },
   { value: "claude", label: "claude" },
   { value: "codex", label: "codex" },
+  { value: "agy-cli", label: "agy-cli" },
   { value: "agy", label: "agy" },
 ];
 
@@ -53,6 +54,16 @@ export const CODEX_EFFORT_LEVELS: ThinkingLevel[] = [
   "medium",
   "high",
   "xhigh",
+];
+
+export const AGY_CLI_EFFORT_LEVELS: ThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
 ];
 
 export function effectiveReviewPolicy(

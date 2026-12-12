@@ -19,7 +19,7 @@ Every top-level task — whether started in Planning via `pilot_plan` and promot
 
 Each reviewer runs on the stage's configured engine — attached to the parent task card via `pilot_run_stage` — always isolated from the coding session:
 
-- `pi`, `claude`, and `codex` run as fresh read-only CLI invocations with an isolated stage session directory.
+- `pi`, `claude`, `codex`, and `agy-cli` run as fresh read-only CLI invocations with an isolated stage session directory.
 - `agy` runs as an optionally live-tracked `research` subagent whose stage run auto-settles when its verdict is recorded.
 - Every round records `reviewerEngine`, `reviewerModel`, and optional `runNumber`.
 

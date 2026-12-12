@@ -530,8 +530,11 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     };
     assert.deepEqual(
       (enginesData.engines ?? []).map((e) => e.engine),
-      ["pi", "claude", "codex", "agy"],
+      ["pi", "claude", "codex", "agy-cli", "agy"],
     );
+    const agyCli = enginesData.engines?.find((e) => e.engine === "agy-cli");
+    assert.equal(agyCli?.kind, "cli");
+    assert.ok((agyCli?.models.length ?? 0) >= 12);
     const agy = enginesData.engines?.find((e) => e.engine === "agy");
     assert.equal(agy?.kind, "host");
     assert.equal(agy?.installed, true);
@@ -889,7 +892,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     assert.equal(cfgData.config?.review?.security?.policy, "auto");
     assert.equal(cfgData.config?.defaults?.worktree, true);
     assert.equal("maxReviewRounds" in (cfgData.config?.defaults ?? {}), false);
-    assert.equal(cfgData.engines?.length, 4);
+    assert.equal(cfgData.engines?.length, 5);
     assert.equal(cfgData.globalPath, path.join(dataDir, "config.json"));
 
     // Review policy overrides are persisted through pilot_config_set.
@@ -928,7 +931,7 @@ test("Built MCP server serves pilot_* tools, app_* tools, and the Agent Pilot co
     };
     assert.equal("defaultTier" in (appCfg.config ?? {}), false);
     assert.equal(appCfg.config?.tiers?.small?.engine, "claude");
-    assert.equal(appCfg.engines?.length, 4);
+    assert.equal(appCfg.engines?.length, 5);
 
     // Worktree isolation is mandatory: an explicit worktree:false is rejected.
     const worktreeOffCall = await client.callTool({

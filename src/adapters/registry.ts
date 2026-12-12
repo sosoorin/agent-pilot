@@ -1,3 +1,4 @@
+import { AgyCliAdapter } from "./agy-cli.js";
 import { ClaudeAdapter } from "./claude.js";
 import { CodexAdapter } from "./codex.js";
 import { PiAdapter } from "./pi.js";
@@ -10,6 +11,7 @@ const adapters: Record<CliEngine, CliAdapter> = {
   pi: new PiAdapter(),
   claude: new ClaudeAdapter(),
   codex: new CodexAdapter(),
+  "agy-cli": new AgyCliAdapter(),
 };
 
 /**
@@ -42,7 +44,12 @@ export function getCliAdapter(engine: CliEngine): CliAdapter {
 }
 
 export function isCliEngine(engine: ExecutionEngine): engine is CliEngine {
-  return engine === "pi" || engine === "claude" || engine === "codex";
+  return (
+    engine === "pi" ||
+    engine === "claude" ||
+    engine === "codex" ||
+    engine === "agy-cli"
+  );
 }
 
 export function listAllEngines(cwd?: string): EngineInfo[] {
@@ -50,6 +57,7 @@ export function listAllEngines(cwd?: string): EngineInfo[] {
     adapters.pi.probe(cwd),
     adapters.claude.probe(cwd),
     adapters.codex.probe(cwd),
+    adapters["agy-cli"].probe(cwd),
     { ...AGY_ENGINE_INFO, models: AGY_ENGINE_INFO.models.map((m) => ({ ...m })) },
   ];
 }

@@ -1,6 +1,6 @@
-export type ExecutionEngine = "pi" | "claude" | "codex" | "agy";
+export type ExecutionEngine = "pi" | "claude" | "codex" | "agy-cli" | "agy";
 
-export type CliEngine = "pi" | "claude" | "codex";
+export type CliEngine = "pi" | "claude" | "codex" | "agy-cli";
 
 export type AgyModelTier = "auto" | "inherit" | "pro" | "flash" | "flash_lite";
 

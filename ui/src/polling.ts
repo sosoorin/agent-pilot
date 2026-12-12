@@ -237,7 +237,7 @@ export function sanitizePromptValue(value: string, maxLen = 240): string {
   return JSON.stringify(bounded).replace(/`/g, "\\u0060");
 }
 
-const SEND_TO_CHAT_ENGINES = new Set(["pi", "claude", "codex", "agy"]);
+const SEND_TO_CHAT_ENGINES = new Set(["pi", "claude", "codex", "agy-cli", "agy"]);
 
 const SEND_TO_CHAT_STATUSES = new Set([
   "planning",

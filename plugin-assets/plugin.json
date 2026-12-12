@@ -3,7 +3,7 @@
   "displayName": "Agent Pilot",
   "version": "0.2.0",
   "author": "sosorin",
-  "description": "Orchestrate multi-CLI coding agents (pi, claude, codex) plus native Antigravity agy subagents with per-stage engine routing, Git worktree isolation, cross-engine independent review, and an interactive desktop console.",
+  "description": "Orchestrate multi-CLI coding agents (pi, claude, codex, agy-cli) plus native Antigravity agy subagents with per-stage engine routing, Git worktree isolation, cross-engine independent review, and an interactive desktop console.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Agent Pilot console to check running and past worker tasks",
