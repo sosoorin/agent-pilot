@@ -12,7 +12,7 @@ import {
 import { resolveProject } from "../src/project.js";
 import { AgentRunner } from "../src/runner.js";
 import { TaskStore } from "../src/store.js";
-import type { TaskRecord } from "../src/types.js";
+import type { CliEngine, TaskRecord } from "../src/types.js";
 
 function tempDir(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `agent-pilot-tc-${label}-`));
@@ -136,7 +136,7 @@ test("resolveStageExecutionTarget resolves pmqa, security, plan, and research wi
     );
 
     const effective = loadEffectiveConfig(dataDir, repoDir);
-    const fallback = (engine: "pi" | "claude" | "codex") => `auto/${engine}`;
+    const fallback = (engine: CliEngine) => `auto/${engine}`;
 
     // Project overlay wins for pmqa.
     const pmqa = resolveStageExecutionTarget({

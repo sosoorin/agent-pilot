@@ -1,7 +1,7 @@
 ---
 name: agent-pilot
 description: >
-  Orchestrate multi-CLI coding agents (`pi`, `claude`, `codex`, `agy`) via `agent-pilot`
+  Orchestrate multi-CLI coding agents (`pi`, `claude`, `codex`, `agy-cli`, `agy`) via `agent-pilot`
   MCP tools and desktop console with isolated Git worktrees and a two-stage `PMQA` +
   `Security` review gate. Trigger when delegating coding, refactoring, or research work,
   fanning out parallel workers, or mixing engines across stages. Skip for tiny 1-3 line
@@ -24,7 +24,10 @@ description: >
 | `pi` | CLI | `pilot_dispatch(engine: "pi")` | `pilot_list_engines` discovery, thinking `off`..`max` |
 | `claude` | CLI | `pilot_dispatch(engine: "claude")` | Effort `low`..`max`, `sonnet`/`opus`/`haiku` |
 | `codex` | CLI | `pilot_dispatch(engine: "codex")` | Reasoning `low`..`xhigh`, `gpt-5-codex`/`o3`/`o4-mini` |
+| `agy-cli` | CLI | `pilot_dispatch(engine: "agy-cli")` | `agy models` discovery + 12 presets, effort `off`..`max`; rejects `toolProfile="custom"` |
 | `agy` | Host | `pilot_dispatch` -> `invoke_subagent` -> `pilot_update_task` | Same worktree, `baseCommit`, `brief.md`, commit, merge |
+
+- **`agy-cli` Guardrails**: Rejects `toolProfile="custom"` (fail-closed; `agy` has no per-tool allowlist flag). `read_only` applies `--sandbox` + `--settings` (`write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`, `execute_url(*)`, `toolPermission: "request-review"`, `allowNonWorkspaceAccess: false`), though `agy` v1.5.28 built-in tools without `RequiredPermissions()` (`search_web`, `invoke_subagent`, `define_subagent`, `schedule`, `generate_image`, `notebook_execution`) are not blocked by `permissions.deny`. `isolateContext: true` passes `--disable-slash-commands`, while `agy` v1.5.28 still loads repo rules (`GEMINI.md`/`AGENTS.md`) and user `hooks.json`/`mcp_config.json`; use `claude` or `pi` for strict allowlisted audits or context isolation on untrusted repositories.
 
 | Scenario | Approach | Key Guarantee |
 | --- | --- | --- |
@@ -121,7 +124,7 @@ description: >
 
 ## Cross-Engine Bake-Off (`pilot_compare`)
 
-1. **Launch (`pilot_compare`)**: Fan out 2–4 isolated `toolProfile: "code"` worktrees across configured engines/models (`pi`, `claude`, `codex`, `agy`)
+1. **Launch (`pilot_compare`)**: Fan out 2–4 isolated `toolProfile: "code"` worktrees across configured engines/models (`pi`, `claude`, `codex`, `agy-cli`, `agy`)
    with 3–6 evaluation rubric criteria (defaults to 4). Stage 0 Plan Gate still applies: `plan.policy === "required"` or `"auto"` with any `tier: "large"`
    (the default) requires an approved same-project `planTaskId` (clones the frozen `PlanRecord` onto every candidate and settles `sourcePlanTask` once
    all launches succeed; rejects `taskKind: "research"` and tier downgrades). Returns `{ compare, candidates, agyCandidates }` immediately (`wait: false`);

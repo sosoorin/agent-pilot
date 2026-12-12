@@ -17,9 +17,9 @@ import type {
   ThinkingLevel,
 } from "./types.js";
 
-export const ExecutionEngineSchema = z.enum(["pi", "claude", "codex", "agy"]);
+export const ExecutionEngineSchema = z.enum(["pi", "claude", "codex", "agy-cli", "agy"]);
 
-export const CliEngineSchema = z.enum(["pi", "claude", "codex"]);
+export const CliEngineSchema = z.enum(["pi", "claude", "codex", "agy-cli"]);
 
 export const AgyModelTierSchema = z.enum(["auto", "inherit", "pro", "flash", "flash_lite"]);
 
@@ -504,7 +504,7 @@ export interface ResolveExecutionTargetInput {
   effective: EffectiveConfigResult;
   /**
    * Adapter-provided auto fallback (pi: first `pi --list-models` entry,
-   * claude/codex: "default").
+   * claude/codex/agy-cli: "default").
    */
   fallbackAutoModel: (engine: CliEngine) => string;
 }

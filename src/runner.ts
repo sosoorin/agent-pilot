@@ -50,7 +50,7 @@ import {
 } from "./git.js";
 import { assertSafeProjectId, resolveProject } from "./project.js";
 import { isTaskSettled } from "./store.js";
-import { getCliAdapter, listAllEngines, type CliAdapter } from "./adapters/registry.js";
+import { getCliAdapter, isCliEngine, listAllEngines, type CliAdapter } from "./adapters/registry.js";
 import { BLOCKED_SENTINEL, parseBlockedResponse, sanitizeWorkerText } from "./blocked.js";
 import { renderExecutionDisciplineSection } from "./brief-discipline.js";
 import type { EngineInfo } from "./adapters/types.js";
@@ -580,7 +580,7 @@ export function agyInstruction(tier: string, agyModel?: string): string {
   return [
     `Stage/tier "${tier}" is configured for engine "agy" (Antigravity native subagent), which cannot be spawned from the Agent Pilot MCP server.`,
     `Execute this stage natively via Antigravity / invoke_subagent using ${modelGuidance}.`,
-    `Alternatively pass an explicit CLI engine ("pi" | "claude" | "codex") to pilot_dispatch.`,
+    `Alternatively pass an explicit CLI engine ("pi" | "claude" | "codex" | "agy-cli") to pilot_dispatch.`,
   ].join(" ");
 }
 
@@ -4228,12 +4228,7 @@ export class AgentRunner {
       );
     }
     return params.candidates.map((cand, idx) => {
-      if (
-        cand.engine !== "pi" &&
-        cand.engine !== "claude" &&
-        cand.engine !== "codex" &&
-        cand.engine !== "agy"
-      ) {
+      if (!isCliEngine(cand.engine) && cand.engine !== "agy") {
         throw new Error(`Unsupported engine for candidate #${idx + 1}: ${String(cand.engine)}`);
       }
       if (cand.model !== undefined) {

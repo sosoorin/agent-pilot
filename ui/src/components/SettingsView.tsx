@@ -2,6 +2,7 @@ import type {
   AgentPilotConfig,
   AgyModelTier,
   EngineInfo,
+  EngineModelOption,
   ExecutionEngine,
   PlanPolicy,
   ReviewPolicy,
@@ -10,6 +11,7 @@ import type {
   ThinkingLevel,
 } from "../types";
 import {
+  AGY_CLI_EFFORT_LEVELS,
   AGY_MODEL_OPTIONS,
   CLAUDE_EFFORT_LEVELS,
   CODEX_EFFORT_LEVELS,
@@ -58,6 +60,7 @@ function StageRow({
   const piModels = modelsFor(engines, "pi");
   const claudeModels = modelsFor(engines, "claude");
   const codexModels = modelsFor(engines, "codex");
+  const agyCliModels = modelsFor(engines, "agy-cli");
 
   const modelListId = `${slot}-model-presets`;
 
@@ -125,7 +128,12 @@ function StageRow({
     );
   };
 
-  const renderClaudeControls = () => (
+  const renderPresetEffortControls = (
+    discovered: EngineModelOption[],
+    fallbackIds: readonly string[],
+    effortLevels: readonly ThinkingLevel[],
+    effortDefaultLabel: string,
+  ) => (
     <>
       <input
         type="text"
@@ -138,12 +146,9 @@ function StageRow({
         }
       />
       <datalist id={modelListId}>
-        {(claudeModels.length > 0
-          ? claudeModels
-          : ["sonnet", "opus", "haiku", "fable", "best"].map((id) => ({
-              id,
-              label: id,
-            }))
+        {(discovered.length > 0
+          ? discovered
+          : fallbackIds.map((id) => ({ id, label: id }))
         ).map((m) => (
           <option
             key={m.id}
@@ -162,8 +167,8 @@ function StageRow({
           })
         }
       >
-        <option value="">Effort: Default</option>
-        {CLAUDE_EFFORT_LEVELS.map((lvl) => (
+        <option value="">{effortDefaultLabel}</option>
+        {effortLevels.map((lvl) => (
           <option key={lvl} value={lvl}>
             effort: {lvl}
           </option>
@@ -172,52 +177,42 @@ function StageRow({
     </>
   );
 
-  const renderCodexControls = () => (
-    <>
-      <input
-        type="text"
-        className="text-input"
-        value={value.model ?? ""}
-        list={modelListId}
-        placeholder="Default (CLI configured)"
-        onChange={(e) =>
-          onChange(slot, { ...value, model: e.target.value || undefined })
-        }
-      />
-      <datalist id={modelListId}>
-        {(codexModels.length > 0
-          ? codexModels
-          : ["gpt-5-codex", "o3", "o4-mini", "gpt-4.1"].map((id) => ({
-              id,
-              label: id,
-            }))
-        ).map((m) => (
-          <option
-            key={m.id}
-            value={m.id}
-            label={m.label && m.label !== m.id ? m.label : undefined}
-          />
-        ))}
-      </datalist>
-      <select
-        className="select-input"
-        value={value.thinking ?? ""}
-        onChange={(e) =>
-          onChange(slot, {
-            ...value,
-            thinking: (e.target.value || undefined) as ThinkingLevel | undefined,
-          })
-        }
-      >
-        <option value="">Reasoning effort: Default</option>
-        {CODEX_EFFORT_LEVELS.map((lvl) => (
-          <option key={lvl} value={lvl}>
-            effort: {lvl}
-          </option>
-        ))}
-      </select>
-    </>
-  );
+  const renderClaudeControls = () =>
+    renderPresetEffortControls(
+      claudeModels,
+      ["sonnet", "opus", "haiku", "fable", "best"],
+      CLAUDE_EFFORT_LEVELS,
+      "Effort: Default",
+    );
+
+  const renderCodexControls = () =>
+    renderPresetEffortControls(
+      codexModels,
+      ["gpt-5-codex", "o3", "o4-mini", "gpt-4.1"],
+      CODEX_EFFORT_LEVELS,
+      "Reasoning effort: Default",
+    );
+
+  const renderAgyCliControls = () =>
+    renderPresetEffortControls(
+      agyCliModels,
+      [
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-low",
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-pro-orchestrator-neon",
+        "claude-opus-5-5-high",
+        "claude-opus-5-5-medium",
+        "claude-sonnet-5-5-high",
+        "claude-sonnet-5-5-medium",
+      ],
+      AGY_CLI_EFFORT_LEVELS,
+      "Effort: Default",
+    );
 
   const renderAgyControls = () => (
     <>
@@ -288,6 +283,7 @@ function StageRow({
           </span>
         )}
         {engine === "agy" && renderAgyControls()}
+        {engine === "agy-cli" && renderAgyCliControls()}
         {engine === "pi" && renderPiControls()}
         {engine === "claude" && renderClaudeControls()}
         {engine === "codex" && renderCodexControls()}
@@ -423,7 +419,7 @@ export function SettingsView({
       <section className="settings-section">
         <h3>Workflow Stage Routing</h3>
         <p className="settings-desc">
-          Map every workflow stage to an engine (`pi`, `claude`, `codex`, or native `agy`)
+          Map every workflow stage to an engine (`pi`, `claude`, `codex`, `agy-cli`, or native `agy`)
           plus its engine-specific model and effort controls. For each task, the controller
           autonomously chooses `small`, `large`, or `research` (`large` when uncertain);
           per-project `.agent-pilot.json` files can override these global stage mappings.

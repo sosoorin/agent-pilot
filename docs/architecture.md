@@ -4,7 +4,7 @@
 
 ## Process Orchestration
 
-- Spawns each CLI engine (`pi`, `claude`, `codex`) via `argv` arrays (no shell interpolation).
+- Spawns each CLI engine (`pi`, `claude`, `codex`, `agy-cli`) via `argv` arrays (no shell interpolation).
 - Isolates user-level extensions/context by default (`defaults.isolateContext: true`).
 - Verifies true completion semantics per engine instead of trusting exit code `0`.
 

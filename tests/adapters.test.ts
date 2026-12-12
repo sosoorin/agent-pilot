@@ -3,6 +3,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
+import {
+  AGY_CLI_PRESET_MODELS,
+  AgyCliAdapter,
+  AgyCliJsonStreamParser,
+  agyCliEffort,
+  evaluateAgyCliRunOutcome,
+  parseAgyCliModels,
+  resolveAgyCliBinary,
+} from "../src/adapters/agy-cli.js";
 import { ClaudeAdapter, ClaudeJsonStreamParser, discoverClaudeLocalModels } from "../src/adapters/claude.js";
 import {
   CodexAdapter,
@@ -715,15 +724,16 @@ test("CodexAdapter builds resume argv with -- prompt separator", () => {
 // Registry
 // ---------------------------------------------------------------------------
 
-test("registry exposes pi, claude, codex adapters plus the agy host engine", () => {
+test("registry exposes pi, claude, codex, agy-cli adapters plus the agy host engine", () => {
   assert.equal(getCliAdapter("pi").engine, "pi");
   assert.equal(getCliAdapter("claude").engine, "claude");
   assert.equal(getCliAdapter("codex").engine, "codex");
+  assert.equal(getCliAdapter("agy-cli").engine, "agy-cli");
 
   const engines = listAllEngines();
   assert.deepEqual(
     engines.map((e) => e.engine),
-    ["pi", "claude", "codex", "agy"],
+    ["pi", "claude", "codex", "agy-cli", "agy"],
   );
 
   const agy = engines.find((e) => e.engine === "agy");
@@ -736,6 +746,16 @@ test("registry exposes pi, claude, codex adapters plus the agy host engine", () 
     agy.models.map((m) => m.id),
     ["auto", "inherit", "pro", "flash", "flash_lite"],
   );
+
+  const agyCli = engines.find((e) => e.engine === "agy-cli");
+  assert.ok(agyCli);
+  assert.equal(agyCli.kind, "cli");
+  assert.equal(agyCli.supportsThinking, true);
+  assert.equal(typeof agyCli.supportsModelDiscovery, "boolean");
+  const agyCliIds = agyCli.models.map((m) => m.id);
+  for (const preset of AGY_CLI_PRESET_MODELS) {
+    assert.ok(agyCliIds.includes(preset.id), `agy-cli models should include ${preset.id}`);
+  }
 
   const claude = engines.find((e) => e.engine === "claude");
   assert.ok(claude);
@@ -1202,5 +1222,663 @@ test("SEC-NB-1: codex discovery rejects unsafe ids and ignores nested profile su
     models.map((m) => m.id),
     ["profile-model"],
   );
+});
+
+// ---------------------------------------------------------------------------
+// agy-cli
+// ---------------------------------------------------------------------------
+
+test("resolveAgyCliBinary honors AGY_CLI_BIN when the file exists", (t) => {
+  const fx = makeTempFixture(t);
+  const prev = process.env.AGY_CLI_BIN;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AGY_CLI_BIN;
+    else process.env.AGY_CLI_BIN = prev;
+  });
+
+  const fake = path.join(fx.root, "agy");
+  writeText(fake, "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(fake, 0o755);
+  process.env.AGY_CLI_BIN = fake;
+  assert.equal(resolveAgyCliBinary(), fake);
+});
+
+test("parseAgyCliModels strips ANSI/spinner noise, parses TSV and TTY rows, validates, dedupes, and infers provider", () => {
+  const raw = [
+    "\u001b[?25l\r\u001b[2K⠋ Fetching available models...\r\u001b[2K⠙ Fetching available models...",
+    "Fetching available models...",
+    "⠸ Loading models...",
+    "\u001b[36mgemini-4-neon-high\u001b[0m\tGemini 4 Neon (High)",
+    "claude-opus-5-5-high   Claude Opus 5.5 (High)",
+    "gemini-4-neon-high\tDuplicate Should Be Ignored",
+    "custom-swe-model\tCustom Model",
+    "--flag-like\tRejected",
+    "bad space\tRejected",
+    `${"x".repeat(257)}\tRejected Too Long`,
+    "---   ---",
+  ].join("\n");
+
+  const models = parseAgyCliModels(raw);
+  assert.deepEqual(models, [
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", provider: "google" },
+    { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)", provider: "anthropic" },
+    { id: "custom-swe-model", label: "Custom Model", provider: "antigravity" },
+  ]);
+});
+
+test("AgyCliAdapter.probe discovers CLI models ahead of 12 presets and falls back silently when agy models fails", (t) => {
+  const fx = makeTempFixture(t);
+  const prev = process.env.AGY_CLI_BIN;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AGY_CLI_BIN;
+    else process.env.AGY_CLI_BIN = prev;
+  });
+
+  assert.equal(AGY_CLI_PRESET_MODELS.length, 12);
+  const adapter = new AgyCliAdapter();
+  assert.equal(adapter.fallbackAutoModel(), "default");
+
+  // 1. Successful discovery merges ahead of presets.
+  const okBin = path.join(fx.root, "agy-ok.mjs");
+  writeText(
+    okBin,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.28-test");
+  process.exit(0);
+}
+if (args[0] === "models") {
+  console.log("Fetching available models...");
+  console.log("custom-discovered-model\\tCustom Discovered");
+  console.log("gemini-4-neon-high\\tGemini 4 Neon Live");
+  process.exit(0);
+}
+process.exit(1);
+`,
+  );
+  fs.chmodSync(okBin, 0o755);
+  process.env.AGY_CLI_BIN = okBin;
+
+  const discoveredProbe = adapter.probe(fx.cwd);
+  assert.equal(discoveredProbe.installed, true);
+  assert.equal(discoveredProbe.version, "1.5.28-test");
+  assert.equal(discoveredProbe.supportsModelDiscovery, true);
+  assert.equal(discoveredProbe.error, undefined);
+  assert.equal(discoveredProbe.models[0]?.id, "custom-discovered-model");
+  assert.equal(discoveredProbe.models[0]?.provider, "antigravity");
+  assert.equal(discoveredProbe.models[1]?.id, "gemini-4-neon-high");
+  assert.equal(discoveredProbe.models[1]?.label, "Gemini 4 Neon Live");
+  assert.equal(
+    discoveredProbe.models.filter((m) => m.id === "gemini-4-neon-high").length,
+    1,
+  );
+
+  // 2. Failing `agy models` falls back silently to presets while keeping installed: true.
+  const failModelsBin = path.join(fx.root, "agy-fail-models.mjs");
+  writeText(
+    failModelsBin,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.28-test");
+  process.exit(0);
+}
+console.error("Failed to start: operation not permitted");
+process.exit(1);
+`,
+  );
+  fs.chmodSync(failModelsBin, 0o755);
+  process.env.AGY_CLI_BIN = failModelsBin;
+
+  const fallbackProbe = adapter.probe(fx.cwd);
+  assert.equal(fallbackProbe.installed, true);
+  assert.equal(fallbackProbe.version, "1.5.28-test");
+  assert.equal(fallbackProbe.supportsModelDiscovery, false);
+  assert.equal(fallbackProbe.error, undefined);
+  assert.deepEqual(
+    fallbackProbe.models.map((m) => m.id),
+    AGY_CLI_PRESET_MODELS.map((m) => m.id),
+  );
+});
+
+test("agyCliEffort maps ThinkingLevel values to agy --effort flags", () => {
+  assert.equal(agyCliEffort(undefined), undefined);
+  assert.equal(agyCliEffort("off"), "none");
+  assert.equal(agyCliEffort("minimal"), "low");
+  assert.equal(agyCliEffort("low"), "low");
+  assert.equal(agyCliEffort("medium"), "medium");
+  assert.equal(agyCliEffort("high"), "high");
+  assert.equal(agyCliEffort("xhigh"), "xhigh");
+  assert.equal(agyCliEffort("max"), "max");
+});
+
+test("AgyCliAdapter builds dispatch and resume argv with = prompt binding, read_only sandbox settings, and PLAN-10 validation", () => {
+  const adapter = new AgyCliAdapter();
+
+  const ro = adapter.buildDispatchCommand(
+    dispatchCtx({
+      toolProfile: "read_only",
+      model: "gemini-4-neon-high",
+      thinking: "off",
+      isolateContext: true,
+      prompt: "Inspect repo",
+    }),
+  );
+  assert.equal(ro.argv[0], "--output-format");
+  assert.equal(ro.argv[1], "stream-json");
+  assert.ok(!ro.argv.includes("-p"));
+  assert.ok(!ro.argv.includes("--"));
+  assert.equal(ro.argv[ro.argv.indexOf("--model") + 1], "gemini-4-neon-high");
+  assert.equal(ro.argv[ro.argv.indexOf("--effort") + 1], "none");
+  assert.ok(ro.argv.includes("--sandbox"));
+  const settingsRaw = ro.argv[ro.argv.indexOf("--settings") + 1];
+  assert.ok(settingsRaw);
+  assert.deepEqual(JSON.parse(settingsRaw), {
+    permissions: {
+      deny: ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"],
+    },
+    toolPermission: "request-review",
+    allowNonWorkspaceAccess: false,
+  });
+  assert.ok(ro.argv.includes("--disable-slash-commands"));
+  assert.equal(ro.argv[ro.argv.length - 1], "--print=Inspect repo");
+
+  // code omits --model when "default", uses --dangerously-skip-permissions, and supports leading-dash/empty prompts.
+  const code = adapter.buildDispatchCommand(
+    dispatchCtx({
+      toolProfile: "code",
+      model: "default",
+      thinking: "minimal",
+      isolateContext: false,
+      prompt: "--dangerously-skip-permissions",
+    }),
+  );
+  assert.ok(!code.argv.includes("--model"));
+  assert.equal(code.argv[code.argv.indexOf("--effort") + 1], "low");
+  assert.ok(code.argv.includes("--dangerously-skip-permissions"));
+  assert.ok(!code.argv.includes("--sandbox"));
+  assert.ok(!code.argv.includes("--disable-slash-commands"));
+  assert.equal(code.argv[code.argv.length - 1], "--print=--dangerously-skip-permissions");
+
+  const codeEmpty = adapter.buildDispatchCommand(
+    dispatchCtx({ toolProfile: "code", model: "claude-opus-5-5-high", prompt: "" }),
+  );
+  assert.ok(codeEmpty.argv.includes("--dangerously-skip-permissions"));
+  assert.equal(codeEmpty.argv[codeEmpty.argv.length - 1], "--print=");
+
+  // Invalid model ID throws.
+  assert.throws(
+    () => adapter.buildDispatchCommand(dispatchCtx({ model: "--injected" })),
+    /Invalid agy-cli model ID/,
+  );
+
+  // Resume falls back to sessionFile when sessionId is empty string (PLAN-10).
+  const resumeFallback = adapter.buildResumeCommand(
+    resumeCtx({
+      sessionId: "",
+      sessionFile: "conv-fallback-99",
+      model: "gemini-4-neon-medium",
+      thinking: "xhigh",
+      prompt: "-leading-dash-followup",
+    }),
+  );
+  assert.equal(resumeFallback.argv[resumeFallback.argv.indexOf("--resume") + 1], "conv-fallback-99");
+  assert.equal(resumeFallback.argv[resumeFallback.argv.indexOf("--effort") + 1], "xhigh");
+  assert.equal(resumeFallback.argv[resumeFallback.argv.length - 1], "--print=-leading-dash-followup");
+
+  // Missing or flag-like sessionRef throws.
+  assert.throws(
+    () => adapter.buildResumeCommand(resumeCtx({ sessionId: "   ", sessionFile: "" })),
+    /agy-cli resume requires a sessionId/,
+  );
+  assert.throws(
+    () => adapter.buildResumeCommand(resumeCtx({ sessionId: "--resume-bad" })),
+    /Invalid agy-cli sessionId/,
+  );
+});
+
+test("AgyCliJsonStreamParser handles init, deduplicated tools, buffered agent_response, usage, and result", () => {
+  const parser = new AgyCliJsonStreamParser();
+
+  const entries = feedAll(parser, [
+    { event: "init", conversation_id: "conv-1", init: { conversation_id: "conv-1" } },
+    {
+      event: "step_update",
+      conversation_id: "conv-1",
+      step_update: {
+        step_index: 0,
+        step_type: "tool",
+        state: "RUNNING",
+        tool_name: "run_command",
+        tool_info: { name: "run_command", parameters: { CommandLine: "pnpm test" } },
+      },
+    },
+    {
+      event: "step_update",
+      conversation_id: "conv-1",
+      step_update: {
+        step_index: 0,
+        step_type: "tool",
+        state: "RUNNING",
+        tool_name: "run_command",
+        tool_info: { name: "run_command", parameters: { CommandLine: "pnpm test" } },
+      },
+    },
+    {
+      event: "step_update",
+      conversation_id: "conv-1",
+      step_update: {
+        step_index: 0,
+        step_type: "tool",
+        state: "DONE",
+        tool_name: "run_command",
+        duration_seconds: 1.25,
+        tool_info: { name: "run_command", output: "all green" },
+      },
+    },
+    {
+      event: "step_update",
+      step_update: {
+        step_index: 1,
+        step_type: "tool",
+        state: "ERROR",
+        tool_name: "view_file",
+        tool_info: { name: "view_file", parameters: { AbsolutePath: "/missing.ts" }, error: "ENOENT" },
+      },
+    },
+    {
+      event: "step_update",
+      step_update: { step_index: 2, step_type: "agent_response", state: "RUNNING", text_delta: "Hello " },
+    },
+    {
+      event: "step_update",
+      step_update: {
+        step_index: 2,
+        step_type: "agent_response",
+        state: "DONE",
+        text_delta: "world.",
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 10 },
+      },
+    },
+    {
+      event: "step_update",
+      step_update: {
+        step_index: 2,
+        step_type: "agent_response",
+        state: "DONE",
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 10 },
+      },
+    },
+    {
+      event: "result",
+      result: {
+        conversation_id: "conv-1-final",
+        status: "SUCCESS",
+        response: "Hello world.",
+        usage: { input_tokens: 120, output_tokens: 25, cache_read_tokens: 15, total_tokens: 160 },
+      },
+    },
+  ]) as Array<{ kind?: string; argsSummary?: string; durationMs?: number; isError?: boolean; message?: string } | null>;
+
+  assert.equal(entries[0]?.kind, "session");
+  assert.equal(entries[1]?.kind, "tool_start");
+  assert.equal(entries[1]?.argsSummary, "pnpm test");
+  assert.equal(entries[2], null); // deduplicated RUNNING
+  assert.equal(entries[3]?.kind, "tool_end");
+  assert.equal(entries[3]?.durationMs, 1250);
+  assert.equal(entries[3]?.isError, false);
+  assert.equal(entries[4]?.kind, "tool_end");
+  assert.equal(entries[4]?.isError, true);
+  assert.equal(entries[5], null); // buffered delta
+  assert.equal(entries[6]?.kind, "assistant");
+  assert.equal(entries[6]?.message, "Hello world.");
+  assert.equal(entries[7], null); // duplicate DONE ignored
+  assert.equal(entries[8], null); // success result
+
+  const summary = parser.getSummary();
+  assert.equal(summary.sessionId, "conv-1-final");
+  assert.equal(summary.toolCallCount, 2);
+  assert.equal(summary.toolErrorCount, 1);
+  assert.equal(summary.finalResponse, "Hello world.");
+  assert.equal(summary.lastStopReason, "stop");
+  assert.equal(summary.isError, false);
+  assert.equal(summary.usage.input, 120);
+  assert.equal(summary.usage.output, 25);
+  assert.equal(summary.usage.cacheRead, 15);
+  assert.equal(summary.usage.totalTokens, 160);
+
+  const outcome = evaluateAgyCliRunOutcome({
+    exitCode: 0,
+    signal: null,
+    manuallyStopped: false,
+    timedOut: false,
+    summary,
+  });
+  assert.equal(outcome.status, "completed");
+});
+
+test("AgyCliJsonStreamParser and evaluateAgyCliRunOutcome catch error events, non-tool errors, and denied_actions", () => {
+  // 1. PLAN-9 top-level error event
+  const errParser = new AgyCliJsonStreamParser();
+  const errEntry = errParser.feedLine(
+    JSON.stringify({ event: "error", conversation_id: "conv-err", error: "quota exceeded" }),
+  );
+  assert.equal(errEntry?.kind, "system");
+  assert.equal(errEntry?.isError, true);
+  const errOutcome = evaluateAgyCliRunOutcome({
+    exitCode: 0,
+    signal: null,
+    manuallyStopped: false,
+    timedOut: false,
+    summary: errParser.getSummary(),
+  });
+  assert.equal(errOutcome.status, "failed");
+  assert.match(errOutcome.reason ?? "", /quota exceeded/);
+
+  // 2. Non-tool step ERROR
+  const stepErrParser = new AgyCliJsonStreamParser();
+  const stepErrEntry = stepErrParser.feedLine(
+    JSON.stringify({
+      event: "step_update",
+      step_update: { step_index: 0, step_type: "agent_response", state: "FAILED", error: "stream reset" },
+    }),
+  );
+  assert.equal(stepErrEntry?.kind, "system");
+  assert.equal(stepErrEntry?.isError, true);
+  assert.equal(
+    evaluateAgyCliRunOutcome({
+      exitCode: 0,
+      signal: null,
+      manuallyStopped: false,
+      timedOut: false,
+      summary: stepErrParser.getSummary(),
+    }).status,
+    "failed",
+  );
+
+  // 3. SUCCESS with denied_actions and empty response
+  const deniedParser = new AgyCliJsonStreamParser();
+  const deniedEntry = deniedParser.feedLine(
+    JSON.stringify({
+      event: "result",
+      result: {
+        status: "SUCCESS",
+        response: "",
+        denied_actions: [{ action: "write_file", display_name: "Write File" }],
+      },
+    }),
+  );
+  assert.equal(deniedEntry?.kind, "system");
+  assert.equal(deniedEntry?.isError, true);
+  const deniedOutcome = evaluateAgyCliRunOutcome({
+    exitCode: 0,
+    signal: null,
+    manuallyStopped: false,
+    timedOut: false,
+    summary: deniedParser.getSummary(),
+  });
+  assert.equal(deniedOutcome.status, "failed");
+  assert.match(deniedOutcome.reason ?? "", /Write File/);
+
+  // 4. Empty output, exitCode != 0, signal, timeout, manual stop
+  const emptySummary = new AgyCliJsonStreamParser().getSummary();
+  assert.equal(
+    evaluateAgyCliRunOutcome({
+      exitCode: 0,
+      signal: null,
+      manuallyStopped: false,
+      timedOut: false,
+      summary: emptySummary,
+    }).status,
+    "failed",
+  );
+  assert.equal(
+    evaluateAgyCliRunOutcome({
+      exitCode: 1,
+      signal: null,
+      manuallyStopped: false,
+      timedOut: false,
+      summary: emptySummary,
+    }).status,
+    "failed",
+  );
+  assert.equal(
+    evaluateAgyCliRunOutcome({
+      exitCode: null,
+      signal: "SIGKILL",
+      manuallyStopped: false,
+      timedOut: false,
+      summary: emptySummary,
+    }).status,
+    "failed",
+  );
+  assert.equal(
+    evaluateAgyCliRunOutcome({
+      exitCode: null,
+      signal: "SIGTERM",
+      manuallyStopped: false,
+      timedOut: true,
+      summary: emptySummary,
+    }).status,
+    "failed",
+  );
+  assert.equal(
+    evaluateAgyCliRunOutcome({
+      exitCode: null,
+      signal: "SIGTERM",
+      manuallyStopped: true,
+      timedOut: false,
+      summary: emptySummary,
+    }).status,
+    "stopped",
+  );
+});
+
+test("agy-cli SEC-3: toolProfile='custom' fails closed in dispatch and resume", () => {
+  const adapter = new AgyCliAdapter();
+  const expectedMessage =
+    'agy-cli does not support toolProfile="custom" because the agy CLI has no per-tool allowlist flag. Use toolProfile="code" or "read_only", or run with pi/claude.';
+
+  assert.throws(
+    () => adapter.buildDispatchCommand(dispatchCtx({ toolProfile: "custom", tools: "read" })),
+    (err: unknown) => err instanceof Error && err.message === expectedMessage,
+  );
+  assert.throws(
+    () => adapter.buildResumeCommand(resumeCtx({ toolProfile: "custom", tools: "read" })),
+    (err: unknown) => err instanceof Error && err.message === expectedMessage,
+  );
+});
+
+test("agy-cli SEC-4: AgyCliJsonStreamParser rejects malformed conversation_id at ingest and accepts valid ones", () => {
+  const malformedIds = ["--bad", "has space", "bad\tcontrol", "   ", "a".repeat(257)];
+
+  for (const badId of malformedIds) {
+    const parser = new AgyCliJsonStreamParser();
+    const initEntry = parser.feedLine(
+      JSON.stringify({ event: "init", conversation_id: badId, init: { conversation_id: badId } }),
+    );
+    assert.equal(initEntry?.kind, "session");
+    assert.equal(initEntry?.message, "Session initialized (unknown)");
+    assert.equal(parser.getSummary().sessionId, undefined);
+
+    parser.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        conversation_id: badId,
+        step_update: { step_index: 0, step_type: "agent_response", state: "RUNNING", conversation_id: badId },
+      }),
+    );
+    assert.equal(parser.getSummary().sessionId, undefined);
+
+    parser.feedLine(
+      JSON.stringify({ event: "error", conversation_id: badId, error: { conversation_id: badId, message: "err" } }),
+    );
+    assert.equal(parser.getSummary().sessionId, undefined);
+
+    parser.feedLine(
+      JSON.stringify({
+        event: "result",
+        conversation_id: badId,
+        result: { conversation_id: badId, status: "SUCCESS", response: "ok" },
+      }),
+    );
+    assert.equal(parser.getSummary().sessionId, undefined);
+  }
+
+  const validParser = new AgyCliJsonStreamParser();
+  const validInit = validParser.feedLine(
+    JSON.stringify({ event: "init", init: { conversation_id: "conv-valid-1" } }),
+  );
+  assert.equal(validInit?.kind, "session");
+  assert.equal(validInit?.message, "Session initialized (conv-valid-1)");
+  assert.equal(validParser.getSummary().sessionId, "conv-valid-1");
+
+  // Subsequent malformed conversation_id must not overwrite a valid sessionId.
+  validParser.feedLine(
+    JSON.stringify({
+      event: "step_update",
+      step_update: { step_index: 0, step_type: "agent_response", state: "RUNNING", conversation_id: "--bad" },
+    }),
+  );
+  assert.equal(validParser.getSummary().sessionId, "conv-valid-1");
+
+  validParser.feedLine(
+    JSON.stringify({
+      event: "result",
+      result: { conversation_id: "conv-valid-2", status: "SUCCESS", response: "done" },
+    }),
+  );
+  assert.equal(validParser.getSummary().sessionId, "conv-valid-2");
+});
+
+test("agy-cli SEC-4: AgyCliJsonStreamParser caps responseBuffers per stepIndex at 512 KiB", () => {
+  const cap = 512 * 1024;
+  const parser = new AgyCliJsonStreamParser();
+
+  assert.equal(
+    parser.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 0,
+          step_type: "agent_response",
+          state: "RUNNING",
+          text_delta: "a".repeat(300 * 1024),
+        },
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    parser.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 0,
+          step_type: "agent_response",
+          state: "RUNNING",
+          text_delta: "b".repeat(300 * 1024),
+        },
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    parser.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 0,
+          step_type: "agent_response",
+          state: "RUNNING",
+          text_delta: "c".repeat(1024),
+        },
+      }),
+    ),
+    null,
+  );
+  const doneEntry = parser.feedLine(
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 0,
+        step_type: "agent_response",
+        state: "DONE",
+        text_delta: "d".repeat(64),
+      },
+    }),
+  );
+  assert.equal(doneEntry?.kind, "assistant");
+
+  const final = parser.getSummary().finalResponse;
+  assert.ok(final);
+  assert.equal(final.length, cap);
+  assert.ok(final.startsWith("a".repeat(300 * 1024)));
+  assert.ok(final.endsWith("b".repeat(212 * 1024)));
+  assert.ok(!final.includes("c"));
+  assert.ok(!final.includes("d"));
+
+  // Single oversized delta on a subsequent step is also capped cleanly.
+  const singleDone = parser.feedLine(
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 1,
+        step_type: "agent_response",
+        state: "DONE",
+        text_delta: "z".repeat(cap + 4096),
+      },
+    }),
+  );
+  assert.equal(singleDone?.kind, "assistant");
+  assert.equal(parser.getSummary().finalResponse?.length, cap);
+});
+
+test("agy-cli SEC-5: buildDispatchCommand and buildResumeCommand reject embedded NUL in prompt", () => {
+  const adapter = new AgyCliAdapter();
+  const expectedMessage = "Invalid agy-cli prompt: embedded NUL byte is not allowed";
+
+  assert.throws(
+    () => adapter.buildDispatchCommand(dispatchCtx({ prompt: "hello\0world" })),
+    (err: unknown) => err instanceof Error && err.message === expectedMessage,
+  );
+  assert.throws(
+    () => adapter.buildResumeCommand(resumeCtx({ prompt: "\0leading-nul" })),
+    (err: unknown) => err instanceof Error && err.message === expectedMessage,
+  );
+});
+
+test("agy-cli SEC-5: parseAgyCliModels strips C0/C1/bidi control chars and caps label at 256 chars", () => {
+  const longLabel = "L".repeat(300);
+  const raw = [
+    "model-ctl\tSafe\u0007 \u001f\u007f\u0085\u009f\u202a\u202eEvil\u2066Label\u2069",
+    "model-tty-ctl   TTY\u0000\u009b\u202eClean",
+    "model-only-ctl\t\u0007\u009b\u202e\u2066",
+    `model-long\t${longLabel}`,
+  ].join("\n");
+
+  const models = parseAgyCliModels(raw);
+  assert.deepEqual(models, [
+    { id: "model-ctl", label: "Safe EvilLabel", provider: "antigravity" },
+    { id: "model-tty-ctl", label: "TTYClean", provider: "antigravity" },
+    { id: "model-only-ctl", label: "model-only-ctl", provider: "antigravity" },
+    { id: "model-long", label: "L".repeat(256), provider: "antigravity" },
+  ]);
+  assert.equal(models[3]?.label.length, 256);
+});
+
+test("agy-cli SEC-5: resolveAgyCliBinary ignores directory paths in AGY_CLI_BIN", (t) => {
+  const fx = makeTempFixture(t);
+  const prev = process.env.AGY_CLI_BIN;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AGY_CLI_BIN;
+    else process.env.AGY_CLI_BIN = prev;
+  });
+
+  process.env.AGY_CLI_BIN = fx.root;
+  const resolved = resolveAgyCliBinary();
+  assert.notEqual(resolved, fx.root);
+  assert.ok(resolved.length > 0);
 });
 

@@ -31,6 +31,7 @@ function writeFakeCliBins(binDir: string): {
   piBin: string;
   claudeBin: string;
   codexBin: string;
+  agyCliBin: string;
   piBlockedBin: string;
 } {
   fs.mkdirSync(binDir, { recursive: true });
@@ -238,7 +239,111 @@ process.exit(0);
     { encoding: "utf8", mode: 0o755 },
   );
 
-  return { piBin, claudeBin, codexBin, piBlockedBin };
+  // Fake agy-cli (verifies --output-format stream-json, --print=..., and --resume)
+  const agyCliBin = path.join(binDir, "fake-agy.mjs");
+  fs.writeFileSync(
+    agyCliBin,
+    `#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.28-e2e");
+  process.exit(0);
+}
+if (args[0] === "models") {
+  console.log("Fetching available models...");
+  console.log("e2e-agy-model\\tE2E Agy Model");
+  console.log("gemini-4-neon-high\\tGemini 4 Neon (High)");
+  process.exit(0);
+}
+
+if (args.includes("-p") || args.includes("--")) {
+  console.error("Invalid flags passed to agy-cli: " + JSON.stringify(args));
+  process.exit(2);
+}
+const fmtIdx = args.indexOf("--output-format");
+if (fmtIdx < 0 || args[fmtIdx + 1] !== "stream-json") {
+  console.error("Missing --output-format stream-json: " + JSON.stringify(args));
+  process.exit(2);
+}
+const lastArg = args[args.length - 1] ?? "";
+if (!lastArg.startsWith("--print=")) {
+  console.error("Expected --print= as final arg: " + JSON.stringify(args));
+  process.exit(2);
+}
+
+if (process.env.AGY_CLI_E2E_LOG) {
+  fs.appendFileSync(process.env.AGY_CLI_E2E_LOG, JSON.stringify(args) + "\\n", "utf8");
+}
+
+const isResume = args.includes("--resume");
+const convId = "agy-conv-e2e-1";
+const targetRel = isResume ? "src/agy-cli-resumed.ts" : "src/agy-cli-hello.ts";
+fs.mkdirSync(path.join(process.cwd(), "src"), { recursive: true });
+fs.writeFileSync(
+  path.join(process.cwd(), targetRel),
+  isResume ? "export const resumed = true;\\n" : "export const dispatched = true;\\n",
+  "utf8",
+);
+
+console.log(JSON.stringify({ event: "init", conversation_id: convId, init: { conversation_id: convId } }));
+console.log(JSON.stringify({
+  event: "step_update",
+  conversation_id: convId,
+  step_update: {
+    step_index: 0,
+    step_type: "tool",
+    state: "RUNNING",
+    tool_name: "write_to_file",
+    tool_info: { name: "write_to_file", parameters: { TargetFile: targetRel } },
+  },
+}));
+console.log(JSON.stringify({
+  event: "step_update",
+  conversation_id: convId,
+  step_update: {
+    step_index: 0,
+    step_type: "tool",
+    state: "DONE",
+    tool_name: "write_to_file",
+    duration_seconds: 0.1,
+    tool_info: { name: "write_to_file", output: "wrote " + targetRel },
+  },
+}));
+console.log(JSON.stringify({
+  event: "step_update",
+  conversation_id: convId,
+  step_update: { step_index: 1, step_type: "agent_response", state: "RUNNING", text_delta: "Updated " },
+}));
+console.log(JSON.stringify({
+  event: "step_update",
+  conversation_id: convId,
+  step_update: {
+    step_index: 1,
+    step_type: "agent_response",
+    state: "DONE",
+    text_delta: targetRel,
+    usage: { input_tokens: 80, output_tokens: 20 },
+  },
+}));
+console.log(JSON.stringify({
+  event: "result",
+  conversation_id: convId,
+  result: {
+    conversation_id: convId,
+    status: "SUCCESS",
+    response: "Updated " + targetRel,
+    usage: { input_tokens: 90, output_tokens: 25, cache_read_tokens: 5, total_tokens: 120 },
+  },
+}));
+process.exit(0);
+`,
+    { encoding: "utf8", mode: 0o755 },
+  );
+
+  return { piBin, claudeBin, codexBin, agyCliBin, piBlockedBin };
 }
 
 function parseJsonTool(raw: Awaited<ReturnType<Client["callTool"]>>): Record<string, unknown> {
@@ -289,12 +394,13 @@ test("E2E multi-CLI lifecycle: Plan -> Codex Plan Review -> Approve -> Pi Implem
   const repoDir = path.join(root, "repo");
   const binDir = path.join(root, "bin");
   initRepo(repoDir);
-  const { piBin, claudeBin, codexBin } = writeFakeCliBins(binDir);
+  const { piBin, claudeBin, codexBin, agyCliBin } = writeFakeCliBins(binDir);
 
   const client = await connectServer(dataDir, {
     PI_BIN: piBin,
     CLAUDE_BIN: claudeBin,
     CODEX_BIN: codexBin,
+    AGY_CLI_BIN: agyCliBin,
   });
 
   t.after(async () => {
@@ -310,6 +416,7 @@ test("E2E multi-CLI lifecycle: Plan -> Codex Plan Review -> Approve -> Pi Implem
   assert.equal(engines.find((e) => e.engine === "pi")?.installed, true);
   assert.equal(engines.find((e) => e.engine === "claude")?.installed, true);
   assert.equal(engines.find((e) => e.engine === "codex")?.installed, true);
+  assert.equal(engines.find((e) => e.engine === "agy-cli")?.installed, true);
 
   parseJsonTool(
     await client.callTool({
@@ -586,4 +693,113 @@ test("E2E CLI blocked escalation & resume recovery over MCP stdio", async (t) =>
     }),
   );
   assert.ok(committed.commitSha);
+});
+
+test("E2E agy-cli dispatch and resume lifecycle over MCP stdio", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-e2e-agycli-"));
+  const dataDir = path.join(root, "data");
+  const repoDir = path.join(root, "repo");
+  const binDir = path.join(root, "bin");
+  const logPath = path.join(root, "agy-cli-invocations.jsonl");
+  initRepo(repoDir);
+  const { agyCliBin } = writeFakeCliBins(binDir);
+
+  const client = await connectServer(dataDir, {
+    AGY_CLI_BIN: agyCliBin,
+    AGY_CLI_E2E_LOG: logPath,
+  });
+
+  t.after(async () => {
+    await client.close().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const enginesRes = parseJsonTool(
+    await client.callTool({ name: "pilot_list_engines", arguments: { cwd: repoDir } }),
+  );
+  const agyCliInfo = (
+    enginesRes.engines as Array<{
+      engine: string;
+      installed: boolean;
+      supportsModelDiscovery: boolean;
+      models: Array<{ id: string }>;
+    }>
+  ).find((e) => e.engine === "agy-cli");
+  assert.equal(agyCliInfo?.installed, true);
+  assert.equal(agyCliInfo?.supportsModelDiscovery, true);
+  assert.ok(agyCliInfo?.models.some((m) => m.id === "e2e-agy-model"));
+
+  const dispatched = parseJsonTool(
+    await client.callTool({
+      name: "pilot_dispatch",
+      arguments: {
+        cwd: repoDir,
+        title: "Agy CLI dispatch check",
+        engine: "agy-cli",
+        tier: "small",
+        tierReason: "Single-file check for agy-cli adapter",
+        model: "e2e-agy-model",
+        thinking: "high",
+        goal: "Write src/agy-cli-hello.ts",
+        allowedFiles: ["src/agy-cli-hello.ts", "src/agy-cli-resumed.ts"],
+        forbiddenFiles: ["README.md"],
+        wait: true,
+      },
+    }),
+  );
+
+  const dispatchedTask = dispatched.task as {
+    taskId: string;
+    status: string;
+    engine: string;
+  };
+  const dispatchRun = dispatched.lastRun as {
+    sessionId?: string;
+    finalResponse?: string;
+    usage?: { totalTokens?: number };
+  };
+  const workdir = dispatched.workdir as string;
+  assert.equal(dispatchedTask.status, "completed");
+  assert.equal(dispatchedTask.engine, "agy-cli");
+  assert.equal(dispatchRun.sessionId, "agy-conv-e2e-1");
+  assert.equal(dispatchRun.finalResponse, "Updated src/agy-cli-hello.ts");
+  assert.equal(dispatchRun.usage?.totalTokens, 120);
+  assert.equal(fs.existsSync(path.join(workdir, "src", "agy-cli-hello.ts")), true);
+
+  const resumed = parseJsonTool(
+    await client.callTool({
+      name: "pilot_resume",
+      arguments: {
+        taskId: dispatchedTask.taskId,
+        cwd: repoDir,
+        message: "-dash-followup",
+        wait: true,
+      },
+    }),
+  );
+  const resumedTask = resumed.task as { status: string; runCount: number };
+  assert.equal(resumedTask.status, "completed");
+  assert.equal(resumedTask.runCount, 2);
+  assert.equal(fs.existsSync(path.join(workdir, "src", "agy-cli-resumed.ts")), true);
+
+  const invocations = fs
+    .readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l) as string[]);
+  assert.equal(invocations.length, 2);
+
+  const dispatchArgv = invocations[0]!;
+  assert.ok(!dispatchArgv.includes("-p"));
+  assert.ok(!dispatchArgv.includes("--"));
+  assert.equal(dispatchArgv[dispatchArgv.indexOf("--output-format") + 1], "stream-json");
+  assert.equal(dispatchArgv[dispatchArgv.indexOf("--model") + 1], "e2e-agy-model");
+  assert.equal(dispatchArgv[dispatchArgv.indexOf("--effort") + 1], "high");
+  assert.ok(dispatchArgv.includes("--dangerously-skip-permissions"));
+  assert.ok(dispatchArgv.includes("--disable-slash-commands"));
+  assert.ok(dispatchArgv[dispatchArgv.length - 1]?.startsWith("--print="));
+
+  const resumeArgv = invocations[1]!;
+  assert.equal(resumeArgv[resumeArgv.indexOf("--resume") + 1], "agy-conv-e2e-1");
+  assert.equal(resumeArgv[resumeArgv.length - 1], "--print=-dash-followup");
 });

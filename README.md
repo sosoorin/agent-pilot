@@ -1,6 +1,6 @@
 # Agent Pilot
 
-**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs (**`pi`**, **`claude`**, **`codex`**) and the native Antigravity **`agy`** subagent into observable, structured workers — letting you route every workflow stage to a different engine with Git worktree isolation, a desktop console, a Stage 0 Contract Gate, and a Two-Key Evidence Gate.
+**Agent Pilot** is an Antigravity Desktop plugin that turns local coding CLIs (**`pi`**, **`claude`**, **`codex`**, **`agy-cli`**) and the native Antigravity **`agy`** subagent into observable, structured workers — letting you route every workflow stage to a different engine with Git worktree isolation, a desktop console, a Stage 0 Contract Gate, and a Two-Key Evidence Gate.
 
 ## Supported Engines
 
@@ -9,6 +9,7 @@
 | `pi` | CLI | `pilot_dispatch(engine: "pi")` | Model (auto-discovered via `pi --list-models`) + thinking level (`off` … `max`) |
 | `claude` | CLI | `pilot_dispatch(engine: "claude")` | Model text/preset (`sonnet`, `opus`, `haiku`) + effort (`low` … `max`) |
 | `codex` | CLI | `pilot_dispatch(engine: "codex")` | Model text/preset (`gpt-5-codex`, `o3`, `o4-mini`, `gpt-4.1`) + reasoning effort (`low` … `xhigh`) |
+| `agy-cli` | CLI | `pilot_dispatch(engine: "agy-cli")` | Model discovery via `agy models` (12-model fallback) + effort (`off` … `max`) |
 | `agy` | Host | `pilot_dispatch(engine: "agy")` → `invoke_subagent` → `pilot_update_task` | Subagent tier `auto` / `inherit` / `pro` / `flash` / `flash_lite` |
 
 Missing or uninstalled CLIs are reported by `pilot_list_engines` and fail gracefully instead of crashing the server.
@@ -35,7 +36,7 @@ Complex (`large`) or policy-`required` tasks go through `pilot_plan` → `pilot_
 
 - macOS or Linux, [Node.js](https://nodejs.org/) >= 22, and [pnpm](https://pnpm.io/)
 - Antigravity Desktop (provides the native `agy` engine)
-- At least one CLI worker (optional if using `agy` only): [`pi`](https://github.com/earendil-works/pi), `claude` (Claude Code), or `codex` (OpenAI Codex)
+- At least one CLI worker (optional if using `agy` only): [`pi`](https://github.com/earendil-works/pi), `claude` (Claude Code), `codex` (OpenAI Codex), or `agy` (Antigravity CLI, `agy-cli`)
 
 ## Installation & Deployment
 

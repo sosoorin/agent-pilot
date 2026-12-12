@@ -127,6 +127,10 @@ const ALLOWED_SRC_IMPORTS = new Map([
     ["src/types.ts", "src/adapters/types.ts", "src/adapters/stream-utils.ts"],
   ],
   [
+    "src/adapters/agy-cli.ts",
+    ["src/types.ts", "src/adapters/types.ts", "src/adapters/stream-utils.ts"],
+  ],
+  [
     "src/adapters/registry.ts",
     [
       "src/types.ts",
@@ -134,6 +138,7 @@ const ALLOWED_SRC_IMPORTS = new Map([
       "src/adapters/pi.ts",
       "src/adapters/claude.ts",
       "src/adapters/codex.ts",
+      "src/adapters/agy-cli.ts",
     ],
   ],
   ["src/config.ts", ["src/types.ts", "src/adapters/stream-utils.ts"]],
