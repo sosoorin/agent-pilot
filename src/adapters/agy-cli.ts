@@ -54,6 +54,9 @@ const AGY_CLI_READ_ONLY_SETTINGS = JSON.stringify({
   allowNonWorkspaceAccess: false,
 });
 
+const MAX_RESPONSE_BUFFER_CHARS = 512 * 1024;
+const MAX_MODEL_LABEL_LEN = 256;
+const MODEL_LABEL_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
 const ANSI_ESCAPE_RE = /\u001b(?:\[[0-9;?]*[A-Za-z]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
 
 const AGY_SUMMARY_KEYS = [
@@ -90,21 +93,39 @@ function mergeWithPresets(
   return merged;
 }
 
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function resolveAgyCliBinary(): string {
-  if (process.env.AGY_CLI_BIN && fs.existsSync(process.env.AGY_CLI_BIN)) {
-    return process.env.AGY_CLI_BIN;
+  const override = process.env.AGY_CLI_BIN;
+  if (override && isExistingFile(override)) {
+    return override;
   }
   const candidates = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"];
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+    if (isExistingFile(candidate)) return candidate;
   }
   try {
     const found = execFileSync("which", ["agy"], { encoding: "utf8" }).trim();
-    if (found) return found;
+    if (found && isExistingFile(found)) return found;
   } catch {
     // Fall through to bare command name.
   }
   return "agy";
+}
+
+function sanitizeAgyCliLabel(rawLabel: string, fallbackId: string): string {
+  const cleaned = rawLabel
+    .replace(MODEL_LABEL_CONTROL_RE, "")
+    .trim()
+    .slice(0, MAX_MODEL_LABEL_LEN)
+    .trim();
+  return cleaned || fallbackId;
 }
 
 /**
@@ -147,7 +168,7 @@ export function parseAgyCliModels(raw: string): EngineModelOption[] {
     seen.add(id);
     models.push({
       id,
-      label: label || id,
+      label: sanitizeAgyCliLabel(label, id),
       provider: inferAgyCliProvider(id),
     });
   }
@@ -258,15 +279,13 @@ export class AgyCliJsonStreamParser implements StreamParser {
     }
 
     const now = new Date().toISOString();
-    const topCid = firstString(parsed.conversation_id);
-    if (topCid) this.sessionId = topCid;
+    this.updateSessionId(parsed.conversation_id);
 
     const eventType = parsed.event;
 
     if (eventType === "init") {
       const initObj = asRecord(parsed.init);
-      const cid = firstString(initObj?.conversation_id, parsed.conversation_id);
-      if (cid) this.sessionId = cid;
+      this.updateSessionId(initObj?.conversation_id, parsed.conversation_id);
       return {
         seq: ++this.seq,
         timestamp: now,
@@ -277,8 +296,7 @@ export class AgyCliJsonStreamParser implements StreamParser {
 
     if (eventType === "step_update") {
       const step = asRecord(parsed.step_update) ?? parsed;
-      const cid = firstString(step.conversation_id, parsed.conversation_id);
-      if (cid) this.sessionId = cid;
+      this.updateSessionId(step.conversation_id, parsed.conversation_id);
 
       const hasStepIndex =
         typeof step.step_index === "number" && Number.isFinite(step.step_index);
@@ -353,7 +371,7 @@ export class AgyCliJsonStreamParser implements StreamParser {
       }
 
       if (state === "ERROR" || state === "FAILED") {
-        if (hasStepIndex) this.responseBuffers.delete(stepIndex);
+        this.responseBuffers.delete(stepIndex);
         const errMsg =
           extractErrorText(step.error) ??
           extractErrorText(step.error_message) ??
@@ -373,10 +391,15 @@ export class AgyCliJsonStreamParser implements StreamParser {
 
       if (stepType === "agent_response") {
         if (typeof step.text_delta === "string" && step.text_delta.length > 0) {
-          this.responseBuffers.set(
-            stepIndex,
-            (this.responseBuffers.get(stepIndex) ?? "") + step.text_delta,
-          );
+          const existing = this.responseBuffers.get(stepIndex) ?? "";
+          const remaining = MAX_RESPONSE_BUFFER_CHARS - existing.length;
+          if (remaining > 0) {
+            const delta =
+              step.text_delta.length > remaining
+                ? step.text_delta.slice(0, remaining)
+                : step.text_delta;
+            this.responseBuffers.set(stepIndex, existing + delta);
+          }
         }
         if (state === "DONE") {
           this.accumulateStepUsage(
@@ -412,6 +435,8 @@ export class AgyCliJsonStreamParser implements StreamParser {
     }
 
     if (eventType === "error") {
+      const errObj = asRecord(parsed.error);
+      this.updateSessionId(errObj?.conversation_id, parsed.conversation_id);
       const errMsg =
         extractErrorText(parsed.error) ??
         extractErrorText(parsed.message) ??
@@ -430,8 +455,7 @@ export class AgyCliJsonStreamParser implements StreamParser {
 
     if (eventType === "result") {
       const res = asRecord(parsed.result) ?? parsed;
-      const cid = firstString(res.conversation_id, parsed.conversation_id);
-      if (cid) this.sessionId = cid;
+      this.updateSessionId(res.conversation_id, parsed.conversation_id);
 
       const resUsage = parseAgyUsage(res.usage ?? res.stats ?? parsed.usage ?? parsed.stats);
       if (resUsage) {
@@ -495,6 +519,13 @@ export class AgyCliJsonStreamParser implements StreamParser {
     }
 
     return null;
+  }
+
+  private updateSessionId(...values: unknown[]): void {
+    const cid = firstString(...values);
+    if (cid && isAcceptableModelId(cid)) {
+      this.sessionId = cid;
+    }
   }
 
   private accumulateStepUsage(
@@ -569,11 +600,22 @@ export function evaluateAgyCliRunOutcome(input: RunOutcomeInput): RunOutcome {
   };
 }
 
+function assertSafePrompt(prompt: string): void {
+  if (prompt.includes("\0")) {
+    throw new Error("Invalid agy-cli prompt: embedded NUL byte is not allowed");
+  }
+}
+
 function agyCliPermissionFlags(toolProfile: BuildDispatchContext["toolProfile"]): string[] {
   if (toolProfile === "read_only") {
     return ["--sandbox", "--settings", AGY_CLI_READ_ONLY_SETTINGS];
   }
-  return ["--dangerously-skip-permissions"];
+  if (toolProfile === "code") {
+    return ["--dangerously-skip-permissions"];
+  }
+  throw new Error(
+    'agy-cli does not support toolProfile="custom" because the agy CLI has no per-tool allowlist flag. Use toolProfile="code" or "read_only", or run with pi/claude.',
+  );
 }
 
 function buildSharedArgs(ctx: {
@@ -664,12 +706,14 @@ export class AgyCliAdapter implements CliAdapter {
   }
 
   buildDispatchCommand(ctx: BuildDispatchContext): CliCommandSpec {
+    assertSafePrompt(ctx.prompt);
     const argv = buildSharedArgs(ctx);
     argv.push(`--print=${ctx.prompt}`);
     return { binary: this.resolveBinary(), argv, env: { ...process.env } };
   }
 
   buildResumeCommand(ctx: BuildResumeContext): CliCommandSpec {
+    assertSafePrompt(ctx.prompt);
     const sessionRef = ctx.sessionId?.trim() || ctx.sessionFile?.trim();
     if (!sessionRef) {
       throw new Error("agy-cli resume requires a sessionId");

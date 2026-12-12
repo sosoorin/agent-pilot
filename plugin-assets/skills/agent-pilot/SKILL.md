@@ -24,8 +24,10 @@ description: >
 | `pi` | CLI | `pilot_dispatch(engine: "pi")` | `pilot_list_engines` discovery, thinking `off`..`max` |
 | `claude` | CLI | `pilot_dispatch(engine: "claude")` | Effort `low`..`max`, `sonnet`/`opus`/`haiku` |
 | `codex` | CLI | `pilot_dispatch(engine: "codex")` | Reasoning `low`..`xhigh`, `gpt-5-codex`/`o3`/`o4-mini` |
-| `agy-cli` | CLI | `pilot_dispatch(engine: "agy-cli")` | `agy models` discovery + 12 presets, effort `off`..`max` |
+| `agy-cli` | CLI | `pilot_dispatch(engine: "agy-cli")` | `agy models` discovery + 12 presets, effort `off`..`max`; rejects `toolProfile="custom"` |
 | `agy` | Host | `pilot_dispatch` -> `invoke_subagent` -> `pilot_update_task` | Same worktree, `baseCommit`, `brief.md`, commit, merge |
+
+- **`agy-cli` Guardrails**: Rejects `toolProfile="custom"` (fail-closed; `agy` has no per-tool allowlist flag). `read_only` applies `--sandbox` + `--settings` (`write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`, `execute_url(*)`, `toolPermission: "request-review"`, `allowNonWorkspaceAccess: false`), though `agy` v1.5.28 built-in tools without `RequiredPermissions()` (`search_web`, `invoke_subagent`, `define_subagent`, `schedule`, `generate_image`, `notebook_execution`) are not blocked by `permissions.deny`. `isolateContext: true` passes `--disable-slash-commands`, while `agy` v1.5.28 still loads repo rules (`GEMINI.md`/`AGENTS.md`) and user `hooks.json`/`mcp_config.json`; use `claude` or `pi` for strict allowlisted audits or context isolation on untrusted repositories.
 
 | Scenario | Approach | Key Guarantee |
 | --- | --- | --- |
