@@ -136,11 +136,38 @@ test("E2E Console UI renders real MCP server data, approves plan, saves config, 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pilot-e2e-ui-"));
   const dataDir = path.join(root, "data");
   const repoDir = path.join(root, "repo");
+  const binDir = path.join(root, "bin");
   initRepo(repoDir);
+
+  fs.mkdirSync(binDir, { recursive: true });
+  const agyCliBin = path.join(binDir, "agy");
+  fs.writeFileSync(
+    agyCliBin,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.28-e2e-ui");
+  process.exit(0);
+}
+if (args[0] === "models") {
+  console.log("gemini-4-neon-high\\tGemini 4 Neon (high)");
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  );
+
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) env[k] = v;
+  }
+  env.AGY_CLI_BIN = agyCliBin;
 
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [SERVER_ENTRY, `--data_dir=${dataDir}`, `--ui_html=${UI_HTML}`],
+    env,
   });
   const client = new Client({ name: "e2e-console-ui", version: "1.0.0" }, {});
   await client.connect(transport);

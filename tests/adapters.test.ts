@@ -4,8 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import {
+  AGY_CLI_MODELS_CACHE_TTL_MS,
+  AGY_CLI_MODELS_FAILURE_CACHE_TTL_MS,
+  AGY_CLI_MODELS_TIMEOUT_MS,
   AGY_CLI_PRESET_MODELS,
   AgyCliAdapter,
+  type AgyCliAdapterOptions,
   AgyCliJsonStreamParser,
   agyCliEffort,
   evaluateAgyCliRunOutcome,
@@ -1880,5 +1884,297 @@ test("agy-cli SEC-5: resolveAgyCliBinary ignores directory paths in AGY_CLI_BIN"
   const resolved = resolveAgyCliBinary();
   assert.notEqual(resolved, fx.root);
   assert.ok(resolved.length > 0);
+});
+
+test("AgyCliAdapter exports default timeout/TTL constants, handles slow discovery and timeout fallback, and validates options", (t) => {
+  const fx = makeTempFixture(t);
+  const prev = process.env.AGY_CLI_BIN;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AGY_CLI_BIN;
+    else process.env.AGY_CLI_BIN = prev;
+  });
+
+  assert.equal(AGY_CLI_MODELS_TIMEOUT_MS, 12_000);
+  assert.equal(AGY_CLI_MODELS_CACHE_TTL_MS, 300_000);
+  assert.equal(AGY_CLI_MODELS_FAILURE_CACHE_TTL_MS, 30_000);
+
+  const slowBin = path.join(fx.root, "agy-slow.mjs");
+  writeText(
+    slowBin,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.28-slow");
+  process.exit(0);
+}
+if (args[0] === "models") {
+  setTimeout(() => {
+    console.log("slow-discovered\\tSlow Discovered");
+    process.exit(0);
+  }, 250);
+}
+`,
+  );
+  fs.chmodSync(slowBin, 0o755);
+  process.env.AGY_CLI_BIN = slowBin;
+
+  const tightTimeoutAdapter = new AgyCliAdapter({ modelsTimeoutMs: 50 });
+  const timedOutProbe = tightTimeoutAdapter.probe(fx.cwd);
+  assert.equal(timedOutProbe.installed, true);
+  assert.equal(timedOutProbe.version, "1.5.28-slow");
+  assert.equal(timedOutProbe.supportsModelDiscovery, false);
+  assert.equal(timedOutProbe.error, undefined);
+  assert.deepEqual(
+    timedOutProbe.models.map((m) => m.id),
+    AGY_CLI_PRESET_MODELS.map((m) => m.id),
+  );
+
+  const generousTimeoutAdapter = new AgyCliAdapter({ modelsTimeoutMs: 2_000 });
+  const slowOkProbe = generousTimeoutAdapter.probe(fx.cwd);
+  assert.equal(slowOkProbe.installed, true);
+  assert.equal(slowOkProbe.supportsModelDiscovery, true);
+  assert.equal(slowOkProbe.error, undefined);
+  assert.equal(slowOkProbe.models[0]?.id, "slow-discovered");
+
+  // Non-finite / out-of-range options fall back to safe defaults rather than breaking discovery.
+  const invalidOpts: AgyCliAdapterOptions = {
+    modelsTimeoutMs: 0,
+    modelsCacheTtlMs: -5,
+    modelsFailureCacheTtlMs: Number.NaN,
+  };
+  const fallbackOptsAdapter = new AgyCliAdapter(invalidOpts);
+  const fallbackOptsProbe = fallbackOptsAdapter.probe(fx.cwd);
+  assert.equal(fallbackOptsProbe.supportsModelDiscovery, true);
+  assert.equal(fallbackOptsProbe.models[0]?.id, "slow-discovered");
+});
+
+test("AgyCliAdapter caches positive discovery across probe/listModels, clones returned options, and re-discovers after TTL expiry", (t) => {
+  const fx = makeTempFixture(t);
+  const prev = process.env.AGY_CLI_BIN;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AGY_CLI_BIN;
+    else process.env.AGY_CLI_BIN = prev;
+  });
+
+  const countFile = path.join(fx.root, "count.txt");
+  const versionFile = path.join(fx.root, "model-version.txt");
+  writeText(versionFile, "v1");
+
+  const bin = path.join(fx.root, "agy-counted.mjs");
+  writeText(
+    bin,
+    `#!/usr/bin/env node
+import * as fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.28-cache");
+  process.exit(0);
+}
+if (args[0] === "models") {
+  const count = fs.existsSync(${JSON.stringify(countFile)})
+    ? Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8"))
+    : 0;
+  fs.writeFileSync(${JSON.stringify(countFile)}, String(count + 1));
+  const ver = fs.readFileSync(${JSON.stringify(versionFile)}, "utf8").trim();
+  console.log(\`cached-model-\${ver}\\tCached Model \${ver}\`);
+  process.exit(0);
+}
+process.exit(1);
+`,
+  );
+  fs.chmodSync(bin, 0o755);
+  process.env.AGY_CLI_BIN = bin;
+
+  let clock = 1_000_000;
+  const adapter = new AgyCliAdapter({
+    modelsCacheTtlMs: 5_000,
+    modelsFailureCacheTtlMs: 1_000,
+    now: () => clock,
+  });
+
+  const firstProbe = adapter.probe(fx.cwd);
+  assert.equal(firstProbe.supportsModelDiscovery, true);
+  assert.equal(firstProbe.models[0]?.id, "cached-model-v1");
+  assert.equal(firstProbe.models[0]?.label, "Cached Model v1");
+  assert.equal(fs.readFileSync(countFile, "utf8"), "1");
+
+  // Mutate returned objects to ensure cached EngineModelOption instances are defensively cloned.
+  if (firstProbe.models[0]) {
+    firstProbe.models[0].id = "mutated-id";
+    firstProbe.models[0].label = "Mutated Label";
+  }
+
+  clock += 4_999;
+  const cachedList = adapter.listModels(fx.cwd);
+  assert.equal(fs.readFileSync(countFile, "utf8"), "1");
+  assert.equal(cachedList[0]?.id, "cached-model-v1");
+  assert.equal(cachedList[0]?.label, "Cached Model v1");
+
+  if (cachedList[0]) {
+    cachedList[0].label = "Mutated Again";
+  }
+  const secondCachedList = adapter.listModels(fx.cwd);
+  assert.equal(fs.readFileSync(countFile, "utf8"), "1");
+  assert.equal(secondCachedList[0]?.label, "Cached Model v1");
+
+  // Advance clock to exact expiry boundary (now >= expiresAt) and verify re-discovery.
+  writeText(versionFile, "v2");
+  clock += 1;
+  const refreshedProbe = adapter.probe(fx.cwd);
+  assert.equal(fs.readFileSync(countFile, "utf8"), "2");
+  assert.equal(refreshedProbe.models[0]?.id, "cached-model-v2");
+  assert.equal(refreshedProbe.models[0]?.label, "Cached Model v2");
+
+  // ttl = 0 disables caching.
+  const noCacheAdapter = new AgyCliAdapter({ modelsCacheTtlMs: 0, now: () => clock });
+  noCacheAdapter.listModels(fx.cwd);
+  noCacheAdapter.listModels(fx.cwd);
+  assert.equal(fs.readFileSync(countFile, "utf8"), "4");
+});
+
+test("AgyCliAdapter caches failed discovery for failure TTL and recovers after expiry", (t) => {
+  const fx = makeTempFixture(t);
+  const prev = process.env.AGY_CLI_BIN;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AGY_CLI_BIN;
+    else process.env.AGY_CLI_BIN = prev;
+  });
+
+  const countFile = path.join(fx.root, "count.txt");
+  const failFlag = path.join(fx.root, "should-fail");
+  writeText(failFlag, "1");
+
+  const bin = path.join(fx.root, "agy-flaky.mjs");
+  writeText(
+    bin,
+    `#!/usr/bin/env node
+import * as fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.28-flaky");
+  process.exit(0);
+}
+if (args[0] === "models") {
+  const count = fs.existsSync(${JSON.stringify(countFile)})
+    ? Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8"))
+    : 0;
+  fs.writeFileSync(${JSON.stringify(countFile)}, String(count + 1));
+  if (fs.existsSync(${JSON.stringify(failFlag)})) {
+    console.error("temporary failure");
+    process.exit(1);
+  }
+  console.log("recovered-model\\tRecovered Model");
+  process.exit(0);
+}
+process.exit(1);
+`,
+  );
+  fs.chmodSync(bin, 0o755);
+  process.env.AGY_CLI_BIN = bin;
+
+  let clock = 2_000_000;
+  const adapter = new AgyCliAdapter({
+    modelsCacheTtlMs: 60_000,
+    modelsFailureCacheTtlMs: 2_000,
+    now: () => clock,
+  });
+
+  const failedProbe = adapter.probe(fx.cwd);
+  assert.equal(failedProbe.installed, true);
+  assert.equal(failedProbe.supportsModelDiscovery, false);
+  assert.equal(failedProbe.error, undefined);
+  assert.equal(fs.readFileSync(countFile, "utf8"), "1");
+
+  // Even if the binary would now succeed, failure cache prevents re-invocation before expiry.
+  fs.unlinkSync(failFlag);
+  clock += 1_999;
+  const stillCachedFailure = adapter.listModels(fx.cwd);
+  assert.equal(fs.readFileSync(countFile, "utf8"), "1");
+  assert.deepEqual(
+    stillCachedFailure.map((m) => m.id),
+    AGY_CLI_PRESET_MODELS.map((m) => m.id),
+  );
+
+  // Past modelsFailureCacheTtlMs, the adapter re-runs discovery and caches the recovered result.
+  clock += 1;
+  const recoveredProbe = adapter.probe(fx.cwd);
+  assert.equal(fs.readFileSync(countFile, "utf8"), "2");
+  assert.equal(recoveredProbe.supportsModelDiscovery, true);
+  assert.equal(recoveredProbe.models[0]?.id, "recovered-model");
+
+  clock += 5_000;
+  const cachedRecovery = adapter.listModels(fx.cwd);
+  assert.equal(fs.readFileSync(countFile, "utf8"), "2");
+  assert.equal(cachedRecovery[0]?.id, "recovered-model");
+});
+
+test("AgyCliAdapter isolates cache entries per AGY_CLI_BIN path and caps cache at 16 entries", (t) => {
+  const fx = makeTempFixture(t);
+  const prev = process.env.AGY_CLI_BIN;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AGY_CLI_BIN;
+    else process.env.AGY_CLI_BIN = prev;
+  });
+
+  const makeCountedBin = (name: string, modelId: string) => {
+    const countFile = path.join(fx.root, `${name}.count`);
+    const binPath = path.join(fx.root, `${name}.mjs`);
+    writeText(
+      binPath,
+      `#!/usr/bin/env node
+import * as fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.28-iso");
+  process.exit(0);
+}
+if (args[0] === "models") {
+  const count = fs.existsSync(${JSON.stringify(countFile)})
+    ? Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8"))
+    : 0;
+  fs.writeFileSync(${JSON.stringify(countFile)}, String(count + 1));
+  console.log(${JSON.stringify(`${modelId}\t${modelId}`)});
+  process.exit(0);
+}
+process.exit(1);
+`,
+    );
+    fs.chmodSync(binPath, 0o755);
+    return { binPath, countFile };
+  };
+
+  const clock = 3_000_000;
+  const adapter = new AgyCliAdapter({ modelsCacheTtlMs: 60_000, now: () => clock });
+
+  const bins = Array.from({ length: 17 }, (_, i) =>
+    makeCountedBin(`agy-${i}`, `isolated-model-${i}`),
+  );
+
+  process.env.AGY_CLI_BIN = bins[0]!.binPath;
+  assert.equal(adapter.probe(fx.cwd).models[0]?.id, "isolated-model-0");
+  assert.equal(fs.readFileSync(bins[0]!.countFile, "utf8"), "1");
+
+  process.env.AGY_CLI_BIN = bins[1]!.binPath;
+  assert.equal(adapter.listModels(fx.cwd)[0]?.id, "isolated-model-1");
+  assert.equal(fs.readFileSync(bins[1]!.countFile, "utf8"), "1");
+  assert.equal(fs.readFileSync(bins[0]!.countFile, "utf8"), "1");
+
+  // Fill remaining 14 slots (bins[2..15]) to reach capacity 16.
+  for (let i = 2; i < 16; i += 1) {
+    process.env.AGY_CLI_BIN = bins[i]!.binPath;
+    assert.equal(adapter.listModels(fx.cwd)[0]?.id, `isolated-model-${i}`);
+  }
+
+  // Inserting 17th key (bins[16]) should evict oldest inserted key (bins[0]) while keeping bins[1].
+  process.env.AGY_CLI_BIN = bins[16]!.binPath;
+  assert.equal(adapter.listModels(fx.cwd)[0]?.id, "isolated-model-16");
+
+  process.env.AGY_CLI_BIN = bins[1]!.binPath;
+  assert.equal(adapter.listModels(fx.cwd)[0]?.id, "isolated-model-1");
+  assert.equal(fs.readFileSync(bins[1]!.countFile, "utf8"), "1");
+
+  process.env.AGY_CLI_BIN = bins[0]!.binPath;
+  assert.equal(adapter.listModels(fx.cwd)[0]?.id, "isolated-model-0");
+  assert.equal(fs.readFileSync(bins[0]!.countFile, "utf8"), "2");
 });
 

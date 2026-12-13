@@ -25,6 +25,18 @@ import type {
   StreamParser,
 } from "./types.js";
 
+export const AGY_CLI_MODELS_TIMEOUT_MS = 12_000;
+export const AGY_CLI_MODELS_CACHE_TTL_MS = 5 * 60_000;
+export const AGY_CLI_MODELS_FAILURE_CACHE_TTL_MS = 30_000;
+const MAX_MODELS_CACHE_ENTRIES = 16;
+
+export interface AgyCliAdapterOptions {
+  modelsTimeoutMs?: number;
+  modelsCacheTtlMs?: number;
+  modelsFailureCacheTtlMs?: number;
+  now?: () => number;
+}
+
 export const AGY_CLI_PRESET_MODELS: EngineModelOption[] = [
   { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (xhigh)", provider: "google" },
   { id: "gemini-4-neon-high", label: "Gemini 4 Neon (high)", provider: "google" },
@@ -639,25 +651,90 @@ function buildSharedArgs(ctx: {
   return argv;
 }
 
+interface ModelsCacheEntry {
+  models: EngineModelOption[];
+  expiresAt: number;
+}
+
+function resolvePositiveMs(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : fallback;
+}
+
+function resolveNonNegativeMs(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : fallback;
+}
+
 export class AgyCliAdapter implements CliAdapter {
   readonly engine = "agy-cli" as const;
   readonly displayName = "Antigravity CLI";
+
+  private readonly modelsTimeoutMs: number;
+  private readonly modelsCacheTtlMs: number;
+  private readonly modelsFailureCacheTtlMs: number;
+  private readonly now: () => number;
+  private readonly modelsCache = new Map<string, ModelsCacheEntry>();
+
+  constructor(options: AgyCliAdapterOptions = {}) {
+    this.modelsTimeoutMs = resolvePositiveMs(
+      options.modelsTimeoutMs,
+      AGY_CLI_MODELS_TIMEOUT_MS,
+    );
+    this.modelsCacheTtlMs = resolveNonNegativeMs(
+      options.modelsCacheTtlMs,
+      AGY_CLI_MODELS_CACHE_TTL_MS,
+    );
+    this.modelsFailureCacheTtlMs = resolveNonNegativeMs(
+      options.modelsFailureCacheTtlMs,
+      AGY_CLI_MODELS_FAILURE_CACHE_TTL_MS,
+    );
+    this.now = typeof options.now === "function" ? options.now : Date.now;
+  }
 
   resolveBinary(): string {
     return resolveAgyCliBinary();
   }
 
   private discoverCliModels(binary: string): EngineModelOption[] {
+    const cached = this.modelsCache.get(binary);
+    if (cached) {
+      if (this.now() < cached.expiresAt) {
+        return cached.models.map((m) => ({ ...m }));
+      }
+      this.modelsCache.delete(binary);
+    }
+
+    let discovered: EngineModelOption[];
     try {
       const raw = execFileSync(binary, ["models"], {
         encoding: "utf8",
-        timeout: 2500,
+        timeout: this.modelsTimeoutMs,
         stdio: ["ignore", "pipe", "pipe"],
       });
-      return parseAgyCliModels(raw);
+      discovered = parseAgyCliModels(raw);
     } catch {
-      return [];
+      discovered = [];
     }
+
+    const ttl =
+      discovered.length > 0 ? this.modelsCacheTtlMs : this.modelsFailureCacheTtlMs;
+    if (ttl > 0) {
+      if (!this.modelsCache.has(binary) && this.modelsCache.size >= MAX_MODELS_CACHE_ENTRIES) {
+        const oldestKey = this.modelsCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.modelsCache.delete(oldestKey);
+        }
+      }
+      this.modelsCache.set(binary, {
+        models: discovered.map((m) => ({ ...m })),
+        expiresAt: this.now() + ttl,
+      });
+    }
+
+    return discovered.map((m) => ({ ...m }));
   }
 
   listModels(_cwd?: string): EngineModelOption[] {
